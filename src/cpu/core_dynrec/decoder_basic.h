@@ -100,6 +100,7 @@ static struct DynDecodeDynRec {
 	PhysPt prev_op_start;	// pointer to the start of the previous instruction
 	Bitu flags_type;		// lazy flags type the instruction at flags_op_start sets
 	PhysPt flags_op_start;
+	bool keeps_flags;		// the instruction at op_start leaves the lazy flags alone
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
 	REP_Type rep;			// current repeat prefix
@@ -1364,6 +1365,7 @@ static struct {
 static void InitFlagsOptimization(void) {
 	mf_functions_num=0;
 	decode.flags_type=t_UNKNOWN;
+	decode.keeps_flags=false;
 }
 
 static void RecordFlagsType(Bitu flags_type) {

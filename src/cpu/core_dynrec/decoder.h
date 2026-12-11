@@ -160,6 +160,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;
 		decode.cycles++;
+		if (decode.keeps_flags && decode.flags_op_start==decode.prev_op_start)
+			decode.flags_op_start=decode.op_start;
+		decode.keeps_flags=false;
 		decode.prev_op_start=decode.op_start;
 		decode.op_start=decode.code;
 restart_prefix:
@@ -178,6 +181,9 @@ restart_prefix:
 					(decode.page.invmap[decode.page.index-1]>=4))) goto illegalopcode;
 			}
 		}
+		// moves, lea, push and pop of registers, nop
+		decode.keeps_flags=(opcode>=0x88 && opcode<=0x8b) || opcode==0x8d || (opcode>=0x50 && opcode<=0x5f) ||
+		                   opcode==0x90 || (opcode>=0xb0 && opcode<=0xbf) || opcode==0xc6 || opcode==0xc7;
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
 		case 0x00:dyn_dop_ebgb(DOP_ADD);break;

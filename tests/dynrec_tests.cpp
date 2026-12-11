@@ -484,6 +484,30 @@ TEST_F(DynrecTest, JumpsAfterCompareAndTest)
     EXPECT_EQ(reg_si, 0x55);
 }
 
+/* A jump reads the flags of the last instruction that set them across
+   moves, which leave them alone, and not across others such as stc. */
+TEST_F(DynrecTest, JumpsSeeFlagsAcrossMoves)
+{
+    std::vector<uint8_t> code = {
+        0x66, 0xb9, 0x02, 0x00, 0x00, 0x00, // mov ecx,2
+        0x31, 0xf6,                         // xor si,si
+        0x66, 0x49,                         // dec ecx (ZF=0)
+        0x66, 0x89, 0xc8,                   // mov eax,ecx
+        0x66, 0xbb, 0x05, 0x00, 0x00, 0x00, // mov ebx,5
+        0x75, 0x01,                         // jnz +1: taken
+        0x46,                               // inc si
+        0x66, 0x83, 0xf8, 0x00,             // cmp eax,0 (CF=0)
+        0xf9,                               // stc
+        0x66, 0x89, 0xcb,                   // mov ebx,ecx
+        0x72, 0x01,                         // jb +1: taken
+        0x46,                               // inc si
+    };
+
+    Run(code);
+
+    EXPECT_EQ(reg_si, 0);
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)
