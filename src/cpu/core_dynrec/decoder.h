@@ -25,16 +25,11 @@
 #include "dyn_fpu.h"
 #include <stddef.h>
 
-static bool DynFpuInterruptPending()
-{
-	return PIC_IRQCheck != 0;
-}
-
 static void dyn_fpu_check_irqrequest()
 {
-	gen_call_function_raw(DynFpuInterruptPending);
+	gen_mov_word_to_reg(FC_RETOP,&PIC_IRQCheck,true);
 	save_info_dynrec[used_save_info_dynrec].branch_pos =
-	        gen_create_branch_long_nonzero(FC_RETOP, false);
+	        gen_create_branch_long_nonzero(FC_RETOP, true);
 	if (!decode.cycles) decode.cycles++;
 	save_info_dynrec[used_save_info_dynrec].cycles = decode.cycles;
 	save_info_dynrec[used_save_info_dynrec].eip_change =
@@ -47,9 +42,15 @@ static void dyn_fpu_check_irqrequest()
 
 static void dyn_fpu_post_instruction(uint16_t opcode)
 {
+	// no exception is pending while all of them are masked
+	gen_mov_word_to_reg(FC_OP1,&fpu.cw.reg,false);
+	gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask);
+	gen_add_imm(FC_OP1,(uint32_t)-FPUStatusWord::exceptionMask);
+	const DRC_PTR_SIZE_IM all_masked = gen_create_branch_on_zero(FC_OP1,true);
 	gen_call_function_II(FPU_NumericExceptionWithContext,
 	                     decode.op_start - decode.code_start, opcode);
 	dyn_check_exception(FC_RETOP);
+	gen_fill_branch(all_masked);
 	dyn_fpu_check_irqrequest();
 }
 
@@ -62,8 +63,12 @@ static void dyn_fpu_post_wait()
 
 static void dyn_fpu_pre_instruction()
 {
+	gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
+	gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
+	const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1,true);
 	gen_call_function_raw(FPU_CoprocessorException);
 	dyn_check_exception(FC_RETOP);
+	gen_fill_branch(available);
 }
 
 #include "lock.h"

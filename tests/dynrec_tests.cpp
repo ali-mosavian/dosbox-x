@@ -47,6 +47,8 @@ protected:
         saved_regs = cpu_regs;
         saved_segs = Segs;
         saved_cycles = CPU_Cycles;
+        saved_cr0 = cpu.cr0;
+        for (unsigned i = 0; i < 256; i++) saved_ivt[i] = mem_readd(i * 4);
         CPU_Core_Dynrec_Cache_Init(true);
     }
 
@@ -55,9 +57,11 @@ protected:
         cpu_regs = saved_regs;
         Segs = saved_segs;
         CPU_Cycles = saved_cycles;
+        cpu.cr0 = saved_cr0;
+        for (unsigned i = 0; i < 256; i++) mem_writed(i * 4, saved_ivt[i]);
     }
 
-    /* Runs code at CODE_SEG:CODE_OFF until it reaches its closing "jmp $". */
+    /* Runs code at CODE_SEG:CODE_OFF, followed by a "jmp $", until it reaches a "jmp $". */
     void Run(std::vector<uint8_t> code)
     {
         code.push_back(0xeb); // jmp $
@@ -68,17 +72,38 @@ protected:
         SegSet16(cs, CODE_SEG);
         SegSet16(ds, DATA_SEG);
         reg_eip = CODE_OFF;
-        const uint32_t end = CODE_OFF + code.size() - 2;
-        for (int i = 0; i < 1000 && reg_eip != end; i++) {
+        for (int i = 0; i < 1000 && !AtJumpToSelf(); i++) {
             CPU_Cycles = 10;
             CPU_Core_Dynrec_Run();
         }
-        ASSERT_EQ(reg_eip, end);
+        ASSERT_TRUE(AtJumpToSelf());
+    }
+
+    /* Offset of the "jmp $" Run puts after code. */
+    static uint16_t End(const std::vector<uint8_t>& code)
+    {
+        return CODE_OFF + code.size();
+    }
+
+    /* Points an interrupt vector at a "jmp $" of its own. */
+    static uint16_t TrapVector(uint8_t vector)
+    {
+        const uint16_t trap = 0x0080;
+        mem_writew((CODE_SEG << 4) + trap, 0xfeeb);
+        mem_writed(vector * 4, (uint32_t(CODE_SEG) << 16) | trap);
+        return trap;
+    }
+
+    static bool AtJumpToSelf()
+    {
+        return mem_readw(SegValue(cs) * 16 + reg_eip) == 0xfeeb;
     }
 
     CPU_Regs saved_regs = {};
     Segments saved_segs = {};
     cpu_cycles_count_t saved_cycles = 0;
+    Bitu saved_cr0 = 0;
+    uint32_t saved_ivt[256] = {};
 };
 
 TEST_F(DynrecTest, AlignedReadsAndWrites)
@@ -144,6 +169,39 @@ TEST_F(DynrecTest, StoreIntoRunningCode)
     });
 
     EXPECT_EQ(reg_al, 0x42);
+}
+
+/* An x87 instruction with CR0.TS set raises #NM: it ran instead. */
+TEST_F(DynrecTest, FpuTaskSwitchedRaisesNM)
+{
+    const uint16_t trap = TrapVector(7);
+    cpu.cr0 |= CR0_TASKSWITCH;
+
+    Run({
+        0xd9, 0xe8, // fld1
+    });
+
+    EXPECT_EQ(reg_eip, trap);
+}
+
+/* An unmasked divide by zero with CR0.NE set raises #MF after the divide: execution ran on. */
+TEST_F(DynrecTest, FpuUnmaskedExceptionRaisesMF)
+{
+    const uint16_t trap = TrapVector(0x10);
+    cpu.cr0 |= CR0_NUMERICERROR;
+    mem_writew(DATA, 0x037b); // all masked but ZE
+
+    const std::vector<uint8_t> code = {
+        0xdb, 0xe3,             // fninit
+        0xd9, 0x2e, 0x00, 0x00, // fldcw [0]
+        0xd9, 0xe8,             // fld1
+        0xd9, 0xee,             // fldz
+        0xde, 0xf9,             // fdivp
+    };
+    Run(code);
+
+    EXPECT_EQ(reg_eip, trap);
+    EXPECT_NE(reg_eip, End(code));
 }
 
 }
