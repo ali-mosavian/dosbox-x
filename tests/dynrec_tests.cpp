@@ -376,6 +376,32 @@ TEST_F(DynrecTest, OpsOnPinnedRegistersSurviveCalls)
     EXPECT_EQ(mem_readd(DATA + 0x44), 0x15u);
 }
 
+/* 32-bit shifts by a constant run in generated code and leave the lazy flags
+   the C helpers set: the result, the last bit out in CF, SF and ZF. */
+TEST_F(DynrecTest, ShiftsByConstantSetResultAndFlags)
+{
+    mem_writed(DATA + 0x40, 0x80000001);
+
+    Run({
+        0x66, 0xb8, 0x03, 0x00, 0x00, 0x80, // mov eax,80000003h
+        0x66, 0xc1, 0xe8, 0x01,             // shr eax,1
+        0x9c,                               // pushf
+        0x66, 0x89, 0xc3,                   // mov ebx,eax
+        0x66, 0xd1, 0xe3,                   // shl ebx,1
+        0x66, 0xc1, 0xfb, 0x04,             // sar ebx,4
+        0x66, 0xc1, 0x26, 0x40, 0x00, 0x1f, // shl dword [40h],31
+        0x9c,                               // pushf
+        0x59,                               // pop cx
+        0x5a,                               // pop dx
+    });
+
+    EXPECT_EQ(reg_eax, 0x40000001u);
+    EXPECT_EQ(reg_ebx, 0xf8000000u);
+    EXPECT_EQ(mem_readd(DATA + 0x40), 0x80000000u);
+    EXPECT_EQ(reg_dx & 0x01, 0x01);             // CF of shr eax,1
+    EXPECT_EQ(reg_cx & 0xc1, 0x80);             // shl [40h]: SF, not ZF or CF
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

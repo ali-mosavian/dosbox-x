@@ -1271,6 +1271,31 @@ static bool gen_flags_op(Bitu flags_type,Bitu size,HostReg dst=FC_RETOP,HostReg 
 	return true;
 }
 
+// 32-bit dst = a shifted by count (1-31) with the lazy flags of flags_type
+// (t_SHLd, t_SHRd or t_SARd). Returns the start of the six-instruction layout
+// of gen_flags_op, or nullptr if the flags fields are out of reach.
+static uint8_t* gen_shift_imm_flags(Bitu flags_type,HostReg dst,HostReg a,uint8_t count) {
+	uint32_t op;
+	switch (flags_type) {
+		case t_SHLd: op=UBFM(dst, a, (32-count)&31, 31-count); break;  // lsl dst, a, #count
+		case t_SHRd: op=UBFM(dst, a, count, 31); break;                 // lsr dst, a, #count
+		case t_SARd: op=SBFM(dst, a, count, 31); break;                 // asr dst, a, #count
+		default: return nullptr;
+	}
+	uint32_t var1,var2,res,type;
+	if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.var2,1,var2) ||
+	    !gen_flags_field_offset(&lflags.res,4,res) || !gen_flags_field_offset(&lflags.type,8,type)) return nullptr;
+	cache_addd( MOVZ(temp2, count, 0) );                    // mov temp2, #count
+	uint8_t* start=cache.pos;
+	cache_addd( gen_flags_store(a, var1, 4) );              // str var1, a
+	cache_addd( gen_flags_store(temp2, var2, 1) );          // strb var2, temp2
+	cache_addd( op );
+	cache_addd( gen_flags_store(dst, res, 4) );             // str res, dst
+	cache_addd( MOVZ64(temp3, flags_type, 0) );             // mov temp3, #flags_type
+	cache_addd( gen_flags_store(temp3, type, 8) );          // str type, temp3
+	return start;
+}
+
 #ifdef DRC_FLAGS_INVALIDATION
 
 // called when a call to a function can be replaced by a
