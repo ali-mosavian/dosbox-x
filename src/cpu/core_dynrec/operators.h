@@ -637,6 +637,11 @@ static uint16_t DRC_CALL_CONV dynrec_neg_word_simple(uint16_t op) {
 	return 0-op;
 }
 
+static void DRC_CALL_CONV dynrec_load_cf(void) DRC_FC;
+static void DRC_CALL_CONV dynrec_load_cf(void) {
+	LoadCF;
+}
+
 static uint32_t DRC_CALL_CONV dynrec_inc_dword(uint32_t op) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_inc_dword(uint32_t op) {
 	LoadCF;

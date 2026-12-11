@@ -1325,6 +1325,71 @@ static uint8_t* gen_shift_flags(Bitu flags_type,HostReg dst,HostReg a,HostReg b,
 	return start;
 }
 
+static uint32_t gen_flags_load(HostReg reg,uint32_t offset,Bitu size) {
+	switch (size) {
+		case 1: return LDRB_IMM(reg, FC_REGS_ADDR, offset);
+		case 2: return LDRH_IMM(reg, FC_REGS_ADDR, offset);
+		default: return LDR_IMM(reg, FC_REGS_ADDR, offset);
+	}
+}
+
+// Writes into reg_flags the CF that the lazy flags of prev_type (the type
+// the previous instruction set) give. False if prev_type is not handled.
+static bool gen_load_cf(Bitu prev_type) {
+	Bitu size=4;
+	enum { CF_ADD, CF_SUB, CF_ZERO, CF_KEPT } kind;
+	switch (prev_type) {
+		case t_ADDb: size=1; kind=CF_ADD; break;
+		case t_ADDw: size=2; kind=CF_ADD; break;
+		case t_ADDd: kind=CF_ADD; break;
+		case t_SUBb: case t_CMPb: size=1; kind=CF_SUB; break;
+		case t_SUBw: case t_CMPw: size=2; kind=CF_SUB; break;
+		case t_SUBd: case t_CMPd: kind=CF_SUB; break;
+		case t_ANDb: case t_ANDw: case t_ANDd: case t_ORb: case t_ORw: case t_ORd:
+		case t_XORb: case t_XORw: case t_XORd: case t_TESTb: case t_TESTw: case t_TESTd:
+			kind=CF_ZERO; break;
+		case t_INCb: case t_INCw: case t_INCd: case t_DECb: case t_DECw: case t_DECd:
+			kind=CF_KEPT; break;
+		default: return false;
+	}
+	if (kind==CF_KEPT) return true;
+	uint32_t flags,var1,var2,res;
+	if (!gen_flags_field_offset(&reg_flags,4,flags) || !gen_flags_field_offset(&lflags.var1,size,var1) ||
+	    !gen_flags_field_offset(&lflags.var2,size,var2) || !gen_flags_field_offset(&lflags.res,size,res)) return false;
+	cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, flags) );            // ldr temp1, reg_flags
+	if (kind==CF_ZERO) {
+		cache_addd( BFI(temp1, HOST_zr, 0, 1) );                  // bfi temp1, wzr, #0, #1
+	} else {
+		// CF: the borrow out of a - b, both zero-extended to 64 bits
+		const bool add=kind==CF_ADD;
+		cache_addd( gen_flags_load(temp2, add ? res : var1, size) );
+		cache_addd( gen_flags_load(temp3, add ? var1 : var2, size) );
+		cache_addd( 0xcb000000 + temp2 + (temp2 << 5) + (temp3 << 16) );  // sub temp2, temp2, temp3 (64-bit)
+		cache_addd( UBFM64(temp2, temp2, 63, 63) );                // lsr temp2, temp2, #63
+		cache_addd( BFI(temp1, temp2, 0, 1) );                     // bfi temp1, temp2, #0, #1
+	}
+	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, flags) );            // str temp1, reg_flags
+	return true;
+}
+
+// 32-bit dst = a +/- 1 with the lazy flags of t_INCd or t_DECd, in the
+// six-instruction layout of gen_flags_op; returns its start, or nullptr.
+// cf_start is the code gen_load_cf emitted for it, which
+// gen_fill_function_ptr jumps over when the flags are dead.
+static uint8_t* gen_incdec_flags(bool dec,HostReg dst,HostReg a,const uint8_t* cf_start) {
+	uint32_t var1,res,type;
+	if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.res,4,res) ||
+	    !gen_flags_field_offset(&lflags.type,8,type)) return nullptr;
+	uint8_t* start=cache.pos;
+	cache_addd( gen_flags_store(a, var1, 4) );              // str var1, a
+	cache_addd( MOVZ(temp2, (uint32_t)(start-cf_start)/4, 0) );  // mov temp2, #words of CF code
+	cache_addd( dec ? SUB_IMM(dst, a, 1, 0) : ADD_IMM(dst, a, 1, 0) );
+	cache_addd( gen_flags_store(dst, res, 4) );             // str res, dst
+	cache_addd( MOVZ64(temp3, dec ? t_DECd : t_INCd, 0) );  // mov temp3, #type
+	cache_addd( gen_flags_store(temp3, type, 8) );          // str type, temp3
+	return start;
+}
+
 #ifdef DRC_FLAGS_INVALIDATION
 
 // called when a call to a function can be replaced by a
@@ -1332,6 +1397,10 @@ static uint8_t* gen_shift_flags(Bitu flags_type,HostReg dst,HostReg a,HostReg b,
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 	if ((*(uint32_t*)(pos+16) & 0xffe0001f)==MOVZ64(temp3, 0, 0)) {
 		// gen_flags_op: keep the op, drop the flags
+		if (flags_type==t_INCd || flags_type==t_DECd) {
+			const uint32_t cf_words=(*(uint32_t*)(pos+4) >> 5) & 0xffff;
+			if (cf_words) *(uint32_t*)(pos-cf_words*4)=0x14000000 + cf_words;  // b over the CF code
+		}
 		*(uint32_t*)pos=NOP;
 		*(uint32_t*)(pos+4)=NOP;
 		*(uint32_t*)(pos+12)=NOP;

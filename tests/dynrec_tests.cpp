@@ -427,6 +427,34 @@ TEST_F(DynrecTest, ShiftsByClAndDoubleShifts)
     EXPECT_EQ(reg_dx & 0x40, 0x40);             // ZF of the xor survives
 }
 
+/* 32-bit inc/dec run in generated code and keep the CF of the instruction
+   before them, whichever that was. */
+TEST_F(DynrecTest, IncDecKeepCarry)
+{
+    mem_writed(DATA + 0x40, 0xffffffff);
+
+    Run({
+        0x66, 0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax,1
+        0x66, 0x83, 0xf8, 0x02,             // cmp eax,2 (CF=1)
+        0x66, 0x48,                         // dec eax -> 0
+        0x9c,                               // pushf
+        0x66, 0x83, 0xc0, 0x01,             // add eax,1 (CF=0)
+        0x66, 0xff, 0x06, 0x40, 0x00,       // inc dword [40h] -> 0
+        0x9c,                               // pushf
+        0x5b,                               // pop bx
+        0x5a,                               // pop dx
+        0x66, 0xb9, 0x05, 0x00, 0x00, 0x00, // mov ecx,5
+        0x66, 0x49,                         // dec ecx, flags dead
+        0x66, 0x31, 0xf6,                   // xor esi,esi
+    });
+
+    EXPECT_EQ(reg_ecx, 4u);
+    EXPECT_EQ(reg_eax, 1u);
+    EXPECT_EQ(mem_readd(DATA + 0x40), 0u);
+    EXPECT_EQ(reg_dx & 0x41, 0x41);             // dec: ZF, CF of the cmp
+    EXPECT_EQ(reg_bx & 0x41, 0x40);             // inc: ZF, CF of the add
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)
