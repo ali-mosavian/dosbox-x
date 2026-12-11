@@ -981,6 +981,25 @@ TEST_F(PagedDynrecTest, FaultInFarReturnRestartsIt)
 }
 
 
+/* A string instruction without rep runs its helper with a count of one, and
+   a fault there wrote that count into ECX as if a rep had stopped part way. */
+TEST_F(PagedDynrecTest, FaultInSingleStringOpKeepsEcx)
+{
+    Write(Code, {
+        0xb9, 0x78, 0x56, 0x34, 0x12, // mov ecx,12345678h
+        0xbe, 0x00, 0x00, 0x04, 0x00, // mov esi,Missing
+        0xac,                         // lodsb
+        0xeb, 0xfe,                   // jmp $
+    });
+    Write(Handler, {0xeb, 0xfe});
+
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_eip, Handler);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(reg_ecx, 0x12345678u);
+}
+
 }
 
 #endif
