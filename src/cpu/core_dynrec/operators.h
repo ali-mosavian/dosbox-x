@@ -1406,6 +1406,61 @@ static Bitu FlagsResultSize(Bitu flags_type) {
 	}
 }
 
+// arm64 condition codes
+enum { ARM_EQ=0, ARM_NE=1, ARM_HS=2, ARM_LO=3, ARM_VS=6, ARM_VC=7, ARM_HI=8, ARM_LS=9,
+       ARM_GE=10, ARM_LT=11, ARM_GT=12, ARM_LE=13 };
+
+// FC_RETOP nonzero if the branch is taken, for the conditions that need
+// more than the result: CMP/SUB compare their operands again, logic ops
+// have CF and OF clear and compare the result with 0. As 86Box does.
+static bool dyn_branchflag_compare(BranchTypes btype,Bitu size) {
+#if defined(DRC_USE_INLINE_FLAGS_OPS)
+	uint32_t var1,var2,res;
+	if (!gen_flags_field_offset(&lflags.var1,size,var1) || !gen_flags_field_offset(&lflags.var2,size,var2) ||
+	    !gen_flags_field_offset(&lflags.res,size,res)) return false;
+	bool sign=false;
+	uint32_t cond;
+	switch (decode.flags_type) {
+		case t_CMPb: case t_CMPw: case t_CMPd: case t_SUBb: case t_SUBw: case t_SUBd:
+			switch (btype) {
+				case BR_O: if (size!=4) return false; cond=ARM_VS; sign=true; break;
+				case BR_NO: if (size!=4) return false; cond=ARM_VC; sign=true; break;
+				case BR_B: cond=ARM_LO; break;
+				case BR_NB: cond=ARM_HS; break;
+				case BR_BE: cond=ARM_LS; break;
+				case BR_NBE: cond=ARM_HI; break;
+				case BR_L: cond=ARM_LT; sign=true; break;
+				case BR_NL: cond=ARM_GE; sign=true; break;
+				case BR_LE: cond=ARM_LE; sign=true; break;
+				case BR_NLE: cond=ARM_GT; sign=true; break;
+				default: return false;
+			}
+			gen_flags_compare(var1,var2,true,size,sign,cond);
+			return true;
+		case t_ANDb: case t_ANDw: case t_ANDd: case t_ORb: case t_ORw: case t_ORd:
+		case t_XORb: case t_XORw: case t_XORd: case t_TESTb: case t_TESTw: case t_TESTd:
+			switch (btype) {
+				case BR_O: case BR_B: gen_mov_dword_to_reg_imm(FC_RETOP,0); return true;
+				case BR_NO: case BR_NB: gen_mov_dword_to_reg_imm(FC_RETOP,1); return true;
+				case BR_BE: cond=ARM_EQ; break;
+				case BR_NBE: cond=ARM_NE; break;
+				case BR_L: cond=ARM_LT; sign=true; break;
+				case BR_NL: cond=ARM_GE; sign=true; break;
+				case BR_LE: cond=ARM_LE; sign=true; break;
+				case BR_NLE: cond=ARM_GT; sign=true; break;
+				default: return false;
+			}
+			gen_flags_compare(res,0,false,size,sign,cond);
+			return true;
+		default:
+			return false;
+	}
+#else
+	(void)btype; (void)size;
+	return false;
+#endif
+}
+
 // Tests ZF or SF from the result the previous instruction left, when its
 // flags type is known here. FC_RETOP is zero when the branch is taken if
 // taken_if_zero, else nonzero.
@@ -1422,7 +1477,8 @@ static bool dyn_branchflag_from_result(BranchTypes btype,bool &taken_if_zero) {
 			taken_if_zero=(btype==BR_NS);
 			break;
 		default:
-			return false;
+			taken_if_zero=false;
+			return dyn_branchflag_compare(btype,size);
 	}
 	if (size==4) gen_mov_word_to_reg(FC_RETOP,&lf_resd,true);
 	else if (size==2) gen_mov_word_to_reg(FC_RETOP,&lf_resw,false);

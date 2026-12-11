@@ -455,6 +455,35 @@ TEST_F(DynrecTest, IncDecKeepCarry)
     EXPECT_EQ(reg_bx & 0x41, 0x40);             // inc: ZF, CF of the add
 }
 
+/* Conditional jumps after cmp and test take their condition from the
+   operands in generated code; each not-taken jump shifts in a 1. */
+TEST_F(DynrecTest, JumpsAfterCompareAndTest)
+{
+    std::vector<uint8_t> code = {
+        0x66, 0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax,1
+        0x66, 0xbb, 0xff, 0xff, 0xff, 0xff, // mov ebx,-1
+        0x31, 0xf6,                         // xor si,si
+    };
+    const std::vector<std::vector<uint8_t>> cases = {
+        {0x66, 0x39, 0xd8, 0x7c}, // cmp eax,ebx; jl: not taken
+        {0x66, 0x39, 0xd8, 0x72}, // jb: taken
+        {0x38, 0xd8, 0x7e},       // cmp al,bl; jle: not taken
+        {0x38, 0xd8, 0x76},       // jbe: taken
+        {0x66, 0x85, 0xd8, 0x7e}, // test eax,ebx; jle: not taken
+        {0x66, 0x85, 0xd8, 0x73}, // jnb: taken
+        {0x66, 0x39, 0xd8, 0x70}, // cmp eax,ebx; jo: not taken
+    };
+    for (const auto &c : cases) {
+        code.insert(code.end(), {0xd1, 0xe6});     // shl si,1
+        code.insert(code.end(), c.begin(), c.end());
+        code.insert(code.end(), {0x01, 0x46});     // j +1; inc si
+    }
+
+    Run(code);
+
+    EXPECT_EQ(reg_si, 0x55);
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

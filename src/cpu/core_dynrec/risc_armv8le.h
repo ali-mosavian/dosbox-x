@@ -1333,6 +1333,23 @@ static uint32_t gen_flags_load(HostReg reg,uint32_t offset,Bitu size) {
 	}
 }
 
+// FC_RETOP = 1 if the lazy-flags field at offset a, compared with the one at
+// b (or with 0 if !use_b), meets arm64 condition cond, else 0. Fields of size
+// bytes, sign-extended if sign.
+static void gen_flags_compare(uint32_t a,uint32_t b,bool use_b,Bitu size,bool sign,uint32_t cond) {
+	auto load=[&](HostReg reg,uint32_t offset) {
+		switch (size) {
+			case 1: cache_addd( (sign ? 0x39c00000 : 0x39400000) + reg + (FC_REGS_ADDR << 5) + (offset << 10) ); break;  // ldr(s)b
+			case 2: cache_addd( (sign ? 0x79c00000 : 0x79400000) + reg + (FC_REGS_ADDR << 5) + (offset << 9) ); break;   // ldr(s)h
+			default: cache_addd( LDR_IMM(reg, FC_REGS_ADDR, offset) ); break;
+		}
+	};
+	load(temp1, a);
+	if (use_b) load(temp2, b);
+	cache_addd( 0x6b00001f + (temp1 << 5) + ((use_b ? temp2 : HOST_zr) << 16) );  // cmp temp1, temp2
+	cache_addd( 0x1a9f07e0 + ((cond ^ 1) << 12) + FC_RETOP );                      // cset FC_RETOP, cond
+}
+
 // Writes into reg_flags the CF that the lazy flags of prev_type (the type
 // the previous instruction set) give. False if prev_type is not handled.
 static bool gen_load_cf(Bitu prev_type) {
