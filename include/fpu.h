@@ -114,6 +114,7 @@ void FPU_FLDZ();
 void FPU_FMUL(int op1, int op2);
 void FPU_FMUL_EA(int op1);
 void FPU_FNOP();
+void FPU_FNSTSW(PhysPt addr);
 void FPU_FPATAN();
 void FPU_FPOP();
 void FPU_FPTAN();
@@ -161,6 +162,7 @@ static INLINE void FPU_SetTag(uint16_t tags){
 
 void FPU_LOG_WARN(Bitu tree, bool ea, Bitu group, Bitu sub);
 
+uint16_t FPU_GetStatusWord();
 // True if the x87 state has an unmasked exception that must be delivered as
 // #MF on processors configured with CR0.NE.
 bool FPU_NumericExceptionPending();

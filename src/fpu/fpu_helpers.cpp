@@ -158,6 +158,24 @@ void SetStatusFromHostExceptions()
     if (exceptions & FE_INEXACT)   fpu.sw.PE = 1;
 }
 
+// With every exception masked no instruction can fault, so host flags may
+// accumulate across instructions and be folded in when the status word is read.
+bool HostExceptionsDeferred()
+{
+    const auto masked = fpu.cw.reg & FPUStatusWord::exceptionMask;
+    return masked == FPUStatusWord::exceptionMask;
+}
+
+void BeginHostOperation()
+{
+    if (!HostExceptionsDeferred()) std::feclearexcept(FE_ALL_EXCEPT);
+}
+
+void EndHostOperation()
+{
+    if (!HostExceptionsDeferred()) SetStatusFromHostExceptions();
+}
+
 uint16_t GetTag()
 {
     uint16_t tags = 0;
