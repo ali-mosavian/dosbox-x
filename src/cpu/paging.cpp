@@ -1434,7 +1434,7 @@ void PAGING_Enable(bool enabled) {
 //		LOG(LOG_PAGING,LOG_NORMAL)("Enabled");
 		PAGING_SetDirBase(paging.cr3);
 #if C_DYNREC
-		CPU_Core_Dynrec_ForgetBlockLookups(); // they map linear addresses as physical
+		CPU_Core_Dynrec_PagingEnabled();
 #endif
 	}
 	PAGING_ClearTLB();

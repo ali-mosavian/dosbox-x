@@ -872,16 +872,29 @@ static GenCallSync gen_call_sync = CALL_SYNC_FULL;
 // calls run on every path through the code that follows them
 static bool gen_call_unconditional = false;
 
+static bool dyn_call_may_fault(const void * func);
+static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d);
+static void dyn_check_guarded_fault(void);
+
 template <typename T> static void INLINE gen_call_function_raw(const T func) {
     const GenCallSync sync = gen_call_sync;
+    const bool guarded = dyn_call_may_fault((const void *)func);
     if (sync != CALL_SYNC_NONE) gen_sync_pinned_regs(true);
-    cache_addd( MOVZ64(temp1, ((uint64_t)func) & 0xffff, 0) );            // movz dest_reg, #(func & 0xffff)
-    cache_addd( MOVK64(temp1, (((uint64_t)func) >> 16) & 0xffff, 16) );   // movk dest_reg, #((func >> 16) & 0xffff), lsl #16
-    cache_addd( MOVK64(temp1, (((uint64_t)func) >> 32) & 0xffff, 32) );   // movk dest_reg, #((func >> 32) & 0xffff), lsl #32
-    cache_addd( MOVK64(temp1, (((uint64_t)func) >> 48) & 0xffff, 48) );   // movk dest_reg, #((func >> 48) & 0xffff), lsl #48
+    uint64_t target = (uint64_t)func;
+    if (guarded) {
+        gen_mov_qword_to_reg_imm(temp1, target);
+        gen_mov_qword_to_reg_imm(temp2, (uint64_t)&dyn_guarded_func);
+        cache_addd( STR64_IMM(temp1, temp2, 0) );                          // str temp1, [temp2]
+        target = (uint64_t)dyn_call_guarded;
+    }
+    cache_addd( MOVZ64(temp1, target & 0xffff, 0) );                       // movz dest_reg, #(func & 0xffff)
+    cache_addd( MOVK64(temp1, (target >> 16) & 0xffff, 16) );             // movk dest_reg, #((func >> 16) & 0xffff), lsl #16
+    cache_addd( MOVK64(temp1, (target >> 32) & 0xffff, 32) );             // movk dest_reg, #((func >> 32) & 0xffff), lsl #32
+    cache_addd( MOVK64(temp1, (target >> 48) & 0xffff, 48) );             // movk dest_reg, #((func >> 48) & 0xffff), lsl #48
     cache_addd( BLR_REG(temp1) );      // blr temp1
     if (sync == CALL_SYNC_FULL) gen_sync_pinned_regs(false);
     if (sync != CALL_SYNC_NONE && gen_call_unconditional && !gen_pinned_out_of_line) gen_pinned_unsaved = 0;
+    if (guarded) dyn_check_guarded_fault();
 }
 
 // generate a call to a function with paramcount parameters
@@ -917,6 +930,7 @@ static void INLINE gen_load_param_mem(Bitu mem,Bitu param) {
 }
 
 // jump to an address pointed at by ptr, offset is in imm
+#ifndef DRC_USE_PATCHED_LINKS
 static void gen_jmp_ptr(void * ptr,Bits imm=0) {
 	gen_sync_pinned_regs(true);
 	if (!gen_mov_memval_to_reg(temp3, ptr, 8)) {
@@ -935,6 +949,7 @@ static void gen_jmp_ptr(void * ptr,Bits imm=0) {
 
 	cache_addd( BR(temp1) );      // br temp1
 }
+#endif
 
 // short conditional jump (+-127 bytes) if register is zero
 // the destination is set by gen_fill_branch() later

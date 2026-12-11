@@ -647,8 +647,31 @@ template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_mm(const T
 enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal};
 
 
+// Helpers that touch guest memory without the _checked accessors. Under paging
+// generated code calls them through dyn_call_guarded, so a page fault leaves
+// the block at the faulting instruction instead of being handled inside them.
+static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d) {
+	const bool saved=dosbox_allow_nonrecursive_page_fault;
+	dosbox_allow_nonrecursive_page_fault=true;
+	Bitu ret=0;
+	try {
+		ret=((Bitu (*)(Bitu,Bitu,Bitu,Bitu))dyn_guarded_func)(a,b,c,d);
+	} catch (const GuestPageFaultException& pf) {
+		PAGING_ClearTLB(); // the guest is likely to change its page tables
+		paging.cr2=pf.lin_addr;
+		cpu.exception.which=EXCEPTION_PF;
+		cpu.exception.error=pf.faultcode;
+		dyn_guarded_fault=true;
+	}
+	dosbox_allow_nonrecursive_page_fault=saved;
+	return ret;
+}
+
+
+
 // function that is called on exceptions
 static BlockReturnDynRec DynRunException(uint32_t eip_add,uint32_t cycle_sub) {
+	dyn_guarded_fault=false;
 	reg_eip+=eip_add;
 	CPU_Cycles-=cycle_sub;
 	if (cpu.exception.which==SMC_CURRENT_BLOCK) return BR_SMCBlock;

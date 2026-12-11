@@ -28,9 +28,12 @@
 
 #include "cpu.h"
 #include "mem.h"
+#include "paging.h"
 #include "regs.h"
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
+void CPU_Core_Dynrec_Cache_Reset(void);
+extern bool use_dynamic_core_with_paging;
 
 namespace
 {
@@ -326,6 +329,96 @@ TEST_F(DynrecTest, RewrittenBlockUnlinksJumpsToIt)
 
     EXPECT_EQ(reg_ax, 50);
     EXPECT_EQ(reg_bx, 100);
+}
+
+
+/* Resetting the cache emitted the block-link return code again, by then
+   branching to the shared return code at its own address: the first block
+   to leave through a link afterwards hung. */
+TEST_F(DynrecTest, LinksWorkAfterCacheReset)
+{
+    CPU_Core_Dynrec_Cache_Reset();
+    reg_ecx = 3;
+    Run({
+        0xe2, 0xfe, // loop $
+    });
+    EXPECT_EQ(reg_cx, 0);
+}
+
+/* A page fault inside a helper that generated code calls (rep stosb here)
+   was handled by running the guest's handler nested inside that helper, so
+   a handler that never returns hung the core. It must leave the block at the
+   faulting instruction, with the progress made so far, like 86Box does. */
+TEST_F(DynrecTest, PageFaultInHelperLeavesBlock)
+{
+    const PhysPt page_dir = 0x10000, page_table = 0x11000, gdt = 0x12000, idt = 0x13000;
+    const PhysPt code = 0x20000, handler = 0x21000, stack = 0x30000, missing = 0x40000;
+    auto write = [](PhysPt at, std::vector<uint8_t> bytes) {
+        for (size_t i = 0; i < bytes.size(); i++) phys_writeb(at + i, bytes[i]);
+    };
+    for (PhysPt page = 0; page < 0x400000; page += 4096)
+        phys_writed(page_table + (page >> 12) * 4, page == missing ? 0 : page | 3);
+    phys_writed(page_dir, page_table | 3);
+    for (unsigned i = 1; i < 1024; i++) phys_writed(page_dir + i * 4, 0);
+    const uint32_t descriptors[] = {0, 0, 0x0000ffff, 0x00cf9a00, 0x0000ffff, 0x00cf9200};
+    for (unsigned i = 0; i < 6; i++) phys_writed(gdt + i * 4, descriptors[i]);
+    phys_writed(idt + 14 * 8, (0x08 << 16) | (handler & 0xffff));
+    phys_writed(idt + 14 * 8 + 4, (handler & 0xffff0000) | 0x8e00);
+    write(code, {
+        0xb9, 0x08, 0x00, 0x00, 0x00, // mov ecx,8
+        0xbf, 0xfc, 0xff, 0x03, 0x00, // mov edi,3fffch
+        0xb0, 0xaa,                   // mov al,0aah
+        0xf3, 0xaa,                   // rep stosb
+        0xeb, 0xfe,                   // jmp $
+    });
+    write(handler, {0xb8, 0x34, 0x12, 0x00, 0x00, 0xeb, 0xfe}); // mov eax,1234h; jmp $
+
+    const auto saved_gdt = cpu.gdt;
+    const auto saved_idt = cpu.idt;
+    const bool saved_big = cpu.code.big;
+    const bool saved_stack_big = cpu.stack.big;
+    const Bitu saved_cpl = cpu.cpl;
+    const bool saved_with_paging = use_dynamic_core_with_paging;
+    CPU_Decoder * const saved_decoder = cpudecoder;
+    use_dynamic_core_with_paging = true;
+    cpu.gdt.SetBase(gdt);
+    cpu.gdt.SetLimit(23);
+    cpu.idt.SetBase(idt);
+    cpu.idt.SetLimit(0x7ff);
+    CPU_SET_CRX(3, page_dir);
+    CPU_SET_CRX(0, cpu.cr0 | CR0_PROTECTION | CR0_PAGING);
+    cpu.cpl = 0;
+    cpu.code.big = true;
+    Segs.val[cs] = 0x08;
+    Segs.phys[cs] = 0;
+    CPU_SetSegGeneral(ds, 0x10);
+    CPU_SetSegGeneral(es, 0x10);
+    CPU_SetSegGeneral(ss, 0x10);
+    reg_esp = stack;
+    reg_eip = code;
+
+    for (int i = 0; i < 100 && (i == 0 || mem_readw(reg_eip) != 0xfeeb); i++) {
+        CPU_Cycles = 100000;
+        CPU_Core_Dynrec_Run();
+    }
+    const uint32_t eip = reg_eip, eax = reg_eax, ecx = reg_ecx, edi = reg_edi;
+    const uint32_t cr2 = paging.cr2;
+
+    CPU_SET_CRX(0, saved_cr0);
+    cpu.gdt = saved_gdt;
+    cpu.idt = saved_idt;
+    cpu.code.big = saved_big;
+    cpu.stack.big = saved_stack_big;
+    cpu.cpl = saved_cpl;
+    cpudecoder = saved_decoder;
+    use_dynamic_core_with_paging = saved_with_paging;
+
+    EXPECT_EQ(eip, handler + 5);
+    EXPECT_EQ(eax, 0x1234u);
+    EXPECT_EQ(cr2, missing);
+    EXPECT_EQ(ecx, 4u);
+    EXPECT_EQ(edi, missing);
+    EXPECT_EQ(phys_readd(missing - 4), 0xaaaaaaaau);
 }
 
 }

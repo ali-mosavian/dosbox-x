@@ -82,6 +82,10 @@ static struct {
 static uint8_t * cache_code_start_ptr=NULL;
 static uint8_t * cache_code=NULL;
 static uint8_t * cache_code_link_blocks=NULL;
+// function dyn_call_guarded calls, and whether it raised a page fault
+static void * dyn_guarded_func=nullptr;
+static bool dyn_guarded_fault=false;
+
 // room for each block linkage return, see cache_init
 static const Bitu LINK_BLOCK_SIZE=128;
 
@@ -691,18 +695,7 @@ static void cache_reset(void) {
 		block->cache.size=CACHE_TOTAL;
 		block->cache.next=nullptr;								//Last block in the list
 
-		/* Setup the default blocks for block linkage returns */
-#ifdef DRC_PINNED_GUEST_REGS
-		gen_epilogue=nullptr;
-#endif
-		cache.pos=&cache_code_link_blocks[0];
-		link_blocks[0].cache.start=cache.pos;
-		link_blocks[0].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[0].cache.start);
-		dyn_return(BR_Link1,false);
-		cache.pos=&cache_code_link_blocks[LINK_BLOCK_SIZE];
-		link_blocks[1].cache.start=cache.pos;
-		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
-		dyn_return(BR_Link2,false);
+		// the code in cache_code_link_blocks stays as cache_init made it
 		DynBlockLookupReset();
 		cache.free_pages=nullptr;
 		cache.last_page=nullptr;
@@ -755,9 +748,6 @@ static void cache_init(bool enable) {
 			block->cache.next=nullptr;						// last block in the list
 		}
 		// setup the default blocks for block linkage returns
-#ifdef DRC_PINNED_GUEST_REGS
-		gen_epilogue=nullptr;
-#endif
 		cache.pos=&cache_code_link_blocks[0];
 		link_blocks[0].cache.start=cache.pos;
 		link_blocks[0].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[0].cache.start);

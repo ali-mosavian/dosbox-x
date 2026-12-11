@@ -225,6 +225,7 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 */
 
 extern bool use_dynamic_core_with_paging;
+
 extern int dynamic_core_cache_block_size;
 
 static bool paging_warning = true;
@@ -438,8 +439,8 @@ void CPU_Core_Dynrec_Init(void) {
 #endif
 }
 
-void CPU_Core_Dynrec_ForgetBlockLookups(void) {
-	if (cache_initialized) DynBlockLookupReset();
+void CPU_Core_Dynrec_PagingEnabled(void) {
+	if (cache_initialized) DynBlockLookupReset(); // it maps linear addresses as physical
 }
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {

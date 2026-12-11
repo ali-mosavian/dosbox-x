@@ -23,6 +23,38 @@
 #include "decoder_opcodes.h"
 
 #include "dyn_fpu.h"
+
+// Leaves the block like an exception check if dyn_call_guarded caught a fault.
+static void dyn_check_guarded_fault(void) {
+	gen_mov_byte_to_reg_low(FC_OP2,&dyn_guarded_fault);
+	dyn_check_exception(FC_OP2);
+}
+
+// see dyn_call_guarded
+static bool dyn_call_may_fault(const void * func) {
+	static const void * const helpers[]={
+		(void*)dynrec_push_word,(void*)dynrec_push_dword,(void*)dynrec_pop_word,(void*)dynrec_pop_dword,
+		(void*)dynrec_pusha_word,(void*)dynrec_pusha_dword,(void*)dynrec_popa_word,(void*)dynrec_popa_dword,
+		(void*)dynrec_leave_word,(void*)dynrec_leave_dword,
+		(void*)dynrec_movsb_word,(void*)dynrec_movsw_word,(void*)dynrec_movsd_word,
+		(void*)dynrec_movsb_dword,(void*)dynrec_movsw_dword,(void*)dynrec_movsd_dword,
+		(void*)dynrec_stosb_word,(void*)dynrec_stosw_word,(void*)dynrec_stosd_word,
+		(void*)dynrec_stosb_dword,(void*)dynrec_stosw_dword,(void*)dynrec_stosd_dword,
+		(void*)dynrec_lodsb_word,(void*)dynrec_lodsw_word,(void*)dynrec_lodsd_word,
+		(void*)dynrec_lodsb_dword,(void*)dynrec_lodsw_dword,(void*)dynrec_lodsd_dword,
+		(void*)CPU_CALL,(void*)CPU_JMP,(void*)CPU_RET,(void*)CPU_IRET,(void*)CPU_Interrupt,
+		(void*)CPU_ENTER,(void*)CPU_PUSHF,(void*)CPU_POPF,(void*)CPU_PopSeg,(void*)CPU_SetSegGeneral,
+		(void*)CPU_LGDT,(void*)CPU_LIDT,(void*)CPU_LLDT,(void*)CPU_LTR,(void*)CPU_VERR,(void*)CPU_VERW,
+		(void*)FPU_FLD_F32,(void*)FPU_FLD_F64,(void*)FPU_FLD_F80,(void*)FPU_FLD_I16,(void*)FPU_FLD_I32,(void*)FPU_FLD_I64,
+		(void*)FPU_FLD_F32_EA,(void*)FPU_FLD_F64_EA,(void*)FPU_FLD_I16_EA,(void*)FPU_FLD_I32_EA,
+		(void*)FPU_FST_F32,(void*)FPU_FST_F64,(void*)FPU_FST_F80,(void*)FPU_FST_I16,(void*)FPU_FST_I32,(void*)FPU_FST_I64,
+		(void*)FPU_FISTTP_I16,(void*)FPU_FISTTP_I32,(void*)FPU_FISTTP_I64,(void*)FPU_FBLD,(void*)FPU_FBST,
+		(void*)FPU_FLDCW,(void*)FPU_FNSTCW,(void*)FPU_FNSTSW,
+		(void*)FPU_FSAVE,(void*)FPU_FRSTOR,(void*)FPU_FSTENV,(void*)FPU_FLDENV,
+	};
+	for (const void * helper : helpers) if (helper==func) return true;
+	return false;
+}
 #include <stddef.h>
 
 static void dyn_fpu_check_irqrequest()
