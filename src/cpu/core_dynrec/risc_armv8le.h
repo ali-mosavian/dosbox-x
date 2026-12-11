@@ -1077,6 +1077,12 @@ static DRC_PTR_SIZE_IM gen_tlb_write(HostReg reg_addr,HostReg reg_val,Bitu size)
 	return slow;
 }
 
+// x86 imul of 32-bit operands: dst = (int64)a * (int64)b
+#define DRC_INLINE_IMUL
+static void gen_imul_dword(HostReg dst,HostReg a,HostReg b) {
+	cache_addd( 0x9b207c00 + dst + (a << 5) + (b << 16) );            // smull dst, a, b
+}
+
 // Byte offset of field from base, if a 32-bit load or store reaches it.
 static bool gen_word_offset(const void* field,const void* base,uint32_t &offset) {
 	if ((uint64_t)field<(uint64_t)base || ((uint64_t)field-(uint64_t)base)&3) return false;
@@ -1712,6 +1718,12 @@ static void gen_fpu_st0_to_raw(FpuMemType type,HostReg dst) {
 // called when a call to a function can be replaced by a
 // call to a simpler function
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+	if (!fct_ptr) {
+		// a call whose only work is the flags: drop it (gen_call_function_raw
+		// without sync: four moves and the blr)
+		for (int k=0;k<5;k++) *(uint32_t*)(pos+4*k)=NOP;
+		return;
+	}
 	if ((*(uint32_t*)(pos+16) & 0xffe0001f)==MOVZ64(temp3, 0, 0)) {
 		// gen_flags_op: keep the op, drop the flags
 		if (flags_type==t_INCd || flags_type==t_DECd) {

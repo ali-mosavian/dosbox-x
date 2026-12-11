@@ -721,6 +721,22 @@ static void dyn_load_seg_off_ea(uint8_t seg) {
 
 
 
+#ifdef DRC_INLINE_IMUL
+// Calls flags(FC_OP1 = 64-bit product), which returns its low half in
+// FC_RETOP; dropped while no later instruction reads the flags, x0 already
+// holds that half then. The flags of the instructions before stay: imul keeps
+// their SF, ZF, AF and PF.
+template <typename T> static void dyn_imul_flags_call(const T flags) {
+	AcquireFlags(FMASK_TEST);
+	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)cache.pos;
+	const GenCallSync sync=gen_call_sync;
+	gen_call_sync=CALL_SYNC_NONE;
+	gen_call_function_raw(flags);
+	gen_call_sync=sync;
+	InvalidateFlagsPartially((void(*)(void))nullptr,pos,t_UNKNOWN);
+}
+#endif
+
 static void dyn_imul_gvev(Bitu immsize) {
 	dyn_get_modrm();
 	if (decode.modrm.mod<3) {
@@ -748,8 +764,14 @@ static void dyn_imul_gvev(Bitu immsize) {
 			break;
 	}
 
-	if (decode.big_op) gen_call_function_raw(dynrec_dimul_dword);
-	else gen_call_function_raw(dynrec_dimul_word);
+	if (decode.big_op) {
+#ifdef DRC_INLINE_IMUL
+		gen_imul_dword(FC_OP1,FC_OP1,FC_OP2);
+		dyn_imul_flags_call(dynrec_dimul_dword_flags);
+#else
+		gen_call_function_raw(dynrec_dimul_dword);
+#endif
+	} else gen_call_function_raw(dynrec_dimul_word);
 
 	MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.reg,decode.big_op);
 }
@@ -1037,6 +1059,15 @@ static void dyn_grp3_ev(void) {
 		else gen_call_function_raw(dynrec_mul_word);
 		return;
 	case 0x5:	// imul Eb
+#if defined(DRC_INLINE_IMUL) && defined(DRC_PINNED_GUEST_REGS)
+		if (decode.big_op) {
+			gen_imul_dword(FC_OP1,gen_pinned_guest(DRC_REG_EAX,false),FC_OP1);
+			cache_addd( UBFM64(gen_pinned_guest(DRC_REG_EDX,true), FC_OP1, 32, 63) );   // lsr edx, x0, #32
+			dyn_imul_flags_call(dynrec_imul_dword_flags);
+			gen_mov_regs(gen_pinned_guest(DRC_REG_EAX,true),FC_RETOP);
+			return;
+		}
+#endif
 		if (decode.big_op) gen_call_function_raw(dynrec_imul_dword);
 		else gen_call_function_raw(dynrec_imul_word);
 		return;

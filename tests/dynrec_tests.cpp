@@ -591,6 +591,33 @@ TEST_F(DynrecTest, LongX87BlockFitsItsCacheBlock)
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(4096 * 3));  // CACHE_MAXSIZE
 }
 
+/* 32-bit imul multiplies in generated code and calls C only for flags a
+   later instruction reads: jo after an overflowing imul, and the one-operand
+   form's EDX, which the call's 32-bit return value must not clobber. */
+TEST_F(DynrecTest, ImulInGeneratedCode)
+{
+    Run({
+        0x66, 0xbf, 0x05, 0x00, 0x00, 0x00, // mov edi,5
+        0x66, 0xb8, 0x00, 0x00, 0x01, 0x00, // mov eax,10000h
+        0x66, 0xbb, 0x00, 0x00, 0x01, 0x00, // mov ebx,10000h
+        0x66, 0xf7, 0xeb,                   // imul ebx: edx:eax = 1:0
+        0x70, 0x00,                         // jo +0: keeps its flags call
+        0x66, 0x89, 0xd6,                   // mov esi,edx
+        0x66, 0xb9, 0x03, 0x00, 0x00, 0x00, // mov ecx,3
+        0x66, 0x6b, 0xc9, 0xfe,             // imul ecx,ecx,-2: -6
+        0x66, 0x0f, 0xaf, 0xdb,             // imul ebx,ebx: overflows
+        0x70, 0x02,                         // jo +2
+        0xeb, 0x03,                         // jmp +3
+        0x66, 0x31, 0xff,                   // xor edi,edi (on jo)
+        0x66, 0x31, 0xc0,                   // xor eax,eax: flags of the imuls dead after
+    });
+
+    EXPECT_EQ(reg_esi, 1u);
+    EXPECT_EQ(reg_ecx, 0xfffffffau);
+    EXPECT_EQ(reg_ebx, 0u);
+    EXPECT_EQ(reg_edi, 0u);
+}
+
 /* fcom, fnstsw ax, fldcw and fist run in generated code on host doubles; fist
    rounds as the control word's RC says. */
 TEST_F(DynrecTest, FpuCompareAndIntegerStores)

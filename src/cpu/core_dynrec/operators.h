@@ -1723,6 +1723,28 @@ static uint16_t DRC_CALL_CONV dynrec_dimul_word(uint16_t op1,uint16_t op2) {
 	return (uint16_t)(res & 0xffff);
 }
 
+// The flags of imul from its 64-bit product; generated code multiplies and
+// calls these only while the flags are needed (see dyn_imul_flags_call).
+// The two-operand form keeps dynrec_dimul_dword's bounds.
+static uint32_t DRC_CALL_CONV dynrec_dimul_dword_flags(int64_t res) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_dimul_dword_flags(int64_t res) {
+	FillFlagsNoCFOF();
+	const bool overflow=!((res>-((int64_t)(2147483647)+1)) && (res<(int64_t)2147483647));
+	SETFLAGBIT(CF,overflow);
+	SETFLAGBIT(OF,overflow);
+	return (uint32_t)res;
+}
+
+static uint32_t DRC_CALL_CONV dynrec_imul_dword_flags(int64_t res) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_imul_dword_flags(int64_t res) {
+	FillFlagsNoCFOF();
+	const bool overflow=res!=(int64_t)(int32_t)res;
+	SETFLAGBIT(CF,overflow);
+	SETFLAGBIT(OF,overflow);
+	return (uint32_t)res;
+}
+
+#ifndef DRC_INLINE_IMUL
 static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) {
 	FillFlagsNoCFOF();
@@ -1736,6 +1758,7 @@ static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) {
 	}
 	return (int32_t)res;
 }
+#endif
 
 
 
