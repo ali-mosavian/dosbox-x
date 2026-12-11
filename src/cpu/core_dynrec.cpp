@@ -307,6 +307,13 @@ Bits CPU_Core_Dynrec_Run(void) {
 			}
 		}
 
+		if (!paging.enabled) {
+			const Bitu slot=DynBlockLookupSlot(ip_point);
+			dyn_block_lookup[slot].ip=ip_point;
+			dyn_block_lookup[slot].xstart=block->cache.xstart;
+			dyn_block_lookup_block[slot]=block;
+		}
+
 run_block:
 		cache.block.running=nullptr;
 		// now we're ready to run the dynamic code block
@@ -429,6 +436,10 @@ void CPU_Core_Dynrec_Init(void) {
 #if defined(WIN32) && defined(_M_ARM)
     is_win10 = IsWin10OrGreater();
 #endif
+}
+
+void CPU_Core_Dynrec_ForgetBlockLookups(void) {
+	if (cache_initialized) DynBlockLookupReset();
 }
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {

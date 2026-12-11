@@ -99,6 +99,7 @@ static void dyn_eatree() {
 
 
 static void dyn_fpu_esc0(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm(); 
 	if (decode.modrm.mod == 3) { 
 		dyn_fpu_top();
@@ -143,6 +144,7 @@ static void dyn_fpu_esc0(){
 
 
 static void dyn_fpu_esc1(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		switch (decode.modrm.reg){
@@ -325,6 +327,7 @@ static void dyn_fpu_esc1(){
 }
 
 static void dyn_fpu_esc2(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		switch(decode.modrm.reg){
@@ -378,6 +381,7 @@ static void dyn_fpu_esc2(){
 }
 
 static void dyn_fpu_esc3(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		switch (decode.modrm.reg) {
@@ -471,6 +475,7 @@ static void dyn_fpu_esc3(){
 }
 
 static void dyn_fpu_esc4(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		switch(decode.modrm.reg){
@@ -521,6 +526,7 @@ static void dyn_fpu_esc4(){
 }
 
 static void dyn_fpu_esc5(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		dyn_fpu_top();
@@ -591,6 +597,7 @@ static void dyn_fpu_esc5(){
 }
 
 static void dyn_fpu_esc6(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		switch(decode.modrm.reg){
@@ -652,6 +659,7 @@ static void dyn_fpu_esc6(){
 }
 
 static void dyn_fpu_esc7(){
+	DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES;
 	dyn_get_modrm();
 	if (decode.modrm.mod == 3) {
 		switch (decode.modrm.reg){

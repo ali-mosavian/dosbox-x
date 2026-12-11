@@ -411,6 +411,7 @@ template <typename T> static void gen_call_flags_op(const T func,Bitu flags_type
 }
 
 static void dyn_dop_byte_gencall(DualOps op) {
+	DYN_CALLS_PURE;
 	switch (op) {
 		case DOP_ADD:
 			InvalidateFlags(dynrec_add_byte_simple,t_ADDb);
@@ -455,6 +456,7 @@ static void dyn_dop_byte_gencall(DualOps op) {
 }
 
 static void dyn_dop_word_gencall(DualOps op,bool dword) {
+	DYN_CALLS_PURE;
 	if (dword) {
 		switch (op) {
 			case DOP_ADD:
@@ -683,6 +685,7 @@ static uint32_t DRC_CALL_CONV dynrec_neg_dword_simple(uint32_t op) {
 
 
 static void dyn_sop_byte_gencall(SingleOps op) {
+	DYN_CALLS_PURE;
 	switch (op) {
 		case SOP_INC:
 			InvalidateFlagsPartially(dynrec_inc_byte_simple,t_INCb);
@@ -704,6 +707,7 @@ static void dyn_sop_byte_gencall(SingleOps op) {
 }
 
 static void dyn_sop_word_gencall(SingleOps op,bool dword) {
+	DYN_CALLS_PURE;
 	if (dword) {
 		switch (op) {
 			case SOP_INC:
@@ -1131,6 +1135,7 @@ static uint32_t DRC_CALL_CONV dynrec_sar_dword_simple(uint32_t op1,uint8_t op2) 
 }
 
 static void dyn_shift_byte_gencall(ShiftOps op) {
+	DYN_CALLS_PURE;
 	switch (op) {
 		case SHIFT_ROL:
 			InvalidateFlagsPartially(dynrec_rol_byte_simple,t_ROLb);
@@ -1166,6 +1171,7 @@ static void dyn_shift_byte_gencall(ShiftOps op) {
 }
 
 static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
+	DYN_CALLS_PURE;
 	if (dword) {
 		switch (op) {
 			case SHIFT_ROL:
@@ -1316,6 +1322,7 @@ static uint32_t DRC_CALL_CONV dynrec_dshr_dword_simple(uint32_t op1,uint32_t op2
 }
 
 static void dyn_dpshift_word_gencall(bool left) {
+	DYN_CALLS_PURE;
 	if (left) {
 		DRC_PTR_SIZE_IM proc_addr=gen_call_function_R3(dynrec_dshl_word,FC_OP3);
 		InvalidateFlagsPartially(dynrec_dshl_word_simple,proc_addr,t_DSHLw);
@@ -1326,6 +1333,7 @@ static void dyn_dpshift_word_gencall(bool left) {
 }
 
 static void dyn_dpshift_dword_gencall(bool left) {
+	DYN_CALLS_PURE;
 	if (left) {
 		DRC_PTR_SIZE_IM proc_addr=gen_call_function_R3(dynrec_dshl_dword,FC_OP3);
 		InvalidateFlagsPartially(dynrec_dshl_dword_simple,proc_addr,t_DSHLd);
@@ -1420,6 +1428,7 @@ static bool dyn_branchflag_from_result(BranchTypes btype,bool &taken_if_zero) {
 }
 
 static void dyn_branchflag_to_reg(BranchTypes btype) {
+	DYN_CALLS_PURE;
 	switch (btype) {
 		case BR_O:gen_call_function_raw(dynrec_get_of);break;
 		case BR_NO:gen_call_function_raw(dynrec_get_nof);break;

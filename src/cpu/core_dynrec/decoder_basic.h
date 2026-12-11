@@ -518,6 +518,33 @@ static INLINE void dyn_set_eip_end(HostReg reg,uint32_t imm=0) {
 
 
 
+#ifdef DRC_PINNED_GUEST_REGS
+// Calls emitted while one lives skip the pinned register sync they do not need:
+// pure calls touch no guest register and cannot fault out of generated code,
+// calls with no register writes may read them or fault.
+// Unconditional calls also let later ones skip storing what they stored.
+struct DynCallSync {
+	DynCallSync(GenCallSync sync, bool unconditional)
+	        : saved(gen_call_sync), saved_unconditional(gen_call_unconditional) {
+		gen_call_sync = sync;
+		gen_call_unconditional = unconditional;
+	}
+	~DynCallSync() {
+		gen_call_sync = saved;
+		gen_call_unconditional = saved_unconditional;
+	}
+	GenCallSync saved;
+	bool saved_unconditional;
+};
+#define DYN_CALLS_PURE DynCallSync dyn_call_sync(CALL_SYNC_NONE, false)
+#define DYN_CALLS_NO_REG_WRITES DynCallSync dyn_call_sync(CALL_SYNC_STORE, false)
+#define DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES DynCallSync dyn_call_sync(CALL_SYNC_STORE, true)
+#else
+#define DYN_CALLS_PURE
+#define DYN_CALLS_NO_REG_WRITES
+#define DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES
+#endif
+
 // the following functions generate function calls
 // parameters are loaded by generating code using gen_load_param_ which
 // is architecture dependent
@@ -647,7 +674,43 @@ static void dyn_return(BlockReturnDynRec retcode,bool ret_exception=false) {
 	if (!ret_exception) {
 		gen_mov_dword_to_reg_imm(FC_RETOP,retcode);
 	}
+#ifdef DRC_PINNED_GUEST_REGS
+	if (ret_exception) {
+		gen_return_function_after_call();
+		return;
+	}
+#endif
 	gen_return_function();
+}
+
+// Points the link's jump straight at the code of the block it links to.
+void CacheBlockDynRec::PatchLink(Bitu index) {
+#ifdef DRC_USE_PATCHED_LINKS
+	if (!link[index].site) return;
+	const bool was_rx=!cache_rw_mapped;
+	if (was_rx) cache_remap_rw();
+	gen_patch_jmp(link[index].site,link[index].to->cache.xstart);
+	if (was_rx) cache_remap_rx();
+#else
+	(void)index;
+#endif
+}
+
+// Ends the block with a jump along link index, which returns BR_Link1/2 until linked.
+static void dyn_jmp_link(Bitu index) {
+#ifdef DRC_USE_PATCHED_LINKS
+	decode.block->link[index].site=gen_jmp_patchable(link_blocks[index].cache.xstart);
+#else
+	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
+#endif
+}
+
+// Returns BR_Normal to the dispatcher unless generated code finds the next block itself.
+static void dyn_return_via_lookup(void) {
+#ifdef DRC_USE_BLOCK_LOOKUP
+	gen_block_lookup();
+#endif
+	dyn_return(BR_Normal);
 }
 
 static void dyn_run_code(void) {
@@ -658,16 +721,21 @@ static void dyn_run_code(void) {
 // fill in code at the end of the block that contains rarely-executed code
 // which is executed conditionally (like exceptions)
 static void dyn_fill_blocks(void) {
+#ifdef DRC_PINNED_GUEST_REGS
+	gen_pinned_out_of_line=true;
+#endif
 	for (Bitu sct=0; sct<used_save_info_dynrec; sct++) {
 		gen_fill_branch_long(save_info_dynrec[sct].branch_pos);
 		switch (save_info_dynrec[sct].type) {
-			case db_exception:
+			case db_exception: {
 				// code for exception handling, load cycles and call DynRunException
+				DYN_CALLS_NO_REG_WRITES;  // dyn_return leaves cpu_regs as the call left it
 				decode.cycles=save_info_dynrec[sct].cycles;
 				if (cpu.code.big) gen_call_function_II(DynRunException,save_info_dynrec[sct].eip_change,save_info_dynrec[sct].cycles);
 				else gen_call_function_II(DynRunException,save_info_dynrec[sct].eip_change&0xffff,save_info_dynrec[sct].cycles);
 				dyn_return(BR_Normal,true);
 				break;
+			}
 			case cycle_check:
 				// cycles are <=0 so exit the core
 				dyn_return(BR_Cycles);
@@ -810,6 +878,7 @@ static DRC_PTR_SIZE_IM dyn_tlb_slow_path(DRC_PTR_SIZE_IM slow) {
 
 // read a byte from a given address and store it in reg_dst
 static void dyn_read_byte(HostReg reg_addr,HostReg reg_dst) {
+	DYN_CALLS_PURE;
 #ifdef DRC_USE_INLINE_TLB
 	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_read(reg_addr,reg_dst,1));
 #endif
@@ -822,6 +891,7 @@ static void dyn_read_byte(HostReg reg_addr,HostReg reg_dst) {
 #endif
 }
 static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
+	DYN_CALLS_PURE;
 #ifdef DRC_USE_INLINE_TLB
 	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_read(reg_addr,reg_dst,1));
 #endif
@@ -836,6 +906,7 @@ static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
 
 // write a byte from reg_val into the memory given by the address
 static void dyn_write_byte(HostReg reg_addr,HostReg reg_val) {
+	DYN_CALLS_PURE;
 #ifdef DRC_USE_INLINE_TLB
 	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_write(reg_addr,reg_val,1));
 #endif
@@ -851,6 +922,7 @@ static void dyn_write_byte(HostReg reg_addr,HostReg reg_val) {
 // read a 32bit (dword=true) or 16bit (dword=false) value
 // from a given address and store it in reg_dst
 static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
+	DYN_CALLS_PURE;
 #ifdef DRC_USE_INLINE_TLB
 	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_read(reg_addr,reg_dst,dword?4:2));
 #endif
@@ -867,6 +939,7 @@ static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
 // write a 32bit (dword=true) or 16bit (dword=false) value
 // from reg_val into the memory given by the address
 static void dyn_write_word(HostReg reg_addr,HostReg reg_val,bool dword) {
+	DYN_CALLS_PURE;
 #ifdef DRC_USE_INLINE_TLB
 	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_write(reg_addr,reg_val,dword?4:2));
 #endif

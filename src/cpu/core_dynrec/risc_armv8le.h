@@ -52,6 +52,12 @@
 // push and pop through the TLB inline, see gen_stack_op
 #define DRC_USE_INLINE_STACK
 
+// link blocks by patching a direct branch, see gen_jmp_patchable
+#define DRC_USE_PATCHED_LINKS
+
+// find the target of indirect branches in generated code, see gen_block_lookup
+#define DRC_USE_BLOCK_LOOKUP
+
 // register mapping
 typedef uint8_t HostReg;
 
@@ -197,15 +203,18 @@ typedef uint8_t HostReg;
 // used to hold the address of "cpu_regs" - preferably filled in function gen_run_code
 #define FC_REGS_ADDR HOST_r20
 
-// used to hold the address of "Segs" - preferably filled in function gen_run_code
-#define FC_SEGS_ADDR HOST_r21
-
-// used to hold the address of "core_dynrec.readdata" - filled in function gen_run_code
-#define readdata_addr HOST_r22
-
-// used to hold the addresses of "paging.tlb.read" and "paging.tlb.write" - filled in function gen_run_code
+// used to hold the address of "paging.tlb.read" - filled in function gen_run_code;
+// paging.tlb.write follows it
 #define tlb_read_addr HOST_r23
-#define tlb_write_addr HOST_r24
+
+// Guest general registers live in these host registers while generated code
+// runs, indexed by guest register number; ESP stays in cpu_regs. They are
+// loaded in gen_run_code, stored in gen_return_function, and synced around
+// calls to C, see gen_call_function_raw.
+#define DRC_PINNED_GUEST_REGS
+static const HostReg pinned_guest_reg[8] = {
+	HOST_r21, HOST_r22, HOST_r24, HOST_r25, HOST_zr, HOST_r26, HOST_r27, HOST_r28
+};
 
 // scratch registers of the inline TLB lookup
 #define tlb_page HOST_ip0
@@ -397,6 +406,57 @@ static void gen_mov_dword_to_reg_imm(HostReg dest_reg,uint32_t imm) {
 	}
 }
 
+// Pinned registers written since the block began; cpu_regs holds the others,
+// as every exit from a block stores the ones written in it. Of those, the ones
+// not stored since on every path to the code being generated are unsaved.
+// Code off the block's main path (gen_pinned_out_of_line) only knows dirty.
+static uint8_t gen_pinned_dirty = 0xff;
+static uint8_t gen_pinned_unsaved = 0xff;
+static bool gen_pinned_out_of_line = false;
+
+// Host register a guest register field of cpu_regs lives in, or HOST_zr.
+static HostReg gen_pinned_reg(uint64_t offset) {
+	return offset < 32 ? pinned_guest_reg[offset / 4] : HOST_zr;
+}
+
+// Reads size bytes at byte offset in cpu_regs from its pinned register.
+static bool gen_pinned_read(HostReg dest_reg, uint64_t offset, Bitu size) {
+	const HostReg pinned = gen_pinned_reg(offset);
+	if (pinned == HOST_zr) return false;
+	switch (size) {
+		case 4: cache_addd( MOV_REG_LSL_IMM(dest_reg, pinned, 0) ); break;              // mov dest_reg, pinned
+		case 2: cache_addd( UXTH(dest_reg, pinned) ); break;                             // uxth dest_reg, pinned
+		case 1: cache_addd( UBFM(dest_reg, pinned, (offset & 3) * 8, (offset & 3) * 8 + 7) ); break; // ubfx dest_reg, pinned, #lsb, #8
+		default: return false;
+	}
+	return true;
+}
+
+// Writes size bytes of src_reg at byte offset in cpu_regs to its pinned register.
+static bool gen_pinned_write(HostReg src_reg, uint64_t offset, Bitu size) {
+	const HostReg pinned = gen_pinned_reg(offset);
+	if (pinned == HOST_zr) return false;
+	gen_pinned_dirty |= 1 << (offset / 4);
+	gen_pinned_unsaved |= 1 << (offset / 4);
+	switch (size) {
+		case 4: cache_addd( MOV_REG_LSL_IMM(pinned, src_reg, 0) ); break;               // mov pinned, src_reg
+		case 2: cache_addd( BFI(pinned, src_reg, 0, 16) ); break;                        // bfi pinned, src_reg, #0, #16
+		case 1: cache_addd( BFI(pinned, src_reg, (offset & 3) * 8, 8) ); break;          // bfi pinned, src_reg, #lsb, #8
+		default: return false;
+	}
+	return true;
+}
+
+static bool gen_pinned_to_reg(HostReg dest_reg, void *data, Bitu size) {
+	const uint64_t offset = (uint64_t)data - (uint64_t)&cpu_regs;
+	return (uint64_t)data >= (uint64_t)&cpu_regs && gen_pinned_read(dest_reg, offset, size);
+}
+
+static bool gen_pinned_from_reg(HostReg src_reg, void *data, Bitu size) {
+	const uint64_t offset = (uint64_t)data - (uint64_t)&cpu_regs;
+	return (uint64_t)data >= (uint64_t)&cpu_regs && gen_pinned_write(src_reg, offset, size);
+}
+
 // helper function
 static bool gen_mov_memval_to_reg_helper(HostReg dest_reg, uint64_t data, Bitu size, HostReg addr_reg, uint64_t addr_data) {
 	switch (size) {
@@ -443,10 +503,8 @@ static bool gen_mov_memval_to_reg_helper(HostReg dest_reg, uint64_t data, Bitu s
 
 // helper function
 static bool gen_mov_memval_to_reg(HostReg dest_reg, void *data, Bitu size) {
-	if (gen_mov_memval_to_reg_helper(dest_reg, (uint64_t)data, size, FC_REGS_ADDR, (uint64_t)&cpu_regs)) return true;
-	if (gen_mov_memval_to_reg_helper(dest_reg, (uint64_t)data, size, readdata_addr, (uint64_t)&core_dynrec.readdata)) return true;
-	if (gen_mov_memval_to_reg_helper(dest_reg, (uint64_t)data, size, FC_SEGS_ADDR, (uint64_t)&Segs)) return true;
-	return false;
+	if (gen_pinned_to_reg(dest_reg, data, size)) return true;
+	return gen_mov_memval_to_reg_helper(dest_reg, (uint64_t)data, size, FC_REGS_ADDR, (uint64_t)&cpu_regs);
 }
 
 // helper function - move a 64bit constant value into dest_reg
@@ -557,10 +615,8 @@ static bool gen_mov_memval_from_reg_helper(HostReg src_reg, uint64_t data, Bitu 
 
 // helper function
 static bool gen_mov_memval_from_reg(HostReg src_reg, void *dest, Bitu size) {
-	if (gen_mov_memval_from_reg_helper(src_reg, (uint64_t)dest, size, FC_REGS_ADDR, (uint64_t)&cpu_regs)) return true;
-	if (gen_mov_memval_from_reg_helper(src_reg, (uint64_t)dest, size, readdata_addr, (uint64_t)&core_dynrec.readdata)) return true;
-	if (gen_mov_memval_from_reg_helper(src_reg, (uint64_t)dest, size, FC_SEGS_ADDR, (uint64_t)&Segs)) return true;
-	return false;
+	if (gen_pinned_from_reg(src_reg, dest, size)) return true;
+	return gen_mov_memval_from_reg_helper(src_reg, (uint64_t)dest, size, FC_REGS_ADDR, (uint64_t)&cpu_regs);
 }
 
 // helper function for gen_mov_word_from_reg
@@ -798,12 +854,34 @@ static INLINE void gen_lea(HostReg dest_reg,Bitu scale,Bits imm) {
 }
 
 // generate a call to a parameterless function
+// Moves the pinned guest registers to (store) or from cpu_regs; a store moves
+// only those cpu_regs may lack unless all.
+static void gen_sync_pinned_regs(bool store, bool all = false) {
+	const uint8_t stale = all ? 0xff : gen_pinned_out_of_line ? gen_pinned_dirty : gen_pinned_unsaved;
+	for (Bitu i = 0; i < 8; i++) {
+		if (pinned_guest_reg[i] == HOST_zr) continue;
+		if (store && !(stale & (1 << i))) continue;
+		if (store) cache_addd( STR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) ); // str pinned, [cpu_regs.regs[i]]
+		else cache_addd( LDR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) );     // ldr pinned, [cpu_regs.regs[i]]
+	}
+}
+
+// What a call to C needs of the pinned guest registers, see DynCallSync.
+enum GenCallSync { CALL_SYNC_FULL, CALL_SYNC_STORE, CALL_SYNC_NONE };
+static GenCallSync gen_call_sync = CALL_SYNC_FULL;
+// calls run on every path through the code that follows them
+static bool gen_call_unconditional = false;
+
 template <typename T> static void INLINE gen_call_function_raw(const T func) {
+    const GenCallSync sync = gen_call_sync;
+    if (sync != CALL_SYNC_NONE) gen_sync_pinned_regs(true);
     cache_addd( MOVZ64(temp1, ((uint64_t)func) & 0xffff, 0) );            // movz dest_reg, #(func & 0xffff)
     cache_addd( MOVK64(temp1, (((uint64_t)func) >> 16) & 0xffff, 16) );   // movk dest_reg, #((func >> 16) & 0xffff), lsl #16
     cache_addd( MOVK64(temp1, (((uint64_t)func) >> 32) & 0xffff, 32) );   // movk dest_reg, #((func >> 32) & 0xffff), lsl #32
     cache_addd( MOVK64(temp1, (((uint64_t)func) >> 48) & 0xffff, 48) );   // movk dest_reg, #((func >> 48) & 0xffff), lsl #48
     cache_addd( BLR_REG(temp1) );      // blr temp1
+    if (sync == CALL_SYNC_FULL) gen_sync_pinned_regs(false);
+    if (sync != CALL_SYNC_NONE && gen_call_unconditional && !gen_pinned_out_of_line) gen_pinned_unsaved = 0;
 }
 
 // generate a call to a function with paramcount parameters
@@ -840,6 +918,7 @@ static void INLINE gen_load_param_mem(Bitu mem,Bitu param) {
 
 // jump to an address pointed at by ptr, offset is in imm
 static void gen_jmp_ptr(void * ptr,Bits imm=0) {
+	gen_sync_pinned_regs(true);
 	if (!gen_mov_memval_to_reg(temp3, ptr, 8)) {
 		gen_mov_qword_to_reg_imm(temp1, (uint64_t)ptr);
 		cache_addd( LDR64_IMM(temp3, temp1, 0) );     // ldr temp3, [temp1]
@@ -932,7 +1011,14 @@ static void INLINE gen_fill_jump(DRC_PTR_SIZE_IM data) {
 // load the TLB entry of the page of reg_addr into tlb_entry and branch if it is
 // empty or if the access is unaligned (an aligned access cannot cross a page)
 // the destination is set by gen_fill_branch() later
-static DRC_PTR_SIZE_IM gen_tlb_lookup(HostReg tlb_addr,HostReg reg_addr,Bitu size) {
+static DRC_PTR_SIZE_IM gen_tlb_lookup(bool write,HostReg reg_addr,Bitu size) {
+	static_assert(offsetof(PagingBlock, tlb.write) - offsetof(PagingBlock, tlb.read) == 0x800000,
+	              "paging.tlb.write is 8 MiB after paging.tlb.read");
+	HostReg tlb_addr = tlb_read_addr;
+	if (write) {
+		cache_addd( 0x91400000 + tlb_entry + (tlb_read_addr << 5) + (0x800 << 10) ); // add tlb_entry, tlb_read_addr, #0x800, lsl #12
+		tlb_addr = tlb_entry;
+	}
 	cache_addd( UBFM(tlb_page, reg_addr, 12, 31) );                     // lsr tlb_page, reg_addr, #12
 	cache_addd( LDR64_REG_LSL_IMM(tlb_entry, tlb_addr, tlb_page, 1) );  // ldr tlb_entry, [tlb_addr, tlb_page, lsl #3]
 	if (size > 1) {
@@ -946,7 +1032,7 @@ static DRC_PTR_SIZE_IM gen_tlb_lookup(HostReg tlb_addr,HostReg reg_addr,Bitu siz
 // read size bytes at the linear address in reg_addr into reg_dst through the TLB
 // branches if the access needs the memory handlers, see gen_tlb_lookup
 static DRC_PTR_SIZE_IM gen_tlb_read(HostReg reg_addr,HostReg reg_dst,Bitu size) {
-	const DRC_PTR_SIZE_IM slow = gen_tlb_lookup(tlb_read_addr, reg_addr, size);
+	const DRC_PTR_SIZE_IM slow = gen_tlb_lookup(false, reg_addr, size);
 	switch (size) {
 		case 1: cache_addd( LDRB_REG_UXTW(reg_dst, tlb_entry, reg_addr) ); break;  // ldrb reg_dst, [tlb_entry, reg_addr, uxtw]
 		case 2: cache_addd( LDRH_REG_UXTW(reg_dst, tlb_entry, reg_addr) ); break;  // ldrh reg_dst, [tlb_entry, reg_addr, uxtw]
@@ -958,7 +1044,7 @@ static DRC_PTR_SIZE_IM gen_tlb_read(HostReg reg_addr,HostReg reg_dst,Bitu size) 
 // write size bytes of reg_val to the linear address in reg_addr through the TLB
 // branches if the access needs the memory handlers, see gen_tlb_lookup
 static DRC_PTR_SIZE_IM gen_tlb_write(HostReg reg_addr,HostReg reg_val,Bitu size) {
-	const DRC_PTR_SIZE_IM slow = gen_tlb_lookup(tlb_write_addr, reg_addr, size);
+	const DRC_PTR_SIZE_IM slow = gen_tlb_lookup(true, reg_addr, size);
 	switch (size) {
 		case 1: cache_addd( STRB_REG_UXTW(reg_val, tlb_entry, reg_addr) ); break;  // strb reg_val, [tlb_entry, reg_addr, uxtw]
 		case 2: cache_addd( STRH_REG_UXTW(reg_val, tlb_entry, reg_addr) ); break;  // strh reg_val, [tlb_entry, reg_addr, uxtw]
@@ -979,7 +1065,7 @@ static bool gen_word_offset(const void* field,const void* base,uint32_t &offset)
 template <typename T> static void gen_stack_op(bool push,Bitu size,const T func) {
 	uint32_t esp,mask,ss_phys;
 	if (!gen_word_offset(&reg_esp,&cpu_regs,esp) || !gen_word_offset(&cpu.stack.mask,&cpu_regs,mask) ||
-	    !gen_word_offset(&Segs.phys[ss],&Segs,ss_phys)) {
+	    !gen_word_offset(&Segs.phys[ss],&cpu_regs,ss_phys)) {
 		gen_call_function_raw(func);
 		return;
 	}
@@ -993,36 +1079,35 @@ template <typename T> static void gen_stack_op(bool push,Bitu size,const T func)
 	cache_addd( AND_REG_LSL_IMM(new_esp, new_esp, temp, 0) );           // and new_esp, new_esp, temp
 	cache_addd( EOR_REG_LSL_IMM(new_esp, new_esp, old_esp, 0) );        // eor new_esp, new_esp, old_esp
 	cache_addd( AND_REG_LSL_IMM(addr, push ? new_esp : old_esp, temp, 0) ); // and addr, esp, temp
-	cache_addd( LDR_IMM(temp, FC_SEGS_ADDR, ss_phys) );                 // ldr temp, [Segs.phys[ss]]
+	cache_addd( LDR_IMM(temp, FC_REGS_ADDR, ss_phys) );                 // ldr temp, [Segs.phys[ss]]
 	cache_addd( ADD_REG_LSL_IMM(addr, addr, temp, 0) );                 // add addr, addr, temp
 	const DRC_PTR_SIZE_IM slow = push ? gen_tlb_write(addr, FC_OP1, size)
 	                                  : gen_tlb_read(addr, FC_RETOP, size);
 	cache_addd( STR_IMM(new_esp, FC_REGS_ADDR, esp) );                  // str new_esp, [reg_esp]
 	const DRC_PTR_SIZE_IM done = gen_create_jump();
 	gen_fill_branch(slow);
+	const GenCallSync sync = gen_call_sync;
+	gen_call_sync = CALL_SYNC_STORE;    // the helper moves ESP only, which is not pinned
 	gen_call_function_raw(func);
+	gen_call_sync = sync;
 	gen_fill_jump(done);
 }
 
+
 static void gen_run_code(void) {
-	uint8_t *pos1, *pos2, *pos3;
-
-	cache_addd( 0xa9bc7bfd );                                           // stp fp, lr, [sp, #-64]!
+	cache_addd( 0xa9ba7bfd );                                           // stp fp, lr, [sp, #-96]!
 	cache_addd( 0x910003fd );                                           // mov fp, sp
-	cache_addd( STP64_IMM(FC_ADDR, FC_REGS_ADDR, HOST_sp, 16) );        // stp FC_ADDR, FC_REGS_ADDR, [sp, #16]
-	cache_addd( STP64_IMM(FC_SEGS_ADDR, readdata_addr, HOST_sp, 32) );  // stp FC_SEGS_ADDR, readdata_addr, [sp, #32]
-	cache_addd( STP64_IMM(tlb_read_addr, tlb_write_addr, HOST_sp, 48) ); // stp tlb_read_addr, tlb_write_addr, [sp, #48]
+	cache_addd( STP64_IMM(HOST_x19, HOST_x20, HOST_sp, 16) );           // stp x19, x20, [sp, #16]
+	cache_addd( STP64_IMM(HOST_x21, HOST_x22, HOST_sp, 32) );           // stp x21, x22, [sp, #32]
+	cache_addd( STP64_IMM(HOST_x23, HOST_x24, HOST_sp, 48) );           // stp x23, x24, [sp, #48]
+	cache_addd( STP64_IMM(HOST_x25, HOST_x26, HOST_sp, 64) );           // stp x25, x26, [sp, #64]
+	cache_addd( STP64_IMM(HOST_x27, HOST_x28, HOST_sp, 80) );           // stp x27, x28, [sp, #80]
 
-	pos1 = cache.pos;
-	cache_addd( 0 );
-	pos2 = cache.pos;
-	cache_addd( 0 );
-	pos3 = cache.pos;
+	uint8_t *pos2 = cache.pos;
 	cache_addd( 0 );
 	uint8_t *pos4 = cache.pos;
 	cache_addd( 0 );
-	uint8_t *pos5 = cache.pos;
-	cache_addd( 0 );
+	gen_sync_pinned_regs(false);
 
 	cache_addd( BR(HOST_x0) );			// br x0
 
@@ -1031,20 +1116,11 @@ static void gen_run_code(void) {
 		cache.pos = cache.pos + (32 - (((Bitu)cache.pos) & 0x1f));
 	}
 
-	*(uint32_t *)pos1 = LDR64_PC(FC_SEGS_ADDR, cache.pos - pos1);   // ldr FC_SEGS_ADDR, [pc, #(&Segs)]
-	cache_addq((uint64_t)&Segs);                      // address of "Segs"
-
 	*(uint32_t *)pos2 = LDR64_PC(FC_REGS_ADDR, cache.pos - pos2);   // ldr FC_REGS_ADDR, [pc, #(&cpu_regs)]
 	cache_addq((uint64_t)&cpu_regs);                  // address of "cpu_regs"
 
-	*(uint32_t *)pos3 = LDR64_PC(readdata_addr, cache.pos - pos3);  // ldr readdata_addr, [pc, #(&core_dynrec.readdata)]
-	cache_addq((uint64_t)&core_dynrec.readdata);      // address of "core_dynrec.readdata"
-
 	*(uint32_t *)pos4 = LDR64_PC(tlb_read_addr, cache.pos - pos4);  // ldr tlb_read_addr, [pc, #(&paging.tlb.read)]
 	cache_addq((uint64_t)&paging.tlb.read);           // address of "paging.tlb.read"
-
-	*(uint32_t *)pos5 = LDR64_PC(tlb_write_addr, cache.pos - pos5); // ldr tlb_write_addr, [pc, #(&paging.tlb.write)]
-	cache_addq((uint64_t)&paging.tlb.write);          // address of "paging.tlb.write"
 
 	// align cache.pos to 32 bytes
 	if ((((Bitu)cache.pos) & 0x1f) != 0) {
@@ -1053,12 +1129,75 @@ static void gen_run_code(void) {
 }
 
 // return from a function
+// The one copy of the return code, which blocks branch to: from gen_epilogue it
+// stores the pinned registers first, from gen_epilogue_after_call it leaves
+// cpu_regs as a call to C left it. Reset when the code cache is set up.
+static uint8_t * gen_epilogue = nullptr;
+static uint8_t * gen_epilogue_after_call = nullptr;
+
+static void gen_branch_to(const uint8_t * target) {
+	cache_addd( 0x14000000 + ((uint32_t)((target - cache.pos) >> 2) & 0x03ffffff) );   // b target
+}
+
 static void gen_return_function(void) {
-	cache_addd( LDP64_IMM(FC_ADDR, FC_REGS_ADDR, HOST_sp, 16) );        // ldp FC_ADDR, FC_REGS_ADDR, [sp, #16]
-	cache_addd( LDP64_IMM(FC_SEGS_ADDR, readdata_addr, HOST_sp, 32) );  // ldp FC_SEGS_ADDR, readdata_addr, [sp, #32]
-	cache_addd( LDP64_IMM(tlb_read_addr, tlb_write_addr, HOST_sp, 48) ); // ldp tlb_read_addr, tlb_write_addr, [sp, #48]
-	cache_addd( 0xa8c47bfd );                                           // ldp fp, lr, [sp], #64
+	if (gen_epilogue) {
+		gen_branch_to(gen_epilogue);
+		return;
+	}
+	uint8_t * const epilogue = cache.pos;
+	gen_sync_pinned_regs(true, true);
+	gen_epilogue_after_call = cache.pos;
+	gen_epilogue = epilogue;
+	cache_addd( LDP64_IMM(HOST_x19, HOST_x20, HOST_sp, 16) );           // ldp x19, x20, [sp, #16]
+	cache_addd( LDP64_IMM(HOST_x21, HOST_x22, HOST_sp, 32) );           // ldp x21, x22, [sp, #32]
+	cache_addd( LDP64_IMM(HOST_x23, HOST_x24, HOST_sp, 48) );           // ldp x23, x24, [sp, #48]
+	cache_addd( LDP64_IMM(HOST_x25, HOST_x26, HOST_sp, 64) );           // ldp x25, x26, [sp, #64]
+	cache_addd( LDP64_IMM(HOST_x27, HOST_x28, HOST_sp, 80) );           // ldp x27, x28, [sp, #80]
+	cache_addd( 0xa8c67bfd );                                           // ldp fp, lr, [sp], #96
 	cache_addd( RET );                                                  // ret
+}
+
+static void gen_patch_jmp(uint8_t * site, const uint8_t * target);
+static void cache_block_closing(uint8_t* block_start,Bitu block_size);
+
+// Emits a branch to target that gen_patch_jmp can redirect; returns its address.
+static uint8_t * gen_jmp_patchable(const uint8_t * target) {
+	gen_sync_pinned_regs(true);
+	uint8_t * const site = cache.pos;
+	cache_addd( 0x14000000 );                                          // b target
+	gen_patch_jmp(site, target);
+	return site;
+}
+
+static void gen_patch_jmp(uint8_t * site, const uint8_t * target) {
+	const intptr_t offset = (target - (const uint8_t *)cache_rwtox(site)) >> 2;
+	*(uint32_t *)site = 0x14000000 | (uint32_t)(offset & 0x03ffffff);
+	cache_block_closing((uint8_t *)cache_rwtox(site), 4);
+}
+
+// Jumps to the block dyn_block_lookup holds for CS:EIP, if any.
+static void gen_block_lookup(void) {
+	const HostReg ip=HOST_r9, slot=temp2, entry=temp3, entry_ip=HOST_r13;
+	gen_sync_pinned_regs(true);
+	gen_mov_word_to_reg(ip, &Segs.phys[cs], true);
+	gen_mov_word_to_reg(slot, &reg_eip, true);
+	cache_addd( ADD_REG_LSL_IMM(ip, ip, slot, 0) );                     // add ip, ip, slot
+	cache_addd( UBFM(slot, ip, DYN_LOOKUP_BITS, 31) );                  // lsr slot, ip, #bits
+	cache_addd( EOR_REG_LSL_IMM(slot, slot, ip, 0) );                   // eor slot, slot, ip
+	cache_addd( UBFM(slot, slot, 0, DYN_LOOKUP_BITS - 1) );             // ubfx slot, slot, #0, #bits
+	gen_mov_qword_to_reg_imm(entry, (uint64_t)dyn_block_lookup);
+	static_assert(sizeof(DynBlockLookup) == 16, "slot << 4 indexes dyn_block_lookup");
+	cache_addd( 0x8b000000 + entry + (entry << 5) + (slot << 16) + (4 << 10) ); // add entry, entry, slot, lsl #4
+	cache_addd( LDR_IMM(entry_ip, entry, 0) );                          // ldr entry_ip, [entry, #ip]
+	cache_addd( LDR64_IMM(temp1, entry, 8) );                           // ldr temp1, [entry, #xstart]
+	cache_addd( 0x6b00001f + (ip << 16) + (entry_ip << 5) );            // cmp entry_ip, ip
+	cache_addd( 0x54000001 + (8 << 3) );                                // b.ne +8
+	cache_addd( BR(temp1) );                                            // br temp1
+}
+
+// return from a function after a call to C that may have changed cpu_regs
+static void gen_return_function_after_call(void) {
+	gen_branch_to(gen_epilogue_after_call);
 }
 
 // Byte offset of a lazy flags field from FC_REGS_ADDR, if a scaled store reaches it.
@@ -1348,18 +1487,18 @@ static void cache_block_before_close(void) { }
 // mov 16bit value from Segs[index] into dest_reg using FC_SEGS_ADDR (index modulo 2 must be zero)
 // 16bit moves may destroy the upper 16bit of the destination register
 static void gen_mov_seg16_to_reg(HostReg dest_reg,Bitu index) {
-	cache_addd( LDRH_IMM(dest_reg, FC_SEGS_ADDR, index) );      // ldrh dest_reg, [FC_SEGS_ADDR, #index]
+	gen_mov_word_to_reg(dest_reg, (uint8_t*)&Segs + index, false);
 }
 
 // mov 32bit value from Segs[index] into dest_reg using FC_SEGS_ADDR (index modulo 4 must be zero)
 static void gen_mov_seg32_to_reg(HostReg dest_reg,Bitu index) {
-	cache_addd( LDR_IMM(dest_reg, FC_SEGS_ADDR, index) );      // ldr dest_reg, [FC_SEGS_ADDR, #index]
+	gen_mov_word_to_reg(dest_reg, (uint8_t*)&Segs + index, true);
 }
 
 // add a 32bit value from Segs[index] to a full register using FC_SEGS_ADDR (index modulo 4 must be zero)
 static void gen_add_seg32_to_reg(HostReg reg,Bitu index) {
-	cache_addd( LDR_IMM(temp1, FC_SEGS_ADDR, index) );      // ldr temp1, [FC_SEGS_ADDR, #index]
-	cache_addd( ADD_REG_LSL_IMM(reg, reg, temp1, 0) );      // add reg, reg, temp1
+	gen_mov_word_to_reg(temp2, (uint8_t*)&Segs + index, true);
+	cache_addd( ADD_REG_LSL_IMM(reg, reg, temp2, 0) );      // add reg, reg, temp2
 }
 
 #endif
@@ -1369,22 +1508,21 @@ static void gen_add_seg32_to_reg(HostReg reg,Bitu index) {
 // mov 16bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 2 must be zero)
 // 16bit moves may destroy the upper 16bit of the destination register
 static void gen_mov_regval16_to_reg(HostReg dest_reg,Bitu index) {
+	if (gen_pinned_read(dest_reg, index, 2)) return;
 	cache_addd( LDRH_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrh dest_reg, [FC_REGS_ADDR, #index]
 }
 
 // mov 32bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 4 must be zero)
 static void gen_mov_regval32_to_reg(HostReg dest_reg,Bitu index) {
+	if (gen_pinned_read(dest_reg, index, 4)) return;
 	cache_addd( LDR_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldr dest_reg, [FC_REGS_ADDR, #index]
 }
 
 // move a 32bit (dword==true) or 16bit (dword==false) value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
 // 16bit moves may destroy the upper 16bit of the destination register
 static void gen_mov_regword_to_reg(HostReg dest_reg,Bitu index,bool dword) {
-	if (dword) {
-		cache_addd( LDR_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldr dest_reg, [FC_REGS_ADDR, #index]
-	} else {
-		cache_addd( LDRH_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrh dest_reg, [FC_REGS_ADDR, #index]
-	}
+	if (dword) gen_mov_regval32_to_reg(dest_reg, index);
+	else gen_mov_regval16_to_reg(dest_reg, index);
 }
 
 // move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR
@@ -1392,6 +1530,7 @@ static void gen_mov_regword_to_reg(HostReg dest_reg,Bitu index,bool dword) {
 // this function does not use FC_OP1/FC_OP2 as dest_reg as these
 // registers might not be directly byte-accessible on some architectures
 static void gen_mov_regbyte_to_reg_low(HostReg dest_reg,Bitu index) {
+	if (gen_pinned_read(dest_reg, index, 1)) return;
 	cache_addd( LDRB_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrb dest_reg, [FC_REGS_ADDR, #index]
 }
 
@@ -1400,12 +1539,17 @@ static void gen_mov_regbyte_to_reg_low(HostReg dest_reg,Bitu index) {
 // this function can use FC_OP1/FC_OP2 as dest_reg which are
 // not directly byte-accessible on some architectures
 static void gen_mov_regbyte_to_reg_low_canuseword(HostReg dest_reg,Bitu index) {
-	cache_addd( LDRB_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrb dest_reg, [FC_REGS_ADDR, #index]
+	gen_mov_regbyte_to_reg_low(dest_reg, index);
 }
 
 
 // add a 32bit value from cpu_regs[index] to a full register using FC_REGS_ADDR (index modulo 4 must be zero)
 static void gen_add_regval32_to_reg(HostReg reg,Bitu index) {
+	const HostReg pinned = gen_pinned_reg(index);
+	if (pinned != HOST_zr) {
+		cache_addd( ADD_REG_LSL_IMM(reg, reg, pinned, 0) );     // add reg, reg, pinned
+		return;
+	}
 	cache_addd( LDR_IMM(temp2, FC_REGS_ADDR, index) );      // ldr temp2, [FC_REGS_ADDR, #index]
 	cache_addd( ADD_REG_LSL_IMM(reg, reg, temp2, 0) );      // add reg, reg, temp2
 }
@@ -1413,25 +1557,25 @@ static void gen_add_regval32_to_reg(HostReg reg,Bitu index) {
 
 // move 16bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 2 must be zero)
 static void gen_mov_regval16_from_reg(HostReg src_reg,Bitu index) {
+	if (gen_pinned_write(src_reg, index, 2)) return;
 	cache_addd( STRH_IMM(src_reg, FC_REGS_ADDR, index) );      // strh src_reg, [FC_REGS_ADDR, #index]
 }
 
 // move 32bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 4 must be zero)
 static void gen_mov_regval32_from_reg(HostReg src_reg,Bitu index) {
+	if (gen_pinned_write(src_reg, index, 4)) return;
 	cache_addd( STR_IMM(src_reg, FC_REGS_ADDR, index) );      // str src_reg, [FC_REGS_ADDR, #index]
 }
 
 // move 32bit (dword==true) or 16bit (dword==false) of a register into cpu_regs[index] using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
 static void gen_mov_regword_from_reg(HostReg src_reg,Bitu index,bool dword) {
-	if (dword) {
-		cache_addd( STR_IMM(src_reg, FC_REGS_ADDR, index) );      // str src_reg, [FC_REGS_ADDR, #index]
-	} else {
-		cache_addd( STRH_IMM(src_reg, FC_REGS_ADDR, index) );      // strh src_reg, [FC_REGS_ADDR, #index]
-	}
+	if (dword) gen_mov_regval32_from_reg(src_reg, index);
+	else gen_mov_regval16_from_reg(src_reg, index);
 }
 
 // move the lowest 8bit of a register into cpu_regs[index] using FC_REGS_ADDR
 static void gen_mov_regbyte_from_reg_low(HostReg src_reg,Bitu index) {
+	if (gen_pinned_write(src_reg, index, 1)) return;
 	cache_addd( STRB_IMM(src_reg, FC_REGS_ADDR, index) );      // strb src_reg, [FC_REGS_ADDR, #index]
 }
 

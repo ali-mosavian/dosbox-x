@@ -42,6 +42,7 @@ static void dyn_fpu_check_irqrequest()
 
 static void dyn_fpu_post_instruction(uint16_t opcode)
 {
+	DYN_CALLS_NO_REG_WRITES;
 	// no exception is pending while all of them are masked
 	gen_mov_word_to_reg(FC_OP1,&fpu.cw.reg,false);
 	gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask);
@@ -63,6 +64,7 @@ static void dyn_fpu_post_wait()
 
 static void dyn_fpu_pre_instruction()
 {
+	DYN_CALLS_NO_REG_WRITES;
 	gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
 	gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
 	const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1,true);
@@ -99,6 +101,13 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	codepage->AddCacheBlock(decode.block);
 
 	InitFlagsOptimization();
+	decode.block->link[0].site=nullptr;
+	decode.block->link[1].site=nullptr;
+#ifdef DRC_PINNED_GUEST_REGS
+	gen_pinned_dirty=0;
+	gen_pinned_unsaved=0;
+	gen_pinned_out_of_line=false;
+#endif
 
 	// every codeblock that is run sets cache.block.running to itself
 	// so the block linking knows the last executed block
@@ -699,12 +708,12 @@ restart_prefix:
 	// link to next block because the maximum number of opcodes has been reached
 	dyn_set_eip_end();
 	dyn_reduce_cycles();
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.xstart));
+	dyn_jmp_link(0);
 	dyn_closeblock();
     goto finish_block;
 core_close_block:
 	dyn_reduce_cycles();
-	dyn_return(BR_Normal);
+	dyn_return_via_lookup();
 	dyn_closeblock();
 	goto finish_block;
 illegalopcode:

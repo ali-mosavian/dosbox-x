@@ -288,6 +288,46 @@ TEST_F(DynrecTest, PushPopWrapStackMask)
     EXPECT_EQ(mem_readw((stack_seg << 4) + 0xfffe), 0x1234);
 }
 
+/* A jump patched to go straight to another block once went on to that
+   block's old code after the block was rewritten. The code sits in pages
+   no other test writes, which the core would leave to the normal core. */
+TEST_F(DynrecTest, RewrittenBlockUnlinksJumpsToIt)
+{
+    const PhysPt base = CODE_SEG << 4;
+    auto write = [&](uint16_t offset, std::vector<uint8_t> bytes) {
+        for (size_t i = 0; i < bytes.size(); i++) mem_writeb(base + offset + i, bytes[i]);
+    };
+    auto run_from = [&](uint16_t offset) {
+        SegSet16(cs, CODE_SEG);
+        reg_eip = offset;
+        for (int i = 0; i < 1000 && (i == 0 || !AtJumpToSelf()); i++) {
+            CPU_Cycles = 100000; // enough for blocks to link
+            CPU_Core_Dynrec_Run();
+        }
+    };
+    write(0x3000, {
+        0xe9, 0xfd, 0x0f, // 3000: jmp 4000h
+        0xe2, 0xfb,       // 3003: loop 3000h
+        0xeb, 0xfe,       // 3005: jmp $
+    });
+    write(0x4000, {0x40, 0xe9, 0xff, 0xef}); // inc ax; jmp 3003h
+    reg_eax = 0;
+    reg_ebx = 0;
+    reg_ecx = 50;
+    run_from(0x3000);
+    ASSERT_EQ(reg_ax, 50);
+
+    // longer than the old code, so it cannot take its place
+    write(0x4000, {0x43, 0x43, 0xe9, 0xfe, 0xef}); // inc bx; inc bx; jmp 3003h
+    // a block compiled now may take the old code's place
+    write(0x5000, {0xe9, 0xfd, 0xdf}); // jmp 3000h
+    reg_ecx = 50;
+    run_from(0x5000);
+
+    EXPECT_EQ(reg_ax, 50);
+    EXPECT_EQ(reg_bx, 100);
+}
+
 }
 
 #endif
