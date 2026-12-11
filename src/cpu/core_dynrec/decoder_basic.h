@@ -97,6 +97,9 @@ static struct DynDecodeDynRec {
 	PhysPt code;			// pointer to next byte in the instruction stream
 	PhysPt code_start;		// pointer to the start of the current code block
 	PhysPt op_start;		// pointer to the start of the current instruction
+	PhysPt prev_op_start;	// pointer to the start of the previous instruction
+	Bitu flags_type;		// lazy flags type the instruction at flags_op_start sets
+	PhysPt flags_op_start;
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
 	REP_Type rep;			// current repeat prefix
@@ -1264,12 +1267,19 @@ static struct {
 
 static void InitFlagsOptimization(void) {
 	mf_functions_num=0;
+	decode.flags_type=t_UNKNOWN;
+}
+
+static void RecordFlagsType(Bitu flags_type) {
+	decode.flags_type=flags_type;
+	decode.flags_op_start=decode.op_start;
 }
 
 // replace all queued functions with their simpler variants
 // because the current instruction destroys all condition flags and
 // the flags are not required before
 static void InvalidateFlags(void) {
+	decode.flags_type=t_UNKNOWN;
 #ifdef DRC_FLAGS_INVALIDATION
 	for (Bitu ct=0; ct<mf_functions_num; ct++) {
 		gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
@@ -1282,6 +1292,7 @@ static void InvalidateFlags(void) {
 // because the current instruction destroys all condition flags and
 // the flags are not required before
 template <typename T> static void InvalidateFlags(const T current_simple_function,Bitu flags_type) {
+	RecordFlagsType(flags_type);
 #ifdef DRC_FLAGS_INVALIDATION
 	for (Bitu ct=0; ct<mf_functions_num; ct++) {
 		gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
@@ -1297,6 +1308,7 @@ template <typename T> static void InvalidateFlags(const T current_simple_functio
 // destroys all condition flags and the flags weren't needed in-between
 // this function can be replaced by a simpler one as well
 template <typename T> static void InvalidateFlagsPartially(const T current_simple_function,Bitu flags_type) {
+	RecordFlagsType(flags_type);
 #ifdef DRC_FLAGS_INVALIDATION
 	mf_functions[mf_functions_num].pos=cache.pos;
 	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
@@ -1309,6 +1321,7 @@ template <typename T> static void InvalidateFlagsPartially(const T current_simpl
 // destroys all condition flags and the flags weren't needed in-between
 // this function can be replaced by a simpler one as well
 template <typename T> static void InvalidateFlagsPartially(const T current_simple_function,DRC_PTR_SIZE_IM cpos,Bitu flags_type) {
+	RecordFlagsType(flags_type);
 #ifdef DRC_FLAGS_INVALIDATION
 	mf_functions[mf_functions_num].pos=(uint8_t*)cpos;
 	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);

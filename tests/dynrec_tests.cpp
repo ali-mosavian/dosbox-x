@@ -204,6 +204,36 @@ TEST_F(DynrecTest, FpuUnmaskedExceptionRaisesMF)
     EXPECT_NE(reg_eip, End(code));
 }
 
+/* Jcc on ZF and SF read straight from the previous instruction's result:
+   inverted, the wrong branch ran. */
+TEST_F(DynrecTest, BranchOnResultFlags)
+{
+    const struct {
+        std::vector<uint8_t> setup;
+        uint8_t jcc;
+        bool taken;
+    } cases[] = {
+            {{0x66, 0x31, 0xc0}, 0x74, true},                     // xor eax,eax; jz
+            {{0x66, 0x31, 0xc0}, 0x75, false},                    // xor eax,eax; jnz
+            {{0xb0, 0x80, 0x04, 0x00}, 0x78, true},               // mov al,80h; add al,0; js
+            {{0xb0, 0x7f, 0x3c, 0x7f}, 0x79, true},               // mov al,7fh; cmp al,7fh; jns
+            {{0x66, 0xb8, 0, 0, 1, 0, 0x66, 0x48}, 0x74, false},  // mov eax,10000h; dec eax; jz
+            {{0xb8, 0, 0, 0x48}, 0x78, true},                     // mov ax,0; dec ax; js
+            // a zero shift count keeps ZF from the cmp
+            {{0x31, 0xc9, 0xb8, 1, 0, 0x39, 0xc0, 0xd3, 0xe0}, 0x74, true},
+    };
+    for (const auto& c : cases) {
+        std::vector<uint8_t> code = c.setup;
+        code.push_back(c.jcc);
+        code.push_back(0x02);        // over the next "jmp $"
+        code.push_back(0xeb);
+        code.push_back(0xfe);
+        const uint16_t not_taken = CODE_OFF + code.size() - 2;
+        Run(code);
+        EXPECT_EQ(reg_eip != not_taken, c.taken) << "jcc " << int(c.jcc);
+    }
+}
+
 }
 
 #endif

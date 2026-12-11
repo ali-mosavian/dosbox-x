@@ -1365,6 +1365,53 @@ static uint32_t DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	{ return TFLG_NLE; }
 
 
+// Size of the lazy flags result ZF and SF are read from, or 0. Shifts are
+// left out: a zero count leaves the previous flags.
+static Bitu FlagsResultSize(Bitu flags_type) {
+	switch (flags_type) {
+		case t_ADDb: case t_ADCb: case t_SUBb: case t_SBBb: case t_CMPb:
+		case t_ANDb: case t_ORb: case t_XORb: case t_TESTb:
+		case t_INCb: case t_DECb: case t_NEGb:
+			return 1;
+		case t_ADDw: case t_ADCw: case t_SUBw: case t_SBBw: case t_CMPw:
+		case t_ANDw: case t_ORw: case t_XORw: case t_TESTw:
+		case t_INCw: case t_DECw: case t_NEGw:
+			return 2;
+		case t_ADDd: case t_ADCd: case t_SUBd: case t_SBBd: case t_CMPd:
+		case t_ANDd: case t_ORd: case t_XORd: case t_TESTd:
+		case t_INCd: case t_DECd: case t_NEGd:
+			return 4;
+		default:
+			return 0;
+	}
+}
+
+// Tests ZF or SF from the result the previous instruction left, when its
+// flags type is known here. FC_RETOP is zero when the branch is taken if
+// taken_if_zero, else nonzero.
+static bool dyn_branchflag_from_result(BranchTypes btype,bool &taken_if_zero) {
+	if (decode.flags_type==t_UNKNOWN || decode.flags_op_start!=decode.prev_op_start) return false;
+	const Bitu size=FlagsResultSize(decode.flags_type);
+	if (!size) return false;
+	const uint32_t sign=1u<<(size*8-1);
+	switch (btype) {
+		case BR_Z: case BR_NZ:
+			taken_if_zero=(btype==BR_Z);
+			break;
+		case BR_S: case BR_NS:
+			taken_if_zero=(btype==BR_NS);
+			break;
+		default:
+			return false;
+	}
+	if (size==4) gen_mov_word_to_reg(FC_RETOP,&lf_resd,true);
+	else if (size==2) gen_mov_word_to_reg(FC_RETOP,&lf_resw,false);
+	else gen_mov_byte_to_reg_low(FC_RETOP,&lf_resb);
+	if (btype==BR_S || btype==BR_NS) gen_and_imm(FC_RETOP,sign);
+	else if (size<4) gen_and_imm(FC_RETOP,(sign<<1)-1);
+	return true;
+}
+
 static void dyn_branchflag_to_reg(BranchTypes btype) {
 	switch (btype) {
 		case BR_O:gen_call_function_raw(dynrec_get_of);break;

@@ -119,6 +119,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;
 		decode.cycles++;
+		decode.prev_op_start=decode.op_start;
 		decode.op_start=decode.code;
 restart_prefix:
 		Bitu opcode;

@@ -1109,8 +1109,15 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	uint32_t eip_base=decode.code-decode.code_start;
 	dyn_reduce_cycles();
 
-	dyn_branchflag_to_reg(btype);
-	DRC_PTR_SIZE_IM data=gen_create_branch_on_nonzero(FC_RETOP,true);
+	bool taken_if_zero=false;
+	DRC_PTR_SIZE_IM data;
+	if (dyn_branchflag_from_result(btype,taken_if_zero)) {
+		data=taken_if_zero ? gen_create_branch_on_zero(FC_RETOP,true)
+		                   : gen_create_branch_on_nonzero(FC_RETOP,true);
+	} else {
+		dyn_branchflag_to_reg(btype);
+		data=gen_create_branch_on_nonzero(FC_RETOP,true);
+	}
 
  	// Branch not taken
 	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
