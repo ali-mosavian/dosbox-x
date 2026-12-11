@@ -130,6 +130,38 @@ TEST(FpuSpecialOperands, DenormalOperand)
     EXPECT_TRUE(FPU_GetStatusWord() & STATUS_DE);
 }
 
+/* Loads from memory push the value, or on a full stack the default NaN with IE and SF. */
+TEST(FpuLoads, IntegerAndSingle)
+{
+    const PhysPt operand = 0x80000;
+    const PhysPt result = 0x80010;
+    FPU_FINIT();
+    mem_writed(operand, 0xfffffffb); // -5
+    FPU_FLD_I32(operand);
+    FPU_FST_F64(result);
+    EXPECT_EQ(mem_readq(result), 0xc014000000000000ULL);
+
+    mem_writed(operand, 0x3fc00000); // 1.5f
+    FPU_FLD_F32(operand);
+    FPU_FST_F64(result);
+    EXPECT_EQ(mem_readq(result), 0x3ff8000000000000ULL);
+}
+
+TEST(FpuLoads, StackOverflow)
+{
+    const PhysPt operand = 0x80000;
+    const PhysPt result = 0x80010;
+    mem_writed(operand, 7);
+    FPU_FINIT();
+    for (int i = 0; i < 8; i++) FPU_FLD_I32(operand);
+    EXPECT_FALSE(FPU_GetStatusWord() & STATUS_IE);
+
+    FPU_FLD_I32(operand);
+    EXPECT_EQ(FPU_GetStatusWord() & (STATUS_IE | STATUS_SF), STATUS_IE | STATUS_SF);
+    FPU_FST_F64(result);
+    EXPECT_EQ(mem_readq(result), 0xfff8000000000000ULL);
+}
+
 }
 
 #endif

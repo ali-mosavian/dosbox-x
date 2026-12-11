@@ -95,8 +95,36 @@ void fpu_Push(const FPU_Reg_80& input)
 #endif
 }
 
+#if !defined(HAS_LONG_DOUBLE) && !C_FPU_X86
+#define FPU_PUSH_DOUBLE 1
+// Pushes a value a double holds exactly, without the 80-bit round trip.
+static void fpu_PushDouble(double value)
+{
+    TOP = (TOP-1) & 7;
+    if (fpu.regvalid[TOP]) {
+        fpu.sw.IE = 1;
+        fpu.sw.SF = 1;
+        fpu.sw.C1 = 1;
+        (void)fpu_detail::CheckException();
+        fpu.regs_80[TOP] = FPU_Reg_80::QNaN;
+        fpu.regs[TOP].v = float80::convertToDouble(FPU_Reg_80::QNaN);
+        fpu.use80[TOP] = true;
+    } else {
+        fpu.regs[TOP].v = value;
+        fpu.use80[TOP] = false;
+    }
+    fpu.regvalid[TOP] = true;
+}
+#endif
+
 static void fpu_PushReal(const FPU_Reg_32& source)
 {
+#ifdef FPU_PUSH_DOUBLE
+    if (IsNormal(source) || IsZero(source)) {
+        fpu_PushDouble(source.v);
+        return;
+    }
+#endif
     FPU_Reg_80 value;
     const auto denormal = IsSubnormal(source);
     const auto signaling_nan = IsSNaN(source);
@@ -611,9 +639,14 @@ void FPU_FLD_I32(PhysPt addr)
 {
     FPU_Reg_80 val;
     int64_t integer = static_cast<int32_t>(mem_readd(addr));
-    float80::convertFrom(val, integer);
     fpu.sw.C1 = 0;
+#ifdef FPU_PUSH_DOUBLE
+    (void)val;
+    fpu_PushDouble(static_cast<double>(integer));
+#else
+    float80::convertFrom(val, integer);
     fpu_Push(val);
+#endif
 }
 
 void FPU_FLD_I32_EA(PhysPt addr)
