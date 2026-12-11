@@ -208,16 +208,9 @@ static bool dyn_adcsbb_inlinable(DualOps op) {
 }
 
 static bool dyn_adcsbb_pinned(DualOps op,uint8_t dst,HostReg b) {
-#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+#ifdef DRC_PINNED_GUEST_REGS
 	if (!dyn_adcsbb_inlinable(op)) return false;
-	AcquireFlags(FLAG_CF);
-	const bool sbb=op==DOP_SBB;
-	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_adcsbb_flags(sbb,decode.flags_type,
-		gen_pinned_guest(dst,true),gen_pinned_guest(dst,false),b);
-	if (!pos) return false;
-	if (sbb) InvalidateFlagsPartially(dynrec_sbb_dword_simple,pos,t_SBBd);
-	else InvalidateFlagsPartially(dynrec_adc_dword_simple,pos,t_ADCd);
-	return true;
+	return dyn_adcsbb_inline(op,gen_pinned_guest(dst,true),gen_pinned_guest(dst,false),b);
 #else
 	(void)op; (void)dst; (void)b;
 	return false;

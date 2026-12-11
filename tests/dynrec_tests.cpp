@@ -615,6 +615,29 @@ TEST_F(DynrecTest, FpuCompareAndIntegerStores)
     EXPECT_EQ(mem_readd(DATA + 0x54), 0xfffffffdu);
 }
 
+/* adc/sbb chains and memory operands run in generated code: CF after an
+   adc with a carry in and a result equal to its first operand is set. */
+TEST_F(DynrecTest, AdcChainsAndMemory)
+{
+    mem_writed(DATA + 0x40, 0xffffffff);
+    mem_writed(DATA + 0x44, 0);
+
+    Run({
+        0x66, 0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax,-1
+        0x66, 0xbb, 0xff, 0xff, 0xff, 0xff, // mov ebx,-1
+        0x66, 0x31, 0xc9,                   // xor ecx,ecx
+        0x66, 0x83, 0xc0, 0x01,             // add eax,1 -> 0, CF
+        0x66, 0x83, 0xd3, 0xff,             // adc ebx,-1 -> -1, CF (res == var1)
+        0x66, 0x83, 0xd1, 0x00,             // adc ecx,0 -> 1
+        0x66, 0x83, 0x06, 0x40, 0x00, 0x01, // add dword [40h],1 -> 0, CF
+        0x66, 0x83, 0x16, 0x44, 0x00, 0x00, // adc dword [44h],0 -> 1
+    });
+
+    EXPECT_EQ(reg_ebx, 0xffffffffu);
+    EXPECT_EQ(reg_ecx, 1u);
+    EXPECT_EQ(mem_readd(DATA + 0x44), 1u);
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

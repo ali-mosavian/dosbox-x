@@ -1354,7 +1354,7 @@ static void gen_flags_compare(uint32_t a,uint32_t b,bool use_b,Bitu size,bool si
 // temp3 are scratch. False if prev_type is not handled.
 static bool gen_cf_to_reg(Bitu prev_type,HostReg reg) {
 	Bitu size=4;
-	enum { CF_ADD, CF_SUB, CF_ZERO, CF_KEPT } kind;
+	enum { CF_ADD, CF_SUB, CF_ZERO, CF_KEPT, CF_ADC, CF_SBB } kind;
 	switch (prev_type) {
 		case t_ADDb: size=1; kind=CF_ADD; break;
 		case t_ADDw: size=2; kind=CF_ADD; break;
@@ -1367,12 +1367,34 @@ static bool gen_cf_to_reg(Bitu prev_type,HostReg reg) {
 			kind=CF_ZERO; break;
 		case t_INCb: case t_INCw: case t_INCd: case t_DECb: case t_DECw: case t_DECd:
 			kind=CF_KEPT; break;
+		case t_ADCd: kind=CF_ADC; break;
+		case t_SBBd: kind=CF_SBB; break;
 		default: return false;
 	}
-	uint32_t flags,var1,var2,res;
+	uint32_t flags,var1,var2,res,oldcf;
 	if (!gen_flags_field_offset(&reg_flags,4,flags) || !gen_flags_field_offset(&lflags.var1,size,var1) ||
-	    !gen_flags_field_offset(&lflags.var2,size,var2) || !gen_flags_field_offset(&lflags.res,size,res)) return false;
+	    !gen_flags_field_offset(&lflags.var2,size,var2) || !gen_flags_field_offset(&lflags.res,size,res) ||
+	    !gen_flags_field_offset(&lflags.oldcf,1,oldcf)) return false;
 	switch (kind) {
+		case CF_ADC: case CF_SBB: {
+			// adc: res < var1, or oldcf and res == var1; sbb: var1 < res, or
+			// oldcf and var2 == 0xffffffff
+			const bool adc=kind==CF_ADC;
+			cache_addd( gen_flags_load(temp2, adc ? res : var1, 4) );
+			cache_addd( gen_flags_load(temp3, adc ? var1 : res, 4) );
+			cache_addd( 0xcb000000 + reg + (temp2 << 5) + (temp3 << 16) );  // sub reg, temp2, temp3 (64-bit)
+			cache_addd( UBFM64(reg, reg, 63, 63) );                    // lsr reg, reg, #63
+			if (adc) {
+				cache_addd( 0x6b00001f + (temp3 << 16) + (temp2 << 5) );        // cmp temp2, temp3
+			} else {
+				cache_addd( gen_flags_load(temp3, var2, 4) );
+				cache_addd( 0x3100001f + (1 << 10) + (temp3 << 5) );            // cmn temp3, #1
+			}
+			cache_addd( LDRB_IMM(temp2, FC_REGS_ADDR, oldcf) );
+			cache_addd( 0x1a800000 + (HOST_zr << 16) + (0 << 12) + (temp2 << 5) + temp2 );  // csel temp2, temp2, wzr, eq
+			cache_addd( ORR_REG_LSL_IMM(reg, reg, temp2, 0) );
+			break;
+		}
 		case CF_ZERO:
 			cache_addd( MOVZ(reg, 0, 0) );                             // mov reg, #0
 			break;

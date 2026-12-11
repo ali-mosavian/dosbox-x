@@ -455,8 +455,29 @@ static void dyn_dop_byte_gencall(DualOps op) {
 	}
 }
 
+// 32-bit adc/sbb dst = a op b in generated code, when the previous
+// instruction's flags type gives CF here.
+static bool dyn_adcsbb_inline(DualOps op,HostReg dst,HostReg a,HostReg b) {
+#if defined(DRC_USE_INLINE_FLAGS_OPS)
+	if (!decode.big_op || (op!=DOP_ADC && op!=DOP_SBB)) return false;
+	if (decode.flags_type==t_UNKNOWN || decode.flags_op_start!=decode.prev_op_start) return false;
+	const bool sbb=op==DOP_SBB;
+	// keeps the previous instruction's flags, which CF comes from
+	AcquireFlags(FLAG_CF);
+	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_adcsbb_flags(sbb,decode.flags_type,dst,a,b);
+	if (!pos) return false;
+	if (sbb) InvalidateFlagsPartially(dynrec_sbb_dword_simple,pos,t_SBBd);
+	else InvalidateFlagsPartially(dynrec_adc_dword_simple,pos,t_ADCd);
+	return true;
+#else
+	(void)op; (void)dst; (void)a; (void)b;
+	return false;
+#endif
+}
+
 static void dyn_dop_word_gencall(DualOps op,bool dword) {
 	DYN_CALLS_PURE;
+	if (dword && dyn_adcsbb_inline(op,FC_RETOP,FC_OP1,FC_OP2)) return;
 	if (dword) {
 		switch (op) {
 			case DOP_ADD:
