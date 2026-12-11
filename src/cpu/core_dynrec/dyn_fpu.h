@@ -64,6 +64,32 @@ static INLINE void dyn_fpu_top_swapped() {
 	gen_and_imm(FC_OP2,7);
 }
 
+// Load an FPU operand of the instruction's memory form through the checked
+// inline reads, so a fault leaves the block before the FPU changes.
+static void dyn_fpu_load16(void (*value)(uint16_t)) {
+	dyn_fill_ea(FC_ADDR);
+	dyn_read_word(FC_ADDR,FC_OP1,false);
+	gen_call_function_R(value,FC_OP1);
+}
+
+static void dyn_fpu_load32(void (*value)(uint32_t)) {
+	dyn_fill_ea(FC_ADDR);
+	dyn_read_word(FC_ADDR,FC_OP1,true);
+	gen_call_function_R(value,FC_OP1);
+}
+
+static uint32_t dyn_fpu_load_low;
+
+static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
+	dyn_fill_ea(FC_ADDR);
+	dyn_read_word(FC_ADDR,FC_OP1,true);
+	gen_mov_word_from_reg(FC_OP1,&dyn_fpu_load_low,true);
+	gen_add_imm(FC_ADDR,4);
+	dyn_read_word(FC_ADDR,FC_OP2,true);
+	gen_mov_word_to_reg(FC_OP1,&dyn_fpu_load_low,true);
+	gen_call_function_RR(value,FC_OP1,FC_OP2);
+}
+
 static void dyn_eatree() {
 	auto group = decode.modrm.reg; //It is already that, but compilers.
 	switch (group){
@@ -133,8 +159,7 @@ static void dyn_fpu_esc0(){
 			break;
 		}
 	} else { 
-		dyn_fill_ea(FC_ADDR);
-		gen_call_function_R(FPU_FLD_F32_EA,FC_ADDR); 
+		dyn_fpu_load32(FPU_FLD_F32_EA_Value); 
 		gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
 		gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
 		gen_and_imm(FC_OP1,7);
@@ -288,8 +313,7 @@ static void dyn_fpu_esc1(){
 	} else {
 		switch(decode.modrm.reg){
 		case 0x00: /* FLD float*/
-			dyn_fill_ea(FC_OP1);
-			gen_call_function_R(FPU_FLD_F32,FC_OP1);
+			dyn_fpu_load32(FPU_FLD_F32_Value);
 			break;
 		case 0x01: /* UNKNOWN */
 			LOG(LOG_FPU,LOG_WARN)("ESC EA 1:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
@@ -371,8 +395,7 @@ static void dyn_fpu_esc2(){
 			break;
 		}
 	} else {
-		dyn_fill_ea(FC_ADDR);
-		gen_call_function_R(FPU_FLD_I32_EA,FC_ADDR); 
+		dyn_fpu_load32(FPU_FLD_I32_EA_Value); 
 		gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
 		gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
 		gen_and_imm(FC_OP1,7);
@@ -436,11 +459,7 @@ static void dyn_fpu_esc3(){
 	} else {
 		switch(decode.modrm.reg){
 		case 0x00:	/* FILD */
-			dyn_fill_ea(FC_OP1); 
-			gen_mov_word_to_reg(FC_OP2,(void*)(&FPUSW),true);
-			gen_shr_imm(FC_OP2,11); /* stack top is 3-bit value starting at bit 11 */
-			gen_and_imm(FC_OP2,7);
-			gen_call_function_R(FPU_FLD_I32,FC_OP1);
+			dyn_fpu_load32(FPU_FLD_I32_Value);
 			break;
 		case 0x01:	/* FISTTP */
 			if (CPU_ArchitectureType == CPU_ARCHTYPE_EXPERIMENTAL) {
@@ -516,8 +535,7 @@ static void dyn_fpu_esc4(){
 			break;
 		}
 	} else { 
-		dyn_fill_ea(FC_ADDR);
-		gen_call_function_R(FPU_FLD_F64_EA,FC_ADDR); 
+		dyn_fpu_load64(FPU_FLD_F64_EA_Value); 
 		gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
 		gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
 		gen_and_imm(FC_OP1,7);
@@ -558,8 +576,7 @@ static void dyn_fpu_esc5(){
 	} else {
 		switch(decode.modrm.reg){
 		case 0x00:  /* FLD double real*/
-			dyn_fill_ea(FC_OP1); 
-			gen_call_function_R(FPU_FLD_F64,FC_OP1);
+			dyn_fpu_load64(FPU_FLD_F64_Value);
 			break;
 		case 0x01:  /* FISTTP longint*/
 			if (CPU_ArchitectureType == CPU_ARCHTYPE_EXPERIMENTAL) {
@@ -649,8 +666,7 @@ static void dyn_fpu_esc6(){
 		}
 		gen_call_function_raw(FPU_FPOP);		
 	} else {
-		dyn_fill_ea(FC_ADDR);
-		gen_call_function_R(FPU_FLD_I16_EA,FC_ADDR); 
+		dyn_fpu_load16(FPU_FLD_I16_EA_Value); 
 		gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
 		gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
 		gen_and_imm(FC_OP1,7);
@@ -706,8 +722,7 @@ static void dyn_fpu_esc7(){
 	} else {
 		switch(decode.modrm.reg){
 		case 0x00:  /* FILD int16_t */
-			dyn_fill_ea(FC_OP1); 
-			gen_call_function_R(FPU_FLD_I16,FC_OP1);
+			dyn_fpu_load16(FPU_FLD_I16_Value);
 			break;
 		case 0x01:
 			if (CPU_ArchitectureType == CPU_ARCHTYPE_EXPERIMENTAL) {

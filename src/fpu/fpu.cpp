@@ -554,18 +554,23 @@ void FPU_FLD(int src)
     fpu_Push(value);
 }
 
-void FPU_FLD_F32(PhysPt addr)
+void FPU_FLD_F32_Value(uint32_t raw)
 {
     FPU_Reg_32 val;
-    val.raw = mem_readd(addr);
+    val.raw = raw;
     fpu.sw.C1 = 0;
     fpu_PushReal(val);
 }
 
-void FPU_FLD_F32_EA(PhysPt addr)
+void FPU_FLD_F32(PhysPt addr)
+{
+    FPU_FLD_F32_Value(mem_readd(addr));
+}
+
+void FPU_FLD_F32_EA_Value(uint32_t raw)
 {
     FPU_Reg_32 val;
-    val.raw = mem_readd(addr);
+    val.raw = raw;
     fpu.ea_denormal = IsSubnormal(val);
 #ifdef HAS_LONG_DOUBLE
 	fpu.regs_80[8].v = static_cast<long double>(val.v);
@@ -580,18 +585,29 @@ void FPU_FLD_F32_EA(PhysPt addr)
     }
 }
 
-void FPU_FLD_F64(PhysPt addr)
+void FPU_FLD_F32_EA(PhysPt addr)
+{
+    FPU_FLD_F32_EA_Value(mem_readd(addr));
+}
+
+void FPU_FLD_F64_Value(uint32_t low, uint32_t high)
 {
     FPU_Reg_64 val;
-    val.raw = mem_readq(addr);
+    val.raw = ((uint64_t)high << 32 | low);
     fpu.sw.C1 = 0;
     fpu_PushReal(val);
 }
 
-void FPU_FLD_F64_EA(PhysPt addr)
+void FPU_FLD_F64(PhysPt addr)
+{
+    const uint64_t raw = mem_readq(addr);
+    FPU_FLD_F64_Value((uint32_t)raw, (uint32_t)(raw >> 32));
+}
+
+void FPU_FLD_F64_EA_Value(uint32_t low, uint32_t high)
 {
     FPU_Reg_64 val;
-    val.raw = mem_readq(addr);
+    val.raw = ((uint64_t)high << 32 | low);
     fpu.ea_denormal = IsSubnormal(val);
 #ifdef HAS_LONG_DOUBLE
 	fpu.regs_80[8].v = static_cast<long double>(val.v);
@@ -606,6 +622,12 @@ void FPU_FLD_F64_EA(PhysPt addr)
     }
 }
 
+void FPU_FLD_F64_EA(PhysPt addr)
+{
+    const uint64_t raw = mem_readq(addr);
+    FPU_FLD_F64_EA_Value((uint32_t)raw, (uint32_t)(raw >> 32));
+}
+
 void FPU_FLD_F80(PhysPt addr)
 {
     FPU_Reg_80 val;
@@ -615,18 +637,23 @@ void FPU_FLD_F80(PhysPt addr)
     fpu_Push(val);
 }
 
-void FPU_FLD_I16(PhysPt addr)
+void FPU_FLD_I16_Value(uint16_t raw)
 {
     FPU_Reg_80 val;
-    int64_t integer = static_cast<int16_t>(mem_readw(addr));
+    int64_t integer = static_cast<int16_t>(raw);
     float80::convertFrom(val, integer);
     fpu.sw.C1 = 0;
     fpu_Push(val);
 }
 
-void FPU_FLD_I16_EA(PhysPt addr)
+void FPU_FLD_I16(PhysPt addr)
 {
-    int64_t integer = static_cast<int16_t>(mem_readw(addr));
+    FPU_FLD_I16_Value(mem_readw(addr));
+}
+
+void FPU_FLD_I16_EA_Value(uint16_t raw)
+{
+    int64_t integer = static_cast<int16_t>(raw);
     fpu.ea_denormal = false;
     float80::convertFrom(fpu.regs_80[8], integer);
 #ifndef HAS_LONG_DOUBLE
@@ -635,10 +662,15 @@ void FPU_FLD_I16_EA(PhysPt addr)
 #endif
 }
 
-void FPU_FLD_I32(PhysPt addr)
+void FPU_FLD_I16_EA(PhysPt addr)
+{
+    FPU_FLD_I16_EA_Value(mem_readw(addr));
+}
+
+void FPU_FLD_I32_Value(uint32_t raw)
 {
     FPU_Reg_80 val;
-    int64_t integer = static_cast<int32_t>(mem_readd(addr));
+    int64_t integer = static_cast<int32_t>(raw);
     fpu.sw.C1 = 0;
 #ifdef FPU_PUSH_DOUBLE
     (void)val;
@@ -649,15 +681,25 @@ void FPU_FLD_I32(PhysPt addr)
 #endif
 }
 
-void FPU_FLD_I32_EA(PhysPt addr)
+void FPU_FLD_I32(PhysPt addr)
 {
-    int64_t integer = static_cast<int32_t>(mem_readd(addr));
+    FPU_FLD_I32_Value(mem_readd(addr));
+}
+
+void FPU_FLD_I32_EA_Value(uint32_t raw)
+{
+    int64_t integer = static_cast<int32_t>(raw);
     fpu.ea_denormal = false;
     float80::convertFrom(fpu.regs_80[8], integer);
 #ifndef HAS_LONG_DOUBLE
     fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
     fpu.use80[8] = true;
 #endif
+}
+
+void FPU_FLD_I32_EA(PhysPt addr)
+{
+    FPU_FLD_I32_EA_Value(mem_readd(addr));
 }
 
 void FPU_FLD_I64(PhysPt addr)

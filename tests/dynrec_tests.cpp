@@ -345,6 +345,28 @@ TEST_F(DynrecTest, LinksWorkAfterCacheReset)
     EXPECT_EQ(reg_cx, 0);
 }
 
+/* FPU memory loads read their operand through generated code; a 64-bit
+   operand is read as two halves, which must not be swapped. */
+TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)
+{
+    mem_writed(DATA + 0x10, 0x00000000); // 2.5 as a double
+    mem_writed(DATA + 0x14, 0x40040000);
+    mem_writew(DATA + 0x18, 0xfffd);     // -3
+    mem_writed(DATA + 0x1c, 0x40800000); // 4.0f
+
+    Run({
+        0xdb, 0xe3,             // fninit
+        0xdd, 0x06, 0x10, 0x00, // fld qword [10h]
+        0xdf, 0x06, 0x18, 0x00, // fild word [18h]
+        0xd8, 0x06, 0x1c, 0x00, // fadd dword [1ch]
+        0xde, 0xc9,             // fmulp st1,st
+        0xdd, 0x1e, 0x20, 0x00, // fstp qword [20h]
+    });
+
+    EXPECT_EQ(mem_readd(DATA + 0x20), 0x00000000u); // 2.5 * (-3 + 4) = 2.5
+    EXPECT_EQ(mem_readd(DATA + 0x24), 0x40040000u);
+}
+
 /* Flat 32-bit protected mode with the first 4 MiB mapped to themselves,
    except Missing, which is not present. */
 const PhysPt PageDir = 0x10000, PageTable = 0x11000, Gdt = 0x12000, Idt = 0x13000;
