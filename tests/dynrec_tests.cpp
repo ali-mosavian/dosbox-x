@@ -345,6 +345,35 @@ TEST_F(DynrecTest, LinksWorkAfterCacheReset)
     EXPECT_EQ(reg_cx, 0);
 }
 
+/* 32-bit moves and ALU ops work on the host registers holding guest
+   registers. One that did not mark its destination written lost it at the
+   next C call, which reloads the guest registers. */
+TEST_F(DynrecTest, OpsOnPinnedRegistersSurviveCalls)
+{
+    mem_writed(DATA + 0x40, 0x00000005);
+
+    Run({
+        0x66, 0xb8, 0x10, 0x00, 0x00, 0x00, // mov eax,10h
+        0x66, 0x89, 0xc3,                   // mov ebx,eax
+        0xfc,                               // cld (a call to C)
+        0x66, 0x8b, 0x0e, 0x40, 0x00,       // mov ecx,[40h]
+        0xfc,                               // cld
+        0x66, 0x01, 0xcb,                   // add ebx,ecx
+        0x66, 0x31, 0xd2,                   // xor edx,edx
+        0x66, 0x89, 0x1e, 0x44, 0x00,       // mov [44h],ebx
+        0xfc,                               // cld (a call to C)
+        0x66, 0x39, 0xcb,                   // cmp ebx,ecx
+        0x75, 0x02,                         // jnz +2
+        0xb2, 0x01,                         // mov dl,1
+    });
+
+    EXPECT_EQ(reg_eax, 0x10u);
+    EXPECT_EQ(reg_ebx, 0x15u);
+    EXPECT_EQ(reg_ecx, 5u);
+    EXPECT_EQ(reg_edx, 0u);
+    EXPECT_EQ(mem_readd(DATA + 0x44), 0x15u);
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

@@ -123,6 +123,63 @@ static void dyn_dop_gbeb_mov(void) {
 	}
 }
 
+#ifdef DRC_PINNED_GUEST_REGS
+template <typename T> static void dyn_dop_pinned_op(const T func,Bitu type,HostReg dst,HostReg a,HostReg b) {
+	DYN_CALLS_PURE;
+	if (gen_flags_op(type,4,dst,a,b)) return;
+	gen_mov_regs(FC_OP1,a);
+	gen_mov_regs(FC_OP2,b);
+	gen_call_function_raw(func);
+	gen_mov_regs(dst,FC_RETOP);
+}
+#endif
+
+// 32-bit dst = dst op src with both guest registers in host registers, so no
+// copies; false if op needs the general path.
+static bool dyn_dop_pinned(DualOps op,uint8_t dst,uint8_t src) {
+#ifdef DRC_PINNED_GUEST_REGS
+	if (!decode.big_op) return false;
+	const bool writes=(op!=DOP_CMP) && (op!=DOP_TEST);
+	const HostReg a=gen_pinned_guest(dst,false), b=gen_pinned_guest(src,false);
+	const HostReg d=writes ? gen_pinned_guest(dst,true) : FC_RETOP;
+	switch (op) {
+		case DOP_ADD:
+			InvalidateFlags(dynrec_add_dword_simple,t_ADDd);
+			dyn_dop_pinned_op(dynrec_add_dword,t_ADDd,d,a,b);
+			return true;
+		case DOP_SUB:
+			InvalidateFlags(dynrec_sub_dword_simple,t_SUBd);
+			dyn_dop_pinned_op(dynrec_sub_dword,t_SUBd,d,a,b);
+			return true;
+		case DOP_CMP:
+			InvalidateFlags(dynrec_cmp_dword_simple,t_CMPd);
+			dyn_dop_pinned_op(dynrec_cmp_dword,t_CMPd,d,a,b);
+			return true;
+		case DOP_XOR:
+			InvalidateFlags(dynrec_xor_dword_simple,t_XORd);
+			dyn_dop_pinned_op(dynrec_xor_dword,t_XORd,d,a,b);
+			return true;
+		case DOP_AND:
+			InvalidateFlags(dynrec_and_dword_simple,t_ANDd);
+			dyn_dop_pinned_op(dynrec_and_dword,t_ANDd,d,a,b);
+			return true;
+		case DOP_OR:
+			InvalidateFlags(dynrec_or_dword_simple,t_ORd);
+			dyn_dop_pinned_op(dynrec_or_dword,t_ORd,d,a,b);
+			return true;
+		case DOP_TEST:
+			InvalidateFlags(dynrec_test_dword_simple,t_TESTd);
+			dyn_dop_pinned_op(dynrec_test_dword,t_TESTd,d,a,b);
+			return true;
+		default:
+			return false;
+	}
+#else
+	(void)op; (void)dst; (void)src;
+	return false;
+#endif
+}
+
 static void dyn_dop_evgv(DualOps op) {
 	dyn_get_modrm();
 	if (decode.modrm.mod<3) {
@@ -135,7 +192,7 @@ static void dyn_dop_evgv(DualOps op) {
 			gen_restore_addr_reg();
 			dyn_write_word(FC_ADDR,FC_RETOP,decode.big_op);
 		}
-	} else {
+	} else if (!dyn_dop_pinned(op,decode.modrm.rm,decode.modrm.reg)) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
 		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
 		dyn_dop_word_gencall(op,decode.big_op);
@@ -143,13 +200,32 @@ static void dyn_dop_evgv(DualOps op) {
 	}
 }
 
+// Copies a 32-bit guest register without going through FC_OP1.
+static bool dyn_mov_pinned(uint8_t dst,uint8_t src) {
+#ifdef DRC_PINNED_GUEST_REGS
+	if (!decode.big_op) return false;
+	const HostReg s=gen_pinned_guest(src,false);
+	cache_addd( MOV_REG_LSL_IMM(gen_pinned_guest(dst,true), s, 0) );  // mov dst, src
+	return true;
+#else
+	(void)dst; (void)src;
+	return false;
+#endif
+}
+
 static void dyn_dop_evgv_mov(void) {
 	dyn_get_modrm();
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
+#ifdef DRC_PINNED_GUEST_REGS
+		if (decode.big_op) {
+			dyn_write_word(FC_ADDR,gen_pinned_guest(decode.modrm.reg,false),true);
+			return;
+		}
+#endif
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.reg,decode.big_op);
 		dyn_write_word(FC_ADDR,FC_OP1,decode.big_op);
-	} else {
+	} else if (!dyn_mov_pinned(decode.modrm.rm,decode.modrm.reg)) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.reg,decode.big_op);
 		MOV_REG_WORD_FROM_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
 	}
@@ -209,7 +285,7 @@ static void dyn_dop_gvev(DualOps op) {
 			gen_restore_addr_reg();
 			MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.reg,decode.big_op);
 		}
-	} else {
+	} else if (!dyn_dop_pinned(op,decode.modrm.reg,decode.modrm.rm)) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.rm,decode.big_op);
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.reg,decode.big_op);
 		dyn_dop_word_gencall(op,decode.big_op);
@@ -221,9 +297,15 @@ static void dyn_dop_gvev_mov(void) {
 	dyn_get_modrm();
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
+#ifdef DRC_PINNED_GUEST_REGS
+		if (decode.big_op) {
+			dyn_read_word(FC_ADDR,gen_pinned_guest(decode.modrm.reg,true),true);
+			return;
+		}
+#endif
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 		MOV_REG_WORD_FROM_HOST_REG(FC_OP1,decode.modrm.reg,decode.big_op);
-	} else {
+	} else if (!dyn_mov_pinned(decode.modrm.reg,decode.modrm.rm)) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
 		MOV_REG_WORD_FROM_HOST_REG(FC_OP1,decode.modrm.reg,decode.big_op);
 	}
@@ -302,6 +384,12 @@ static void dyn_mov_word_imm(uint8_t reg) {
 			return;
 		}
 	}
+#ifdef DRC_PINNED_GUEST_REGS
+	if (decode.big_op) {
+		gen_mov_dword_to_reg_imm(gen_pinned_guest(reg,true),(uint32_t)val);
+		return;
+	}
+#endif
 	if (decode.big_op) gen_mov_dword_to_reg_imm(FC_OP1,(uint32_t)val);
 	else gen_mov_word_to_reg_imm(FC_OP1,(uint16_t)val);
 	MOV_REG_WORD_FROM_HOST_REG(FC_OP1,reg,decode.big_op);

@@ -414,6 +414,15 @@ static uint8_t gen_pinned_dirty = 0xff;
 static uint8_t gen_pinned_unsaved = 0xff;
 static bool gen_pinned_out_of_line = false;
 
+// Host register guest register reg (0-7) lives in, marked written if write.
+static HostReg gen_pinned_guest(Bitu reg, bool write) {
+	if (write) {
+		gen_pinned_dirty |= 1 << reg;
+		gen_pinned_unsaved |= 1 << reg;
+	}
+	return pinned_guest_reg[reg];
+}
+
 // Host register a guest register field of cpu_regs lives in, or HOST_zr.
 static HostReg gen_pinned_reg(uint64_t offset) {
 	return offset < 32 ? pinned_guest_reg[offset / 4] : HOST_zr;
@@ -1234,29 +1243,29 @@ static uint32_t gen_flags_store(HostReg reg,uint32_t offset,Bitu size) {
 	}
 }
 
-// Computes FC_RETOP = FC_OP1 op FC_OP2 and the lazy flags the C helper of
-// flags_type would set. Six instructions, the op in the third, so that
-// gen_fill_function_ptr can turn it into the op alone.
-static bool gen_flags_op(Bitu flags_type,Bitu size) {
+// Computes dst = a op b and the lazy flags the C helper of flags_type would
+// set. Six instructions, the op in the third, so that gen_fill_function_ptr
+// can turn it into the op alone.
+static bool gen_flags_op(Bitu flags_type,Bitu size,HostReg dst=FC_RETOP,HostReg a=HOST_w0,HostReg b=HOST_w1) {
 	uint32_t op;
 	switch (flags_type) {
-		case t_ADDb: case t_ADDw: case t_ADDd: op=ADD_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_ADDb: case t_ADDw: case t_ADDd: op=ADD_REG_LSL_IMM(dst, a, b, 0); break;
 		case t_SUBb: case t_SUBw: case t_SUBd:
-		case t_CMPb: case t_CMPw: case t_CMPd: op=SUB_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_CMPb: case t_CMPw: case t_CMPd: op=SUB_REG_LSL_IMM(dst, a, b, 0); break;
 		case t_ANDb: case t_ANDw: case t_ANDd:
-		case t_TESTb: case t_TESTw: case t_TESTd: op=AND_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
-		case t_ORb: case t_ORw: case t_ORd: op=ORR_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
-		case t_XORb: case t_XORw: case t_XORd: op=EOR_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_TESTb: case t_TESTw: case t_TESTd: op=AND_REG_LSL_IMM(dst, a, b, 0); break;
+		case t_ORb: case t_ORw: case t_ORd: op=ORR_REG_LSL_IMM(dst, a, b, 0); break;
+		case t_XORb: case t_XORw: case t_XORd: op=EOR_REG_LSL_IMM(dst, a, b, 0); break;
 		default: return false;
 	}
 	uint32_t var1,var2,res,type;
 	if (!gen_flags_field_offset(&lflags.var1,size,var1) || !gen_flags_field_offset(&lflags.var2,size,var2) ||
 	    !gen_flags_field_offset(&lflags.res,size,res) || !gen_flags_field_offset(&lflags.type,8,type) ||
 	    flags_type>0xffff) return false;
-	cache_addd( gen_flags_store(HOST_w0, var1, size) );     // str var1, op1
-	cache_addd( gen_flags_store(HOST_w1, var2, size) );     // str var2, op2
-	cache_addd( op );                                       // op FC_RETOP, op1, op2
-	cache_addd( gen_flags_store(FC_RETOP, res, size) );     // str res, FC_RETOP
+	cache_addd( gen_flags_store(a, var1, size) );           // str var1, a
+	cache_addd( gen_flags_store(b, var2, size) );           // str var2, b
+	cache_addd( op );                                       // op dst, a, b
+	cache_addd( gen_flags_store(dst, res, size) );          // str res, dst
 	cache_addd( MOVZ64(temp3, flags_type, 0) );             // mov temp3, #flags_type
 	cache_addd( gen_flags_store(temp3, type, 8) );          // str type, temp3
 	return true;
