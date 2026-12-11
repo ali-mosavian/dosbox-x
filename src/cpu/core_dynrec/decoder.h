@@ -117,6 +117,24 @@ static INLINE uint8_t LockPrefixRead(PhysPt address) {
 	instruction is encountered.
 */
 
+// Whether the instruction opcode starts leaves the lazy flags alone, so a
+// later instruction still knows their type: moves, lea, movzx/movsx, push,
+// pop, xchg, not, nop and the x87 ops that leave EFLAGS alone.
+static bool dyn_keeps_flags(Bitu opcode) {
+	if ((opcode>=0x88 && opcode<=0x8b) || opcode==0x8d || (opcode>=0x50 && opcode<=0x5f) ||
+	    (opcode>=0x90 && opcode<=0x97) || (opcode>=0xa0 && opcode<=0xa3) ||
+	    (opcode>=0xb0 && opcode<=0xbf) || opcode==0xc6 || opcode==0xc7 ||
+	    opcode==0xd8 || opcode==0xd9 || opcode==0xda || opcode==0xdc || opcode==0xdd || opcode==0xde) return true;
+	if (opcode!=0x0f && opcode!=0xdb && opcode!=0xdf && opcode!=0xf6 && opcode!=0xf7) return false;
+	if (decode.page.index>=4096) return false;
+	const uint8_t next=mem_readb(decode.code);
+	switch (opcode) {
+		case 0x0f: return next==0xb6 || next==0xb7 || next==0xbe || next==0xbf;
+		case 0xdb: case 0xdf: return next<0xe8 || next>0xf7;      // not fucomi/fcomi
+		default: return ((next>>3)&7)==2;                         // not
+	}
+}
+
 static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,PhysPt start,Bitu max_opcodes) {
 	cache_remap_rw();
 
@@ -185,9 +203,7 @@ restart_prefix:
 					(decode.page.invmap[decode.page.index-1]>=4))) goto illegalopcode;
 			}
 		}
-		// moves, lea, push and pop of registers, nop
-		decode.keeps_flags=(opcode>=0x88 && opcode<=0x8b) || opcode==0x8d || (opcode>=0x50 && opcode<=0x5f) ||
-		                   opcode==0x90 || (opcode>=0xb0 && opcode<=0xbf) || opcode==0xc6 || opcode==0xc7;
+		decode.keeps_flags=dyn_keeps_flags(opcode);
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
 		case 0x00:dyn_dop_ebgb(DOP_ADD);break;

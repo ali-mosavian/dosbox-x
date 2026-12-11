@@ -618,6 +618,33 @@ TEST_F(DynrecTest, ImulInGeneratedCode)
     EXPECT_EQ(reg_edi, 0u);
 }
 
+/* The flags type of a cmp carries across moves, movzx, not and x87 ops to a
+   jcc, but not across fcomi, which writes CF itself. */
+TEST_F(DynrecTest, JumpsSeeFlagsAcrossX87AndMovzx)
+{
+    Run({
+        0x66, 0x31, 0xf6,                   // xor esi,esi
+        0x66, 0x31, 0xff,                   // xor edi,edi
+        0xdb, 0xe3,                         // fninit
+        0xd9, 0xe8,                         // fld1
+        0xd9, 0xee,                         // fldz
+        0xb0, 0x01,                         // mov al,1
+        0x3c, 0x02,                         // cmp al,2: CF
+        0xd9, 0xc9,                         // fxch
+        0x66, 0x0f, 0xb6, 0xd8,             // movzx ebx,al
+        0x66, 0xf7, 0xd3,                   // not ebx
+        0x73, 0x01,                         // jnc +1
+        0x46,                               // inc si (on carry)
+        0x3c, 0x02,                         // cmp al,2: CF
+        0xdb, 0xf1,                         // fcomi st1: 1 > 0, CF clear
+        0x72, 0x01,                         // jc +1
+        0x47,                               // inc di (no carry)
+    });
+
+    EXPECT_EQ(reg_esi, 1u);
+    EXPECT_EQ(reg_edi, 1u);
+}
+
 /* fcom, fnstsw ax, fldcw and fist run in generated code on host doubles; fist
    rounds as the control word's RC says. */
 TEST_F(DynrecTest, FpuCompareAndIntegerStores)
