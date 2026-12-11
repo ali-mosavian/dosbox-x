@@ -2061,6 +2061,18 @@ static uint32_t DRC_CALL_CONV dynrec_pop_dword(void) {
 	return val;
 }
 
+#ifdef DRC_USE_INLINE_STACK
+static void dyn_push_word_call(void)	{ gen_stack_op(true,2,dynrec_push_word); }
+static void dyn_push_dword_call(void)	{ gen_stack_op(true,4,dynrec_push_dword); }
+static void dyn_pop_word_call(void)		{ gen_stack_op(false,2,dynrec_pop_word); }
+static void dyn_pop_dword_call(void)	{ gen_stack_op(false,4,dynrec_pop_dword); }
+#else
+static void dyn_push_word_call(void)	{ gen_call_function_raw(dynrec_push_word); }
+static void dyn_push_dword_call(void)	{ gen_call_function_raw(dynrec_push_dword); }
+static void dyn_pop_word_call(void)		{ gen_call_function_raw(dynrec_pop_word); }
+static void dyn_pop_dword_call(void)	{ gen_call_function_raw(dynrec_pop_dword); }
+#endif
+
 static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port) {
 	bool ex = CPU_IO_Exception(port,1);

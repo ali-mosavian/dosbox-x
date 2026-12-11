@@ -48,6 +48,8 @@ protected:
         saved_segs = Segs;
         saved_cycles = CPU_Cycles;
         saved_cr0 = cpu.cr0;
+        saved_stack_mask = cpu.stack.mask;
+        saved_stack_notmask = cpu.stack.notmask;
         for (unsigned i = 0; i < 256; i++) saved_ivt[i] = mem_readd(i * 4);
         CPU_Core_Dynrec_Cache_Init(true);
     }
@@ -58,6 +60,8 @@ protected:
         Segs = saved_segs;
         CPU_Cycles = saved_cycles;
         cpu.cr0 = saved_cr0;
+        cpu.stack.mask = saved_stack_mask;
+        cpu.stack.notmask = saved_stack_notmask;
         for (unsigned i = 0; i < 256; i++) mem_writed(i * 4, saved_ivt[i]);
     }
 
@@ -103,6 +107,8 @@ protected:
     Segments saved_segs = {};
     cpu_cycles_count_t saved_cycles = 0;
     Bitu saved_cr0 = 0;
+    uint32_t saved_stack_mask = 0;
+    uint32_t saved_stack_notmask = 0;
     uint32_t saved_ivt[256] = {};
 };
 
@@ -256,6 +262,30 @@ TEST_F(DynrecTest, InlineAluFlags)
     EXPECT_EQ(reg_dx, 1);
     EXPECT_EQ(reg_si, 0x0230);
     EXPECT_EQ(reg_di, 0);
+}
+
+/* Push and pop wrap SP inside the stack mask and keep ESP's upper bits: a wrong
+   mask moved ESP out of the segment. */
+TEST_F(DynrecTest, PushPopWrapStackMask)
+{
+    const uint16_t stack_seg = 0x7000;
+    SegSet16(ss, stack_seg);
+    cpu.stack.mask = 0xffff;
+    cpu.stack.notmask = 0xffff0000;
+    reg_esp = 0x12340000;
+
+    Run({
+        0xb8, 0x34, 0x12,       // mov ax,1234h
+        0x50,                   // push ax
+        0x66, 0x50,             // push eax
+        0x66, 0x5b,             // pop ebx
+        0x59,                   // pop cx
+    });
+
+    EXPECT_EQ(reg_esp, 0x12340000u);
+    EXPECT_EQ(reg_cx, 0x1234);
+    EXPECT_EQ(reg_bx, 0x1234);
+    EXPECT_EQ(mem_readw((stack_seg << 4) + 0xfffe), 0x1234);
 }
 
 }

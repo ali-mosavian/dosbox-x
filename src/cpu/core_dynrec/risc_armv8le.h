@@ -49,6 +49,9 @@
 // emit flags-setting ALU ops inline, see gen_flags_op
 #define DRC_USE_INLINE_FLAGS_OPS
 
+// push and pop through the TLB inline, see gen_stack_op
+#define DRC_USE_INLINE_STACK
+
 // register mapping
 typedef uint8_t HostReg;
 
@@ -962,6 +965,43 @@ static DRC_PTR_SIZE_IM gen_tlb_write(HostReg reg_addr,HostReg reg_val,Bitu size)
 		default: cache_addd( STR_REG_UXTW(reg_val, tlb_entry, reg_addr) ); break;  // str reg_val, [tlb_entry, reg_addr, uxtw]
 	}
 	return slow;
+}
+
+// Byte offset of field from base, if a 32-bit load or store reaches it.
+static bool gen_word_offset(const void* field,const void* base,uint32_t &offset) {
+	if ((uint64_t)field<(uint64_t)base || ((uint64_t)field-(uint64_t)base)&3) return false;
+	offset=(uint32_t)((uint64_t)field-(uint64_t)base);
+	return offset<16384;
+}
+
+// Pushes FC_OP1 or pops into FC_RETOP like the C helper func, which it calls
+// when the stack page needs the memory handlers. Clobbers temp1-temp3, x13.
+template <typename T> static void gen_stack_op(bool push,Bitu size,const T func) {
+	uint32_t esp,mask,ss_phys;
+	if (!gen_word_offset(&reg_esp,&cpu_regs,esp) || !gen_word_offset(&cpu.stack.mask,&cpu_regs,mask) ||
+	    !gen_word_offset(&Segs.phys[ss],&Segs,ss_phys)) {
+		gen_call_function_raw(func);
+		return;
+	}
+	const HostReg old_esp=temp1, new_esp=temp2, temp=temp3, addr=HOST_r13;
+	cache_addd( LDR_IMM(old_esp, FC_REGS_ADDR, esp) );                  // ldr old_esp, [reg_esp]
+	cache_addd( LDR_IMM(temp, FC_REGS_ADDR, mask) );                    // ldr temp, [cpu.stack.mask]
+	if (push) cache_addd( SUB_IMM(new_esp, old_esp, size, 0) );          // sub new_esp, old_esp, #size
+	else cache_addd( ADD_IMM(new_esp, old_esp, size, 0) );               // add new_esp, old_esp, #size
+	// new_esp keeps the bits of old_esp outside the stack mask
+	cache_addd( EOR_REG_LSL_IMM(new_esp, new_esp, old_esp, 0) );        // eor new_esp, new_esp, old_esp
+	cache_addd( AND_REG_LSL_IMM(new_esp, new_esp, temp, 0) );           // and new_esp, new_esp, temp
+	cache_addd( EOR_REG_LSL_IMM(new_esp, new_esp, old_esp, 0) );        // eor new_esp, new_esp, old_esp
+	cache_addd( AND_REG_LSL_IMM(addr, push ? new_esp : old_esp, temp, 0) ); // and addr, esp, temp
+	cache_addd( LDR_IMM(temp, FC_SEGS_ADDR, ss_phys) );                 // ldr temp, [Segs.phys[ss]]
+	cache_addd( ADD_REG_LSL_IMM(addr, addr, temp, 0) );                 // add addr, addr, temp
+	const DRC_PTR_SIZE_IM slow = push ? gen_tlb_write(addr, FC_OP1, size)
+	                                  : gen_tlb_read(addr, FC_RETOP, size);
+	cache_addd( STR_IMM(new_esp, FC_REGS_ADDR, esp) );                  // str new_esp, [reg_esp]
+	const DRC_PTR_SIZE_IM done = gen_create_jump();
+	gen_fill_branch(slow);
+	gen_call_function_raw(func);
+	gen_fill_jump(done);
 }
 
 static void gen_run_code(void) {
