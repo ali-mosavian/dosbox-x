@@ -37,6 +37,9 @@ void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
 void CPU_Core_Dynrec_Cache_Reset(void);
 extern bool use_dynamic_core_with_paging;
 
+void VGAMEM_USEC_write_delay();
+extern int vga_memio_delay_ns;
+
 namespace
 {
 
@@ -636,6 +639,25 @@ TEST_F(DynrecTest, AdcChainsAndMemory)
     EXPECT_EQ(reg_ebx, 0xffffffffu);
     EXPECT_EQ(reg_ecx, 1u);
     EXPECT_EQ(mem_readd(DATA + 0x44), 1u);
+}
+
+/* Video memory writes charge (CPU_CycleMax * delay_ns * 3) / 4e6 cycles. The
+   charge is cached; a stale one after a cycles change would shift guest
+   timing. */
+TEST(VgaMemoryDelay, ChargeFollowsCycleMax)
+{
+    const auto saved_max = CPU_CycleMax;
+    const auto saved_ns = vga_memio_delay_ns;
+    vga_memio_delay_ns = 1000;
+    for (const Bits max : {Bits(100000), Bits(300000)}) {
+        CPU_CycleMax = max;
+        const auto before = CPU_Cycles;
+        VGAMEM_USEC_write_delay();
+        EXPECT_EQ(before - CPU_Cycles, (max * 1000 * 3) / (1000000 * 4));
+        CPU_Cycles = before;
+    }
+    CPU_CycleMax = saved_max;
+    vga_memio_delay_ns = saved_ns;
 }
 
 /* FPU memory loads read their operand through generated code; a 64-bit

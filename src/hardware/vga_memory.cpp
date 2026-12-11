@@ -73,9 +73,26 @@ uint32_t tandy_128kbase = 0x80000;
 int vga_memio_delay_ns = 1000;
 bool vga_memio_lfb_delay = false;
 
+// The delay in cycles for the current CPU_CycleMax and delay, recomputed
+// only when either changes: a division per video memory access is costly.
+struct VGAMEM_DelayCycles {
+	Bits cycle_max = -1;
+	int delay_ns = -1;
+	Bits cycles = 0;
+	Bits get(Bits num, Bits den) {
+		if (cycle_max != CPU_CycleMax || delay_ns != vga_memio_delay_ns) {
+			cycle_max = CPU_CycleMax;
+			delay_ns = vga_memio_delay_ns;
+			cycles = (CPU_CycleMax * vga_memio_delay_ns * num) / den;
+		}
+		return cycles;
+	}
+};
+
 void VGAMEM_USEC_read_delay() {
+	static VGAMEM_DelayCycles delay;
 	if (vga_memio_delay_ns > 0) {
-		Bits delaycyc = (CPU_CycleMax * vga_memio_delay_ns) / 1000000;
+		Bits delaycyc = delay.get(1, 1000000);
 //		if(GCC_UNLIKELY(CPU_Cycles < 3*delaycyc)) delaycyc = 0; //Else port access will set cycles to 0. which might trigger problem with games which read 16 bit values
 		CPU_Cycles -= delaycyc;
 		CPU_IODelayRemoved += delaycyc;
@@ -83,8 +100,9 @@ void VGAMEM_USEC_read_delay() {
 }
 
 void VGAMEM_USEC_write_delay() {
+	static VGAMEM_DelayCycles delay;
 	if (vga_memio_delay_ns > 0) {
-		Bits delaycyc = (CPU_CycleMax * vga_memio_delay_ns * 3) / (1000000 * 4);
+		Bits delaycyc = delay.get(3, 1000000 * 4);
 //		if(GCC_UNLIKELY(CPU_Cycles < 3*delaycyc)) delaycyc = 0; //Else port access will set cycles to 0. which might trigger problem with games which read 16 bit values
 		CPU_Cycles -= delaycyc;
 		CPU_IODelayRemoved += delaycyc;
@@ -664,6 +682,16 @@ public:
 	}
 	void writed(PhysPt addr,uint32_t val) override {
 		VGAMEM_USEC_write_delay(); do_write<uint32_t>(addr,val);
+	}
+	// the recompilers write through these: one call, not two
+	bool writeb_checked(PhysPt addr,uint8_t val) override {
+		VGAMEM_USEC_write_delay(); do_write<uint8_t>(addr,val); return false;
+	}
+	bool writew_checked(PhysPt addr,uint16_t val) override {
+		VGAMEM_USEC_write_delay(); do_write<uint16_t>(addr,val); return false;
+	}
+	bool writed_checked(PhysPt addr,uint32_t val) override {
+		VGAMEM_USEC_write_delay(); do_write<uint32_t>(addr,val); return false;
 	}
 };
 
