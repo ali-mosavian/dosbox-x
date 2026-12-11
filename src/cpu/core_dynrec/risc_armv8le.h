@@ -1271,21 +1271,50 @@ static bool gen_flags_op(Bitu flags_type,Bitu size,HostReg dst=FC_RETOP,HostReg 
 	return true;
 }
 
-// 32-bit dst = a shifted by count (1-31) with the lazy flags of flags_type
-// (t_SHLd, t_SHRd or t_SARd). Returns the start of the six-instruction layout
-// of gen_flags_op, or nullptr if the flags fields are out of reach.
-static uint8_t* gen_shift_imm_flags(Bitu flags_type,HostReg dst,HostReg a,uint8_t count) {
-	uint32_t op;
-	switch (flags_type) {
-		case t_SHLd: op=UBFM(dst, a, (32-count)&31, 31-count); break;  // lsl dst, a, #count
-		case t_SHRd: op=UBFM(dst, a, count, 31); break;                 // lsr dst, a, #count
-		case t_SARd: op=SBFM(dst, a, count, 31); break;                 // asr dst, a, #count
-		default: return nullptr;
-	}
+// 32-bit dst = a shifted (b supplies the bits shifted in for t_DSHLd and
+// t_DSHRd) with the lazy flags of flags_type. The count is imm (1-31), or the
+// low five bits of count_reg unless that is HOST_zr; a zero count leaves dst=a
+// and the flags alone, by a branch returned in skip for gen_fill_branch.
+// Returns the start of the six-instruction layout of gen_flags_op, or nullptr.
+static uint8_t* gen_shift_flags(Bitu flags_type,HostReg dst,HostReg a,HostReg b,HostReg count_reg,uint8_t imm,DRC_PTR_SIZE_IM &skip) {
 	uint32_t var1,var2,res,type;
 	if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.var2,1,var2) ||
 	    !gen_flags_field_offset(&lflags.res,4,res) || !gen_flags_field_offset(&lflags.type,8,type)) return nullptr;
-	cache_addd( MOVZ(temp2, count, 0) );                    // mov temp2, #count
+	const bool live=count_reg!=HOST_zr;
+	skip=0;
+	if (live) {
+		cache_addd( UBFM(temp2, count_reg, 0, 4) );          // and temp2, count_reg, #0x1f
+		gen_mov_regs(dst,a);
+		skip=gen_create_branch_on_zero(temp2,true);
+	} else {
+		cache_addd( MOVZ(temp2, imm, 0) );                   // mov temp2, #imm
+	}
+	uint32_t op;
+	switch (flags_type) {
+		case t_SHLd: op=live ? LSLV(dst, a, temp2) : UBFM(dst, a, (32-imm)&31, 31-imm); break;
+		case t_SHRd: op=live ? LSRV(dst, a, temp2) : UBFM(dst, a, imm, 31); break;
+		case t_SARd: op=live ? ASRV(dst, a, temp2) : SBFM(dst, a, imm, 31); break;
+		case t_DSHLd: case t_DSHRd: {
+			const bool left=flags_type==t_DSHLd;
+			if (!live) {
+				// extr dst, hi, lo, #lsb: the low word of hi:lo >> lsb
+				op=left ? 0x13800000 + dst + (a << 5) + (b << 16) + ((32-imm) << 10)
+				        : 0x13800000 + dst + (b << 5) + (a << 16) + (imm << 10);
+				break;
+			}
+			cache_addd( SUB_REG_LSL_IMM(temp3, HOST_zr, temp2, 0) );  // neg temp3, temp2
+			if (left) {
+				cache_addd( LSLV(temp1, a, temp2) );                  // lsl temp1, a, temp2
+				cache_addd( LSRV(temp3, b, temp3) );                  // lsr temp3, b, 32-temp2
+			} else {
+				cache_addd( LSRV(temp1, a, temp2) );                  // lsr temp1, a, temp2
+				cache_addd( LSLV(temp3, b, temp3) );                  // lsl temp3, b, 32-temp2
+			}
+			op=ORR_REG_LSL_IMM(dst, temp1, temp3, 0);
+			break;
+		}
+		default: return nullptr;
+	}
 	uint8_t* start=cache.pos;
 	cache_addd( gen_flags_store(a, var1, 4) );              // str var1, a
 	cache_addd( gen_flags_store(temp2, var2, 1) );          // strb var2, temp2

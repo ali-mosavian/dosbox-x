@@ -402,6 +402,31 @@ TEST_F(DynrecTest, ShiftsByConstantSetResultAndFlags)
     EXPECT_EQ(reg_cx & 0xc1, 0x80);             // shl [40h]: SF, not ZF or CF
 }
 
+/* Shifts by CL and SHLD/SHRD run in generated code. A count of 0 changes
+   neither the operand nor the flags. */
+TEST_F(DynrecTest, ShiftsByClAndDoubleShifts)
+{
+    mem_writed(DATA + 0x40, 0x12345678);
+
+    Run({
+        0x66, 0xb8, 0x00, 0x00, 0x00, 0x80, // mov eax,80000000h
+        0x66, 0xbb, 0xff, 0xff, 0xff, 0xff, // mov ebx,0ffffffffh
+        0xb1, 0x04,                         // mov cl,4
+        0x66, 0xd3, 0xf8,                   // sar eax,cl -> f8000000
+        0x66, 0x0f, 0xa5, 0xd8,             // shld eax,ebx,cl -> 8000000f
+        0x66, 0x0f, 0xac, 0x1e, 0x40, 0x00, 0x08, // shrd [40h],ebx,8 -> ff123456
+        0x66, 0x31, 0xd2,                   // xor edx,edx (ZF=1)
+        0xb1, 0x20,                         // mov cl,32 (count 0)
+        0x66, 0xd3, 0xe0,                   // shl eax,cl
+        0x9c,                               // pushf
+        0x5a,                               // pop dx
+    });
+
+    EXPECT_EQ(reg_eax, 0x8000000fu);
+    EXPECT_EQ(mem_readd(DATA + 0x40), 0xff123456u);
+    EXPECT_EQ(reg_dx & 0x40, 0x40);             // ZF of the xor survives
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

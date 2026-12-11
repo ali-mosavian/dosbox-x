@@ -672,13 +672,70 @@ static void dyn_imul_gvev(Bitu immsize) {
 	MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.reg,decode.big_op);
 }
 
+// Lazy flags type of the 32-bit shift in modrm.reg that dyn_shift_inline
+// emits, or t_UNKNOWN.
+static Bitu dyn_shift_inline_type(void) {
+#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+	if (!decode.big_op) return t_UNKNOWN;
+	switch ((ShiftOps)decode.modrm.reg) {
+		case SHIFT_SHL: case SHIFT_SAL: return t_SHLd;
+		case SHIFT_SHR: return t_SHRd;
+		case SHIFT_SAR: return t_SARd;
+		default: return t_UNKNOWN;
+	}
+#else
+	return t_UNKNOWN;
+#endif
+}
+
+// 32-bit shift of the modrm operand in generated code, see gen_shift_flags.
+// A memory operand is in FC_OP1, its address in FC_ADDR.
+static void dyn_shift_inline(Bitu ftype,HostReg b,HostReg count_reg,uint8_t imm) {
+#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+	const bool mem=decode.modrm.mod<3;
+	const HostReg a=mem ? FC_OP1 : gen_pinned_guest(decode.modrm.rm,false);
+	const HostReg d=mem ? FC_RETOP : gen_pinned_guest(decode.modrm.rm,true);
+	DRC_PTR_SIZE_IM skip;
+	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_shift_flags(ftype,d,a,b,count_reg,imm,skip);
+	if (!pos) IllegalOptionDynrec("dyn_shift_inline");
+	switch (ftype) {
+		case t_SHLd: InvalidateFlagsPartially(dynrec_shl_dword_simple,pos,ftype); break;
+		case t_SHRd: InvalidateFlagsPartially(dynrec_shr_dword_simple,pos,ftype); break;
+		case t_SARd: InvalidateFlagsPartially(dynrec_sar_dword_simple,pos,ftype); break;
+		case t_DSHLd: InvalidateFlagsPartially(dynrec_dshl_dword_simple,pos,ftype); break;
+		default: InvalidateFlagsPartially(dynrec_dshr_dword_simple,pos,ftype); break;
+	}
+	if (skip) gen_fill_branch(skip);
+	if (mem) {
+		gen_restore_addr_reg();
+		dyn_write_word(FC_ADDR,FC_RETOP,true);
+	}
+#else
+	(void)ftype; (void)b; (void)count_reg; (void)imm;
+#endif
+}
+
 static void dyn_dshift_ev_gv(bool left,bool immediate) {
 	dyn_get_modrm();
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
-	} else {
+	}
+#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+	if (decode.big_op) {
+		const Bitu ftype=left ? t_DSHLd : t_DSHRd;
+		const HostReg b=gen_pinned_guest(decode.modrm.reg,false);
+		if (!immediate) {
+			dyn_shift_inline(ftype,b,gen_pinned_guest(DRC_REG_ECX,false),0);
+		} else {
+			const uint8_t count=decode_fetchb()&0x1f;
+			if (count) dyn_shift_inline(ftype,b,HOST_zr,count);
+		}
+		return;
+	}
+#endif
+	if (decode.modrm.mod>=3) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
 	}
 	MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
@@ -784,52 +841,26 @@ static void dyn_grp2_eb(grp2_types type) {
 	}
 }
 
-// 32-bit shl/shr/sar by a constant count, in generated code; false if the
-// general path must handle it. A memory operand is in FC_OP1, its address in
-// FC_ADDR.
-static bool dyn_shift_imm(uint8_t count) {
-#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
-	if (!decode.big_op || !count) return false;
-	Bitu ftype;
-	switch ((ShiftOps)decode.modrm.reg) {
-		case SHIFT_SHL: case SHIFT_SAL: ftype=t_SHLd; break;
-		case SHIFT_SHR: ftype=t_SHRd; break;
-		case SHIFT_SAR: ftype=t_SARd; break;
-		default: return false;
-	}
-	const bool mem=decode.modrm.mod<3;  // operand already in FC_OP1
-	const HostReg a=mem ? FC_OP1 : gen_pinned_guest(decode.modrm.rm,false);
-	const HostReg d=mem ? FC_RETOP : gen_pinned_guest(decode.modrm.rm,true);
-	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_shift_imm_flags(ftype,d,a,count);
-	if (!pos) IllegalOptionDynrec("dyn_shift_imm");
-	switch (ftype) {
-		case t_SHLd: InvalidateFlagsPartially(dynrec_shl_dword_simple,pos,ftype); break;
-		case t_SHRd: InvalidateFlagsPartially(dynrec_shr_dword_simple,pos,ftype); break;
-		default: InvalidateFlagsPartially(dynrec_sar_dword_simple,pos,ftype); break;
-	}
-	if (mem) {
-		gen_restore_addr_reg();
-		dyn_write_word(FC_ADDR,FC_RETOP,true);
-	}
-	return true;
-#else
-	(void)count;
-	return false;
-#endif
-}
-
 static void dyn_grp2_ev(grp2_types type) {
 	dyn_get_modrm();
+	const Bitu inline_type=dyn_shift_inline_type();
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
-	} else {
+	} else if (inline_type==t_UNKNOWN) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
 	}
 	Bitu val=1;
 	const bool live=(type==grp2_imm) && decode_fetchb_imm(val);
+	if (live && inline_type!=t_UNKNOWN && decode.modrm.mod==3) MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,true);
 	if (type==grp2_cl) {
+#ifdef DRC_PINNED_GUEST_REGS
+		if (inline_type!=t_UNKNOWN) {
+			dyn_shift_inline(inline_type,HOST_zr,gen_pinned_guest(DRC_REG_ECX,false),0);
+			return;
+		}
+#endif
 		MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP2,DRC_REG_ECX,0);
 		gen_and_imm(FC_OP2,0x1f);
 	} else if (live) {
@@ -838,7 +869,10 @@ static void dyn_grp2_ev(grp2_types type) {
 	} else {
 		const uint8_t count=(type==grp2_1) ? 1 : (uint8_t)(val&0x1f);
 		if (!count) return;
-		if (dyn_shift_imm(count)) return;
+		if (inline_type!=t_UNKNOWN) {
+			dyn_shift_inline(inline_type,HOST_zr,HOST_zr,count);
+			return;
+		}
 		gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,count);
 	}
 	dyn_shift_word_gencall((ShiftOps)decode.modrm.reg,decode.big_op);
