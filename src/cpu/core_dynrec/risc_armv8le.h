@@ -43,6 +43,8 @@
 #define DRC_USE_REGS_ADDR
 // use FC_SEGS_ADDR to hold the address of "Segs" and to access it using FC_SEGS_ADDR
 #define DRC_USE_SEGS_ADDR
+// emit the TLB lookup of memory accesses inline, see gen_tlb_read and gen_tlb_write
+#define DRC_USE_INLINE_TLB
 
 // register mapping
 typedef uint8_t HostReg;
@@ -195,6 +197,14 @@ typedef uint8_t HostReg;
 // used to hold the address of "core_dynrec.readdata" - filled in function gen_run_code
 #define readdata_addr HOST_r22
 
+// used to hold the addresses of "paging.tlb.read" and "paging.tlb.write" - filled in function gen_run_code
+#define tlb_read_addr HOST_r23
+#define tlb_write_addr HOST_r24
+
+// scratch registers of the inline TLB lookup
+#define tlb_page HOST_ip0
+#define tlb_entry HOST_ip1
+
 
 // instruction encodings
 
@@ -239,6 +249,10 @@ typedef uint8_t HostReg;
 #define CMP_IMM(src, imm, simm) (0x7100001f + ((src) << 5) + ((imm) << 10) + ((simm)?0x00400000:0) )
 // nop
 #define NOP (0xd503201f)
+// tst Wn, #(2^width-1)
+#define TST_LOW_BITS(src, width) (0x7200001f + ((src) << 5) + (((width) - 1) << 10) )
+// csel Xd, xzr, Xd, ne
+#define CSEL64_ZR_NE(dst) (0x9a8013e0 + (dst) + ((dst) << 16) )
 
 // logical
 // and dst, src1, src2, lsl #imm		@	0 <= imm <= 31
@@ -267,6 +281,18 @@ typedef uint8_t HostReg;
 #define LDRB_IMM(reg, addr, imm) (0x39400000 + (reg) + ((addr) << 5) + ((imm) << 10) )
 // ldr reg, [addr1, addr2, lsl #imm]		@	imm = 0/2
 #define LDR64_REG_LSL_IMM(reg, addr1, addr2, imm) (0xf8606800 + (reg) + ((addr1) << 5) + ((addr2) << 16) + ((imm)?0x00001000:0) )
+// ldr Wt, [Xn, Wm, uxtw]
+#define LDR_REG_UXTW(reg, addr1, addr2) (0xb8604800 + (reg) + ((addr1) << 5) + ((addr2) << 16) )
+// ldrh Wt, [Xn, Wm, uxtw]
+#define LDRH_REG_UXTW(reg, addr1, addr2) (0x78604800 + (reg) + ((addr1) << 5) + ((addr2) << 16) )
+// ldrb Wt, [Xn, Wm, uxtw]
+#define LDRB_REG_UXTW(reg, addr1, addr2) (0x38604800 + (reg) + ((addr1) << 5) + ((addr2) << 16) )
+// str Wt, [Xn, Wm, uxtw]
+#define STR_REG_UXTW(reg, addr1, addr2) (0xb8204800 + (reg) + ((addr1) << 5) + ((addr2) << 16) )
+// strh Wt, [Xn, Wm, uxtw]
+#define STRH_REG_UXTW(reg, addr1, addr2) (0x78204800 + (reg) + ((addr1) << 5) + ((addr2) << 16) )
+// strb Wt, [Xn, Wm, uxtw]
+#define STRB_REG_UXTW(reg, addr1, addr2) (0x38204800 + (reg) + ((addr1) << 5) + ((addr2) << 16) )
 // ldur reg, [addr, #imm]		@	-256 <= imm < 256
 #define LDUR64_IMM(reg, addr, imm) (0xf8400000 + (reg) + ((addr) << 5) + (((imm) << 12) & 0x001ff000) )
 // ldur reg, [addr, #imm]		@	-256 <= imm < 256
@@ -309,6 +335,8 @@ typedef uint8_t HostReg;
 #define CBZ_FWD(reg, imm) (0x34000000 + (reg) + ((imm) << 3) )
 // cbnz reg, pc+imm		@	0 <= imm < 1M	&	imm mod 4 = 0
 #define CBNZ_FWD(reg, imm) (0x35000000 + (reg) + ((imm) << 3) )
+// cbz Xt, label
+#define CBZ64_FWD(reg, imm) (0xb4000000 + (reg) + ((imm) << 3) )
 // ret reg
 #define RET_REG(reg) (0xd65f0000 + ((reg) << 5) )
 // ret
@@ -885,19 +913,72 @@ static void INLINE gen_fill_branch_long(DRC_PTR_SIZE_IM data) {
 	*(uint32_t*)data=( (*(uint32_t*)data) & 0xfc000000 ) | ( ( ((uint64_t)cache.pos - data) >> 2 ) & 0x03ffffff );
 }
 
+// unconditional jump, the destination is set by gen_fill_jump() later
+static DRC_PTR_SIZE_IM gen_create_jump(void) {
+	cache_addd( B_FWD(0) );         // b j
+	return ((DRC_PTR_SIZE_IM)cache.pos-4);
+}
+
+static void INLINE gen_fill_jump(DRC_PTR_SIZE_IM data) {
+	gen_fill_branch_long(data);
+}
+
+// load the TLB entry of the page of reg_addr into tlb_entry and branch if it is
+// empty or if the access is unaligned (an aligned access cannot cross a page)
+// the destination is set by gen_fill_branch() later
+static DRC_PTR_SIZE_IM gen_tlb_lookup(HostReg tlb_addr,HostReg reg_addr,Bitu size) {
+	cache_addd( UBFM(tlb_page, reg_addr, 12, 31) );                     // lsr tlb_page, reg_addr, #12
+	cache_addd( LDR64_REG_LSL_IMM(tlb_entry, tlb_addr, tlb_page, 1) );  // ldr tlb_entry, [tlb_addr, tlb_page, lsl #3]
+	if (size > 1) {
+		cache_addd( TST_LOW_BITS(reg_addr, size == 4 ? 2 : 1) );       // tst reg_addr, #(size-1)
+		cache_addd( CSEL64_ZR_NE(tlb_entry) );                          // csel tlb_entry, xzr, tlb_entry, ne
+	}
+	cache_addd( CBZ64_FWD(tlb_entry, 0) );                              // cbz tlb_entry, j
+	return ((DRC_PTR_SIZE_IM)cache.pos-4);
+}
+
+// read size bytes at the linear address in reg_addr into reg_dst through the TLB
+// branches if the access needs the memory handlers, see gen_tlb_lookup
+static DRC_PTR_SIZE_IM gen_tlb_read(HostReg reg_addr,HostReg reg_dst,Bitu size) {
+	const DRC_PTR_SIZE_IM slow = gen_tlb_lookup(tlb_read_addr, reg_addr, size);
+	switch (size) {
+		case 1: cache_addd( LDRB_REG_UXTW(reg_dst, tlb_entry, reg_addr) ); break;  // ldrb reg_dst, [tlb_entry, reg_addr, uxtw]
+		case 2: cache_addd( LDRH_REG_UXTW(reg_dst, tlb_entry, reg_addr) ); break;  // ldrh reg_dst, [tlb_entry, reg_addr, uxtw]
+		default: cache_addd( LDR_REG_UXTW(reg_dst, tlb_entry, reg_addr) ); break;  // ldr reg_dst, [tlb_entry, reg_addr, uxtw]
+	}
+	return slow;
+}
+
+// write size bytes of reg_val to the linear address in reg_addr through the TLB
+// branches if the access needs the memory handlers, see gen_tlb_lookup
+static DRC_PTR_SIZE_IM gen_tlb_write(HostReg reg_addr,HostReg reg_val,Bitu size) {
+	const DRC_PTR_SIZE_IM slow = gen_tlb_lookup(tlb_write_addr, reg_addr, size);
+	switch (size) {
+		case 1: cache_addd( STRB_REG_UXTW(reg_val, tlb_entry, reg_addr) ); break;  // strb reg_val, [tlb_entry, reg_addr, uxtw]
+		case 2: cache_addd( STRH_REG_UXTW(reg_val, tlb_entry, reg_addr) ); break;  // strh reg_val, [tlb_entry, reg_addr, uxtw]
+		default: cache_addd( STR_REG_UXTW(reg_val, tlb_entry, reg_addr) ); break;  // str reg_val, [tlb_entry, reg_addr, uxtw]
+	}
+	return slow;
+}
+
 static void gen_run_code(void) {
 	uint8_t *pos1, *pos2, *pos3;
 
-	cache_addd( 0xa9bd7bfd );                                           // stp fp, lr, [sp, #-48]!
+	cache_addd( 0xa9bc7bfd );                                           // stp fp, lr, [sp, #-64]!
 	cache_addd( 0x910003fd );                                           // mov fp, sp
 	cache_addd( STP64_IMM(FC_ADDR, FC_REGS_ADDR, HOST_sp, 16) );        // stp FC_ADDR, FC_REGS_ADDR, [sp, #16]
 	cache_addd( STP64_IMM(FC_SEGS_ADDR, readdata_addr, HOST_sp, 32) );  // stp FC_SEGS_ADDR, readdata_addr, [sp, #32]
+	cache_addd( STP64_IMM(tlb_read_addr, tlb_write_addr, HOST_sp, 48) ); // stp tlb_read_addr, tlb_write_addr, [sp, #48]
 
 	pos1 = cache.pos;
 	cache_addd( 0 );
 	pos2 = cache.pos;
 	cache_addd( 0 );
 	pos3 = cache.pos;
+	cache_addd( 0 );
+	uint8_t *pos4 = cache.pos;
+	cache_addd( 0 );
+	uint8_t *pos5 = cache.pos;
 	cache_addd( 0 );
 
 	cache_addd( BR(HOST_x0) );			// br x0
@@ -916,6 +997,12 @@ static void gen_run_code(void) {
 	*(uint32_t *)pos3 = LDR64_PC(readdata_addr, cache.pos - pos3);  // ldr readdata_addr, [pc, #(&core_dynrec.readdata)]
 	cache_addq((uint64_t)&core_dynrec.readdata);      // address of "core_dynrec.readdata"
 
+	*(uint32_t *)pos4 = LDR64_PC(tlb_read_addr, cache.pos - pos4);  // ldr tlb_read_addr, [pc, #(&paging.tlb.read)]
+	cache_addq((uint64_t)&paging.tlb.read);           // address of "paging.tlb.read"
+
+	*(uint32_t *)pos5 = LDR64_PC(tlb_write_addr, cache.pos - pos5); // ldr tlb_write_addr, [pc, #(&paging.tlb.write)]
+	cache_addq((uint64_t)&paging.tlb.write);          // address of "paging.tlb.write"
+
 	// align cache.pos to 32 bytes
 	if ((((Bitu)cache.pos) & 0x1f) != 0) {
 		cache.pos = cache.pos + (32 - (((Bitu)cache.pos) & 0x1f));
@@ -926,7 +1013,8 @@ static void gen_run_code(void) {
 static void gen_return_function(void) {
 	cache_addd( LDP64_IMM(FC_ADDR, FC_REGS_ADDR, HOST_sp, 16) );        // ldp FC_ADDR, FC_REGS_ADDR, [sp, #16]
 	cache_addd( LDP64_IMM(FC_SEGS_ADDR, readdata_addr, HOST_sp, 32) );  // ldp FC_SEGS_ADDR, readdata_addr, [sp, #32]
-	cache_addd( 0xa8c37bfd );                                           // ldp fp, lr, [sp], #48
+	cache_addd( LDP64_IMM(tlb_read_addr, tlb_write_addr, HOST_sp, 48) ); // ldp tlb_read_addr, tlb_write_addr, [sp, #48]
+	cache_addd( 0xa8c47bfd );                                           // ldp fp, lr, [sp], #64
 	cache_addd( RET );                                                  // ret
 }
 

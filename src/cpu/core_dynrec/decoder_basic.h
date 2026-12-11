@@ -796,47 +796,86 @@ bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,uint32_t val) {
 
 // functions that enable access to the memory
 
+#ifdef DRC_USE_INLINE_TLB
+// jump over the memory handler call that follows, which the TLB fast path branches to when it fails
+static DRC_PTR_SIZE_IM dyn_tlb_slow_path(DRC_PTR_SIZE_IM slow) {
+	const DRC_PTR_SIZE_IM done=gen_create_jump();
+	gen_fill_branch(slow);
+	return done;
+}
+#endif
+
 // read a byte from a given address and store it in reg_dst
 static void dyn_read_byte(HostReg reg_addr,HostReg reg_dst) {
+#ifdef DRC_USE_INLINE_TLB
+	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_read(reg_addr,reg_dst,1));
+#endif
 	gen_mov_regs(FC_OP1,reg_addr);
 	gen_call_function_raw(mem_readb_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_byte_to_reg_low(reg_dst,&core_dynrec.readdata);
+#ifdef DRC_USE_INLINE_TLB
+	gen_fill_jump(done);
+#endif
 }
 static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
+#ifdef DRC_USE_INLINE_TLB
+	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_read(reg_addr,reg_dst,1));
+#endif
 	gen_mov_regs(FC_OP1,reg_addr);
 	gen_call_function_raw(mem_readb_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_byte_to_reg_low_canuseword(reg_dst,&core_dynrec.readdata);
+#ifdef DRC_USE_INLINE_TLB
+	gen_fill_jump(done);
+#endif
 }
 
 // write a byte from reg_val into the memory given by the address
 static void dyn_write_byte(HostReg reg_addr,HostReg reg_val) {
+#ifdef DRC_USE_INLINE_TLB
+	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_write(reg_addr,reg_val,1));
+#endif
 	gen_mov_regs(FC_OP2,reg_val);
 	gen_mov_regs(FC_OP1,reg_addr);
 	gen_call_function_raw(mem_writeb_checked_drc);
 	dyn_check_exception(FC_RETOP);
+#ifdef DRC_USE_INLINE_TLB
+	gen_fill_jump(done);
+#endif
 }
 
 // read a 32bit (dword=true) or 16bit (dword=false) value
 // from a given address and store it in reg_dst
 static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
+#ifdef DRC_USE_INLINE_TLB
+	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_read(reg_addr,reg_dst,dword?4:2));
+#endif
 	gen_mov_regs(FC_OP1,reg_addr);
 	if (dword) gen_call_function_raw(mem_readd_checked_drc);
 	else gen_call_function_raw(mem_readw_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_word_to_reg(reg_dst,&core_dynrec.readdata,dword);
+#ifdef DRC_USE_INLINE_TLB
+	gen_fill_jump(done);
+#endif
 }
 
 // write a 32bit (dword=true) or 16bit (dword=false) value
 // from reg_val into the memory given by the address
 static void dyn_write_word(HostReg reg_addr,HostReg reg_val,bool dword) {
+#ifdef DRC_USE_INLINE_TLB
+	const DRC_PTR_SIZE_IM done=dyn_tlb_slow_path(gen_tlb_write(reg_addr,reg_val,dword?4:2));
+#endif
 //	if (!dword) gen_extend_word(false,reg_val);
 	gen_mov_regs(FC_OP2,reg_val);
 	gen_mov_regs(FC_OP1,reg_addr);
 	if (dword) gen_call_function_raw(mem_writed_checked_drc);
 	else gen_call_function_raw(mem_writew_checked_drc);
 	dyn_check_exception(FC_RETOP);
+#ifdef DRC_USE_INLINE_TLB
+	gen_fill_jump(done);
+#endif
 }
 
 

@@ -29,6 +29,7 @@
 #include "agent/agent_parser_tests.cpp"
 #include "voodoo_ogl_tests.cpp"
 #include "fpu_tests.cpp"
+#include "dynrec_tests.cpp"
 
 #else
 //google test code causes problem on win9x, remove them and add empty implementations for linkage.
