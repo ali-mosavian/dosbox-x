@@ -945,6 +945,26 @@ TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
     EXPECT_EQ(mem_readd(Stack - 4), 0x11111111u);
 }
 
+
+/* A guarded helper that faulted part way through (pushad here) left ESP
+   where its last push stopped, so the fault frame and every later pop were
+   off: Explorer and PCMark died with "illegal operation" under Windows 98. */
+TEST_F(PagedDynrecTest, FaultInHelperRestoresEsp)
+{
+    const uint32_t esp = Missing + 0x1000 + 20; // five pushes fit, the sixth faults
+    Write(Code, {0x60, 0xeb, 0xfe});            // pushad; jmp $
+    Write(Handler, {0x89, 0xe3, 0xeb, 0xfe});   // mov ebx,esp; jmp $
+    reg_esp = esp;
+
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_eip, Handler + 2);
+    EXPECT_EQ(paging.cr2, Missing + 0xffc);
+    EXPECT_EQ(reg_ebx, esp - 16); // error code, eip, cs and eflags only
+}
+
+
+
 }
 
 #endif

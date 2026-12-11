@@ -654,10 +654,13 @@ enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, norma
 static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d) {
 	const bool saved=dosbox_allow_nonrecursive_page_fault;
 	dosbox_allow_nonrecursive_page_fault=true;
+	// the instruction restarts, so undo the pushes or pops made before the fault
+	const uint32_t old_esp=reg_esp;
 	Bitu ret=0;
 	try {
 		ret=((Bitu (*)(Bitu,Bitu,Bitu,Bitu))dyn_guarded_func)(a,b,c,d);
 	} catch (const GuestPageFaultException& pf) {
+		reg_esp=old_esp;
 		PAGING_ClearTLB(); // the guest is likely to change its page tables
 		paging.cr2=pf.lin_addr;
 		cpu.exception.which=EXCEPTION_PF;
