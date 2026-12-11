@@ -46,6 +46,9 @@
 // emit the TLB lookup of memory accesses inline, see gen_tlb_read and gen_tlb_write
 #define DRC_USE_INLINE_TLB
 
+// emit flags-setting ALU ops inline, see gen_flags_op
+#define DRC_USE_INLINE_FLAGS_OPS
+
 // register mapping
 typedef uint8_t HostReg;
 
@@ -1018,11 +1021,65 @@ static void gen_return_function(void) {
 	cache_addd( RET );                                                  // ret
 }
 
+// Byte offset of a lazy flags field from FC_REGS_ADDR, if a scaled store reaches it.
+static bool gen_flags_field_offset(const void* field,Bitu size,uint32_t &offset) {
+	const uint64_t base=(uint64_t)&cpu_regs;
+	if ((uint64_t)field<base || ((uint64_t)field-base)%size) return false;
+	offset=(uint32_t)((uint64_t)field-base);
+	return offset<4096*size;
+}
+
+static uint32_t gen_flags_store(HostReg reg,uint32_t offset,Bitu size) {
+	switch (size) {
+		case 1: return STRB_IMM(reg, FC_REGS_ADDR, offset);
+		case 2: return STRH_IMM(reg, FC_REGS_ADDR, offset);
+		case 4: return STR_IMM(reg, FC_REGS_ADDR, offset);
+		default: return STR64_IMM(reg, FC_REGS_ADDR, offset);
+	}
+}
+
+// Computes FC_RETOP = FC_OP1 op FC_OP2 and the lazy flags the C helper of
+// flags_type would set. Six instructions, the op in the third, so that
+// gen_fill_function_ptr can turn it into the op alone.
+static bool gen_flags_op(Bitu flags_type,Bitu size) {
+	uint32_t op;
+	switch (flags_type) {
+		case t_ADDb: case t_ADDw: case t_ADDd: op=ADD_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_SUBb: case t_SUBw: case t_SUBd:
+		case t_CMPb: case t_CMPw: case t_CMPd: op=SUB_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_ANDb: case t_ANDw: case t_ANDd:
+		case t_TESTb: case t_TESTw: case t_TESTd: op=AND_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_ORb: case t_ORw: case t_ORd: op=ORR_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		case t_XORb: case t_XORw: case t_XORd: op=EOR_REG_LSL_IMM(FC_RETOP, HOST_w0, HOST_w1, 0); break;
+		default: return false;
+	}
+	uint32_t var1,var2,res,type;
+	if (!gen_flags_field_offset(&lflags.var1,size,var1) || !gen_flags_field_offset(&lflags.var2,size,var2) ||
+	    !gen_flags_field_offset(&lflags.res,size,res) || !gen_flags_field_offset(&lflags.type,8,type) ||
+	    flags_type>0xffff) return false;
+	cache_addd( gen_flags_store(HOST_w0, var1, size) );     // str var1, op1
+	cache_addd( gen_flags_store(HOST_w1, var2, size) );     // str var2, op2
+	cache_addd( op );                                       // op FC_RETOP, op1, op2
+	cache_addd( gen_flags_store(FC_RETOP, res, size) );     // str res, FC_RETOP
+	cache_addd( MOVZ64(temp3, flags_type, 0) );             // mov temp3, #flags_type
+	cache_addd( gen_flags_store(temp3, type, 8) );          // str type, temp3
+	return true;
+}
+
 #ifdef DRC_FLAGS_INVALIDATION
 
 // called when a call to a function can be replaced by a
 // call to a simpler function
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+	if ((*(uint32_t*)(pos+16) & 0xffe0001f)==MOVZ64(temp3, 0, 0)) {
+		// gen_flags_op: keep the op, drop the flags
+		*(uint32_t*)pos=NOP;
+		*(uint32_t*)(pos+4)=NOP;
+		*(uint32_t*)(pos+12)=NOP;
+		*(uint32_t*)(pos+16)=NOP;
+		*(uint32_t*)(pos+20)=NOP;
+		return;
+	}
 #ifdef DRC_FLAGS_INVALIDATION_DCODE
 	// try to avoid function calls but rather directly fill in code
 	switch (flags_type) {

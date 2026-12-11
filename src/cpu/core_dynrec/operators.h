@@ -403,11 +403,18 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(uint32_t op1,uint32_t op2) {
 }
 
 
+template <typename T> static void gen_call_flags_op(const T func,Bitu flags_type,Bitu size) {
+#ifdef DRC_USE_INLINE_FLAGS_OPS
+	if (gen_flags_op(flags_type,size)) return;
+#endif
+	gen_call_function_raw(func);
+}
+
 static void dyn_dop_byte_gencall(DualOps op) {
 	switch (op) {
 		case DOP_ADD:
 			InvalidateFlags(dynrec_add_byte_simple,t_ADDb);
-			gen_call_function_raw(dynrec_add_byte);
+			gen_call_flags_op(dynrec_add_byte,t_ADDb,1);
 			break;
 		case DOP_ADC:
 			AcquireFlags(FLAG_CF);
@@ -416,7 +423,7 @@ static void dyn_dop_byte_gencall(DualOps op) {
 			break;
 		case DOP_SUB:
 			InvalidateFlags(dynrec_sub_byte_simple,t_SUBb);
-			gen_call_function_raw(dynrec_sub_byte);
+			gen_call_flags_op(dynrec_sub_byte,t_SUBb,1);
 			break;
 		case DOP_SBB:
 			AcquireFlags(FLAG_CF);
@@ -425,23 +432,23 @@ static void dyn_dop_byte_gencall(DualOps op) {
 			break;
 		case DOP_CMP:
 			InvalidateFlags(dynrec_cmp_byte_simple,t_CMPb);
-			gen_call_function_raw(dynrec_cmp_byte);
+			gen_call_flags_op(dynrec_cmp_byte,t_CMPb,1);
 			break;
 		case DOP_XOR:
 			InvalidateFlags(dynrec_xor_byte_simple,t_XORb);
-			gen_call_function_raw(dynrec_xor_byte);
+			gen_call_flags_op(dynrec_xor_byte,t_XORb,1);
 			break;
 		case DOP_AND:
 			InvalidateFlags(dynrec_and_byte_simple,t_ANDb);
-			gen_call_function_raw(dynrec_and_byte);
+			gen_call_flags_op(dynrec_and_byte,t_ANDb,1);
 			break;
 		case DOP_OR:
 			InvalidateFlags(dynrec_or_byte_simple,t_ORb);
-			gen_call_function_raw(dynrec_or_byte);
+			gen_call_flags_op(dynrec_or_byte,t_ORb,1);
 			break;
 		case DOP_TEST:
 			InvalidateFlags(dynrec_test_byte_simple,t_TESTb);
-			gen_call_function_raw(dynrec_test_byte);
+			gen_call_flags_op(dynrec_test_byte,t_TESTb,1);
 			break;
 		default: IllegalOptionDynrec("dyn_dop_byte_gencall");
 	}
@@ -452,7 +459,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 		switch (op) {
 			case DOP_ADD:
 				InvalidateFlags(dynrec_add_dword_simple,t_ADDd);
-				gen_call_function_raw(dynrec_add_dword);
+				gen_call_flags_op(dynrec_add_dword,t_ADDd,4);
 				break;
 			case DOP_ADC:
 				AcquireFlags(FLAG_CF);
@@ -461,7 +468,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_dword_simple,t_SUBd);
-				gen_call_function_raw(dynrec_sub_dword);
+				gen_call_flags_op(dynrec_sub_dword,t_SUBd,4);
 				break;
 			case DOP_SBB:
 				AcquireFlags(FLAG_CF);
@@ -470,23 +477,23 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_dword_simple,t_CMPd);
-				gen_call_function_raw(dynrec_cmp_dword);
+				gen_call_flags_op(dynrec_cmp_dword,t_CMPd,4);
 				break;
 			case DOP_XOR:
 				InvalidateFlags(dynrec_xor_dword_simple,t_XORd);
-				gen_call_function_raw(dynrec_xor_dword);
+				gen_call_flags_op(dynrec_xor_dword,t_XORd,4);
 				break;
 			case DOP_AND:
 				InvalidateFlags(dynrec_and_dword_simple,t_ANDd);
-				gen_call_function_raw(dynrec_and_dword);
+				gen_call_flags_op(dynrec_and_dword,t_ANDd,4);
 				break;
 			case DOP_OR:
 				InvalidateFlags(dynrec_or_dword_simple,t_ORd);
-				gen_call_function_raw(dynrec_or_dword);
+				gen_call_flags_op(dynrec_or_dword,t_ORd,4);
 				break;
 			case DOP_TEST:
 				InvalidateFlags(dynrec_test_dword_simple,t_TESTd);
-				gen_call_function_raw(dynrec_test_dword);
+				gen_call_flags_op(dynrec_test_dword,t_TESTd,4);
 				break;
 			default: IllegalOptionDynrec("dyn_dop_dword_gencall");
 		}
@@ -494,7 +501,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 		switch (op) {
 			case DOP_ADD:
 				InvalidateFlags(dynrec_add_word_simple,t_ADDw);
-				gen_call_function_raw(dynrec_add_word);
+				gen_call_flags_op(dynrec_add_word,t_ADDw,2);
 				break;
 			case DOP_ADC:
 				AcquireFlags(FLAG_CF);
@@ -503,7 +510,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_word_simple,t_SUBw);
-				gen_call_function_raw(dynrec_sub_word);
+				gen_call_flags_op(dynrec_sub_word,t_SUBw,2);
 				break;
 			case DOP_SBB:
 				AcquireFlags(FLAG_CF);
@@ -512,23 +519,23 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_word_simple,t_CMPw);
-				gen_call_function_raw(dynrec_cmp_word);
+				gen_call_flags_op(dynrec_cmp_word,t_CMPw,2);
 				break;
 			case DOP_XOR:
 				InvalidateFlags(dynrec_xor_word_simple,t_XORw);
-				gen_call_function_raw(dynrec_xor_word);
+				gen_call_flags_op(dynrec_xor_word,t_XORw,2);
 				break;
 			case DOP_AND:
 				InvalidateFlags(dynrec_and_word_simple,t_ANDw);
-				gen_call_function_raw(dynrec_and_word);
+				gen_call_flags_op(dynrec_and_word,t_ANDw,2);
 				break;
 			case DOP_OR:
 				InvalidateFlags(dynrec_or_word_simple,t_ORw);
-				gen_call_function_raw(dynrec_or_word);
+				gen_call_flags_op(dynrec_or_word,t_ORw,2);
 				break;
 			case DOP_TEST:
 				InvalidateFlags(dynrec_test_word_simple,t_TESTw);
-				gen_call_function_raw(dynrec_test_word);
+				gen_call_flags_op(dynrec_test_word,t_TESTw,2);
 				break;
 			default: IllegalOptionDynrec("dyn_dop_word_gencall");
 		}

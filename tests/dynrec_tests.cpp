@@ -234,6 +234,30 @@ TEST_F(DynrecTest, BranchOnResultFlags)
     }
 }
 
+/* ALU ops leave operands and type for the C flag readers, and keep their result
+   when a later op makes the flags dead: wrong stores gave a wrong carry. */
+TEST_F(DynrecTest, InlineAluFlags)
+{
+    Run({
+        0xb0, 0x05,             // mov al,5
+        0x3c, 0x07,             // cmp al,7      CF=1
+        0xb3, 0x00,             // mov bl,0
+        0x80, 0xd3, 0x00,       // adc bl,0      bl=1
+        0x66, 0xb9, 0xff, 0xff, 0xff, 0xff, // mov ecx,-1
+        0x66, 0x83, 0xc1, 0x02, // add ecx,2     CF=1, ecx=1
+        0xba, 0x00, 0x00,       // mov dx,0
+        0x83, 0xd2, 0x00,       // adc dx,0      dx=1
+        0xbe, 0x34, 0x12,       // mov si,1234h
+        0x81, 0xe6, 0xf0, 0x0f, // and si,0ff0h  flags dead
+        0x31, 0xff,             // xor di,di
+    });
+    EXPECT_EQ(reg_bl, 1);
+    EXPECT_EQ(reg_ecx, 1u);
+    EXPECT_EQ(reg_dx, 1);
+    EXPECT_EQ(reg_si, 0x0230);
+    EXPECT_EQ(reg_di, 0);
+}
+
 }
 
 #endif
