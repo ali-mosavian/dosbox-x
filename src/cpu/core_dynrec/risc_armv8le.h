@@ -1374,15 +1374,17 @@ static bool gen_load_cf(Bitu prev_type) {
 
 // 32-bit dst = a +/- 1 with the lazy flags of t_INCd or t_DECd, in the
 // six-instruction layout of gen_flags_op; returns its start, or nullptr.
-// cf_start is the code gen_load_cf emitted for it, which
+// [cf_start,cf_end) is the code that loaded CF for it, which
 // gen_fill_function_ptr jumps over when the flags are dead.
-static uint8_t* gen_incdec_flags(bool dec,HostReg dst,HostReg a,const uint8_t* cf_start) {
+static uint8_t* gen_incdec_flags(bool dec,HostReg dst,HostReg a,const uint8_t* cf_start,const uint8_t* cf_end) {
 	uint32_t var1,res,type;
 	if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.res,4,res) ||
 	    !gen_flags_field_offset(&lflags.type,8,type)) return nullptr;
 	uint8_t* start=cache.pos;
 	cache_addd( gen_flags_store(a, var1, 4) );              // str var1, a
-	cache_addd( MOVZ(temp2, (uint32_t)(start-cf_start)/4, 0) );  // mov temp2, #words of CF code
+	const uint32_t back=(uint32_t)(start-cf_start)/4, len=(uint32_t)(cf_end-cf_start)/4;
+	if (back>=1024 || len>=64) return nullptr;
+	cache_addd( MOVZ(temp2, (back << 6) | len, 0) );       // mov temp2, #where the CF code is
 	cache_addd( dec ? SUB_IMM(dst, a, 1, 0) : ADD_IMM(dst, a, 1, 0) );
 	cache_addd( gen_flags_store(dst, res, 4) );             // str res, dst
 	cache_addd( MOVZ64(temp3, dec ? t_DECd : t_INCd, 0) );  // mov temp3, #type
@@ -1398,8 +1400,9 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 	if ((*(uint32_t*)(pos+16) & 0xffe0001f)==MOVZ64(temp3, 0, 0)) {
 		// gen_flags_op: keep the op, drop the flags
 		if (flags_type==t_INCd || flags_type==t_DECd) {
-			const uint32_t cf_words=(*(uint32_t*)(pos+4) >> 5) & 0xffff;
-			if (cf_words) *(uint32_t*)(pos-cf_words*4)=0x14000000 + cf_words;  // b over the CF code
+			const uint32_t where=(*(uint32_t*)(pos+4) >> 5) & 0xffff;
+			const uint32_t back=where >> 6, len=where & 63;
+			if (len) *(uint32_t*)(pos-back*4)=0x14000000 + len;  // b over the CF code
 		}
 		*(uint32_t*)pos=NOP;
 		*(uint32_t*)(pos+4)=NOP;

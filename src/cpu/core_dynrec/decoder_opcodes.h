@@ -433,34 +433,47 @@ static void dyn_mov_word_imm(uint8_t reg) {
 }
 
 
-// 32-bit inc/dec of dst (a host register) in generated code. CF is the
-// previous instruction's, written to reg_flags as the C helpers' LoadCF does;
-// that takes a call when its type is unknown here, which a must survive.
-static bool dyn_incdec_inline(SingleOps op,HostReg dst,HostReg a,bool a_survives_calls) {
+static bool dyn_incdec_inlinable(SingleOps op) {
 #if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
-	if (!decode.big_op || (op!=SOP_INC && op!=SOP_DEC)) return false;
-	const bool dec=op==SOP_DEC;
+	return decode.big_op && (op==SOP_INC || op==SOP_DEC);
+#else
+	(void)op;
+	return false;
+#endif
+}
+
+// Writes the previous instruction's CF to reg_flags, as the C helpers' LoadCF
+// does, for an inc/dec; a C call when its flags type is unknown here.
+static void dyn_incdec_load_cf(void) {
 	const bool known=decode.flags_type!=t_UNKNOWN && decode.flags_op_start==decode.prev_op_start;
-	const uint8_t* const cf_start=cache.pos;
 	if (!known || !gen_load_cf(decode.flags_type)) {
-		if (!a_survives_calls) return false;
 		DYN_CALLS_PURE;
 		gen_call_function_raw(dynrec_load_cf);
 	}
-	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_incdec_flags(dec,dst,a,cf_start);
+}
+
+// 32-bit inc/dec of dst (a host register) in generated code, after
+// dyn_incdec_load_cf emitted [cf_start,cf_end).
+static void dyn_incdec_inline(SingleOps op,HostReg dst,HostReg a,const uint8_t* cf_start,const uint8_t* cf_end) {
+#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+	const bool dec=op==SOP_DEC;
+	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_incdec_flags(dec,dst,a,cf_start,cf_end);
 	if (!pos) IllegalOptionDynrec("dyn_incdec_inline");
 	if (dec) InvalidateFlagsPartially(dynrec_dec_dword_simple,pos,t_DECd);
 	else InvalidateFlagsPartially(dynrec_inc_dword_simple,pos,t_INCd);
-	return true;
 #else
-	(void)op; (void)dst; (void)a; (void)a_survives_calls;
-	return false;
+	(void)op; (void)dst; (void)a; (void)cf_start; (void)cf_end;
 #endif
 }
 
 static void dyn_sop_word(SingleOps op,uint8_t reg) {
 #ifdef DRC_PINNED_GUEST_REGS
-	if (dyn_incdec_inline(op,gen_pinned_guest(reg,true),gen_pinned_guest(reg,false),true)) return;
+	if (dyn_incdec_inlinable(op)) {
+		const uint8_t* const cf_start=cache.pos;
+		dyn_incdec_load_cf();
+		dyn_incdec_inline(op,gen_pinned_guest(reg,true),gen_pinned_guest(reg,false),cf_start,cache.pos);
+		return;
+	}
 #endif
 	MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,decode.big_op);
 	dyn_sop_word_gencall(op,decode.big_op);
@@ -1041,6 +1054,11 @@ static bool dyn_grp4_eb(void) {
 
 static Bitu dyn_grp4_ev(void) {
 	dyn_get_modrm();
+	const SingleOps incdec=decode.modrm.reg==0 ? SOP_INC : SOP_DEC;
+	const bool incdec_inline=decode.modrm.reg<2 && dyn_incdec_inlinable(incdec);
+	const uint8_t* const cf_start=cache.pos;
+	if (incdec_inline) dyn_incdec_load_cf();
+	const uint8_t* const cf_end=cache.pos;
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		if ((decode.modrm.reg<2) || (decode.modrm.reg==3) || (decode.modrm.reg==5))  gen_protect_addr_reg();
@@ -1051,8 +1069,8 @@ static Bitu dyn_grp4_ev(void) {
 	switch (decode.modrm.reg) {
 	case 0x0://INC Ev
 	case 0x1://DEC Ev
-		if (!dyn_incdec_inline(decode.modrm.reg==0 ? SOP_INC : SOP_DEC,FC_RETOP,FC_OP1,false))
-			dyn_sop_word_gencall(decode.modrm.reg==0 ? SOP_INC : SOP_DEC,decode.big_op);
+		if (incdec_inline) dyn_incdec_inline(incdec,FC_RETOP,FC_OP1,cf_start,cf_end);
+		else dyn_sop_word_gencall(incdec,decode.big_op);
 		if (decode.modrm.mod<3) {
 			gen_restore_addr_reg();
 			dyn_write_word(FC_ADDR,FC_RETOP,decode.big_op);
