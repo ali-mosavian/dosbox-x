@@ -588,6 +588,33 @@ TEST_F(DynrecTest, LongX87BlockFitsItsCacheBlock)
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(4096 * 3));  // CACHE_MAXSIZE
 }
 
+/* fcom, fnstsw ax and fist run in generated code on host doubles; fist
+   rounds as the control word's RC says. */
+TEST_F(DynrecTest, FpuCompareAndIntegerStores)
+{
+    mem_writed(DATA + 0x40, 0x40200000);  // 2.5f
+    mem_writew(DATA + 0x44, 0x077f);      // RC down
+    mem_writew(DATA + 0x46, 0x037f);      // RC nearest
+
+    Run({
+        0xdb, 0xe3,                   // fninit
+        0xd9, 0xe8,                   // fld1
+        0xd8, 0x16, 0x40, 0x00,       // fcom dword [40h]: 1 < 2.5
+        0xdf, 0xe0,                   // fnstsw ax
+        0x89, 0xc3,                   // mov bx,ax
+        0xd9, 0x06, 0x40, 0x00,       // fld dword [40h]
+        0xdb, 0x16, 0x50, 0x00,       // fist dword [50h]: 2 (to even)
+        0xd9, 0x2e, 0x44, 0x00,       // fldcw [44h]
+        0xd9, 0xe0,                   // fchs
+        0xdb, 0x1e, 0x54, 0x00,       // fistp dword [54h]: -3 (down)
+        0xd9, 0x2e, 0x46, 0x00,       // fldcw [46h]
+    });
+
+    EXPECT_EQ(reg_bx & 0x4500, 0x0100);   // C0 only
+    EXPECT_EQ(mem_readd(DATA + 0x50), 2u);
+    EXPECT_EQ(mem_readd(DATA + 0x54), 0xfffffffdu);
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

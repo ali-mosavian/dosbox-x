@@ -121,6 +121,7 @@ static void dyn_fpu_rr(void (*f)(int,int)) {
 	if (dyn_fpu_arith_kind(f,op)) { dyn_fpu_guarded([op]{ gen_fpu_arith(op,FC_OP1,FC_OP2); },slow); return; }
 	if (f==FPU_FXCH) { dyn_fpu_guarded([]{ gen_fpu_xchg(FC_OP1,FC_OP2); },slow); return; }
 	if (f==FPU_FST) { dyn_fpu_guarded([]{ gen_fpu_fst_reg(FC_OP1,FC_OP2); },slow); return; }
+	if (f==FPU_FCOM) { dyn_fpu_guarded([]{ gen_fpu_compare(FC_OP1,FC_OP2); },slow); return; }
 #endif
 	gen_call_function_RR(f,FC_OP1,FC_OP2);
 }
@@ -143,6 +144,15 @@ static void dyn_fpu_ea(void (*f)(int)) {
 	}
 #endif
 	gen_call_function_R(f,FC_OP1);
+}
+
+static void dyn_fpu_fcom_ea(void) {
+#ifdef DRC_FPU_HOST_DOUBLES
+	gen_mov_dword_to_reg_imm(FC_OP2,8);
+	dyn_fpu_rr(FPU_FCOM);
+#else
+	gen_call_function_R(FPU_FCOM_EA,FC_OP1);
+#endif
 }
 
 static void dyn_fpu_pop(void) {
@@ -241,6 +251,14 @@ static void dyn_fpu_store_c(bool (*value)(),Bitu size) {
 static void dyn_fpu_store(bool (*value)(),Bitu size) {
 	dyn_fill_ea(FC_ADDR);
 #ifdef DRC_FPU_HOST_DOUBLES
+	if (value==FPU_FST_I32_Value || value==FPU_FST_I16_Value) {
+		gen_protect_addr_reg();
+		dyn_fpu_guarded([size]{
+			gen_fpu_st0_to_int(FC_OP2);
+			dyn_write_word(FC_ADDR,FC_OP2,size!=2);
+		},[value,size]{ dyn_fpu_store_c(value,size); });
+		return;
+	}
 	if (value==FPU_FST_F32_Value || value==FPU_FST_F64_Value) {
 		const FpuMemType type=value==FPU_FST_F32_Value ? FPU_MEM_F32 : FPU_MEM_F64;
 		gen_protect_addr_reg();
@@ -271,10 +289,10 @@ static void dyn_eatree() {
 		dyn_fpu_ea(FPU_FMUL_EA);
 		break;
 	case 0x02:		// FCOM  STi
-		gen_call_function_R(FPU_FCOM_EA,FC_OP1);
+		dyn_fpu_fcom_ea();
 		break;
 	case 0x03:		// FCOMP STi
-		gen_call_function_R(FPU_FCOM_EA,FC_OP1);
+		dyn_fpu_fcom_ea();
 		dyn_fpu_pop();
 		break;
 	case 0x04:		// FSUB  ST,STi
@@ -308,10 +326,10 @@ static void dyn_fpu_esc0(){
 			dyn_fpu_rr(FPU_FMUL);
 			break;
 		case 0x02:		// FCOM  STi
-			gen_call_function_RR(FPU_FCOM,FC_OP1,FC_OP2);
+			dyn_fpu_rr(FPU_FCOM);
 			break;
 		case 0x03:		// FCOMP STi
-			gen_call_function_RR(FPU_FCOM,FC_OP1,FC_OP2);
+			dyn_fpu_rr(FPU_FCOM);
 			dyn_fpu_pop();
 			break;
 		case 0x04:		// FSUB  ST,STi
@@ -675,11 +693,11 @@ static void dyn_fpu_esc4(){
 			break;
 		case 0x02:  /* FCOM*/
 			dyn_fpu_top();
-			gen_call_function_RR(FPU_FCOM,FC_OP1,FC_OP2);
+			dyn_fpu_rr(FPU_FCOM);
 			break;
 		case 0x03:  /* FCOMP*/
 			dyn_fpu_top();
-			gen_call_function_RR(FPU_FCOM,FC_OP1,FC_OP2);
+			dyn_fpu_rr(FPU_FCOM);
 			dyn_fpu_pop();
 			break;
 		case 0x04:  /* FSUBR STi,ST*/
@@ -793,7 +811,7 @@ static void dyn_fpu_esc6(){
 			break;
 		case 0x02:  /* FCOMP5*/
 			dyn_fpu_top();
-			gen_call_function_RR(FPU_FCOM,FC_OP1,FC_OP2);
+			dyn_fpu_rr(FPU_FCOM);
 			break;	/* TODO IS THIS ALRIGHT ????????? */
 		case 0x03:  /*FCOMPP*/
 			if(decode.modrm.rm != 1) {
@@ -807,7 +825,7 @@ static void dyn_fpu_esc6(){
 			gen_mov_word_to_reg(FC_OP1,(void*)(&FPUSW),true);
 			gen_shr_imm(FC_OP1,11); /* stack top is 3-bit value starting at bit 11 */
 			gen_and_imm(FC_OP1,7);
-			gen_call_function_RR(FPU_FCOM,FC_OP1,FC_OP2);
+			dyn_fpu_rr(FPU_FCOM);
 			dyn_fpu_pop(); /* extra pop at the bottom*/
 			break;
 		case 0x04:  /* FSUBRP STi,ST*/
@@ -862,7 +880,12 @@ static void dyn_fpu_esc7(){
 		case 0x04:
 			switch(decode.modrm.rm){
 				case 0x00:     /* FNSTSW AX*/
+#ifdef DRC_FPU_HOST_DOUBLES
+					dyn_fpu_guarded([]{ cache_addd( LDRH_IMM(FC_RETOP, fpu_base, gen_fpu_offset(&fpu.sw.reg)) ); },
+					                []{ gen_call_function_raw(FPU_GetStatusWord); });
+#else
 					gen_call_function_raw(FPU_GetStatusWord);
+#endif
 					MOV_REG_WORD16_FROM_HOST_REG(FC_RETOP,DRC_REG_EAX);
 					break;
 				default:

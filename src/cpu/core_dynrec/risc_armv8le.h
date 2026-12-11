@@ -1627,6 +1627,50 @@ static void gen_fpu_fld_mem(FpuMemType type) {
 	gen_fpu_push_d0();
 }
 
+// FCOM: C3, C2 and C0 of x87 registers a and b compared, C1 clear.
+static void gen_fpu_compare(HostReg a,HostReg b) {
+	gen_fpu_base();
+	gen_fpu_load(fpu_d0,a);
+	gen_fpu_load(fpu_d1,b);
+	cache_addd( 0x1e602000 + (fpu_d1 << 16) + (fpu_d0 << 5) );        // fcmp d0, d1
+	cache_addd( 0x1a9f07e0 + ((6 ^ 1) << 12) + temp2 );               // cset temp2, vs (unordered)
+	cache_addd( 0x1a9f07e0 + ((0 ^ 1) << 12) + HOST_x13 );            // cset w13, eq
+	cache_addd( 0x1a9f07e0 + ((4 ^ 1) << 12) + temp3 );               // cset temp3, mi (less)
+	cache_addd( ORR_REG_LSL_IMM(HOST_x13, HOST_x13, temp2, 0) );     // C3 = equal or unordered
+	cache_addd( ORR_REG_LSL_IMM(temp3, temp3, temp2, 0) );           // C0 = less or unordered
+	cache_addd( LDRH_IMM(HOST_w0, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	cache_addd( BFI(HOST_w0, temp3, 8, 1) );
+	cache_addd( BFI(HOST_w0, HOST_zr, 9, 1) );
+	cache_addd( BFI(HOST_w0, temp2, 10, 1) );
+	cache_addd( BFI(HOST_w0, HOST_x13, 14, 1) );
+	cache_addd( STRH_IMM(HOST_w0, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+}
+
+// dst = ST(0) rounded to an integer as the control word's RC says.
+static void gen_fpu_st0_to_int(HostReg dst) {
+	gen_fpu_base();
+	gen_fpu_top(HOST_x13);
+	gen_fpu_load(fpu_d0,HOST_x13);
+	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
+	cache_addd( UBFM(temp3, temp3, 10, 11) );                         // ubfx temp3, temp3, #10, #2
+	const auto frint=[](uint32_t base) { return base + fpu_d0 + (fpu_d0 << 5); };
+	// RC 0 falls through to nearest; 1-3 branch to down, up and chop
+	cache_addd( CMP_IMM(temp3, 1, 0) );
+	cache_addd( 0x54000000 + (7 << 5) );                              // b.eq down
+	cache_addd( CMP_IMM(temp3, 2, 0) );
+	cache_addd( 0x54000000 + (7 << 5) );                              // b.eq up
+	cache_addd( CMP_IMM(temp3, 3, 0) );
+	cache_addd( 0x54000000 + (7 << 5) );                              // b.eq chop
+	cache_addd( frint(0x1e644000) );                                  // frintn d0, d0
+	cache_addd( 0x14000000 + 6 );                                     // b done
+	cache_addd( frint(0x1e654000) );                                  // down: frintm d0, d0
+	cache_addd( 0x14000000 + 4 );                                     // b done
+	cache_addd( frint(0x1e64c000) );                                  // up: frintp d0, d0
+	cache_addd( 0x14000000 + 2 );                                     // b done
+	cache_addd( frint(0x1e65c000) );                                  // chop: frintz d0, d0
+	cache_addd( 0x1e780000 + dst + (fpu_d0 << 5) );                   // done: fcvtzs dst, d0
+}
+
 // dst = ST(0) as a float (F32) or the low word of a double (F64; high word
 // in FC_OP2 too, see the caller).
 static void gen_fpu_st0_to_raw(FpuMemType type,HostReg dst) {
