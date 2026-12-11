@@ -137,12 +137,18 @@ void FPU_FSINCOS();
 void FPU_FSQRT();
 void FPU_FST(int src, int dst);
 void FPU_FSTENV(PhysPt addr, bool op16);
+// value an FPU store writes, see FPU_FST_*_Value
+extern uint64_t FPU_StoreResult;
 void FPU_FST_F32(PhysPt addr);
+bool FPU_FST_F32_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FST_F64(PhysPt addr);
+bool FPU_FST_F64_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FST_F80(PhysPt addr);
 void FPU_FST_I16(PhysPt addr);
+bool FPU_FST_I16_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FISTTP_I16(PhysPt addr);
 void FPU_FST_I32(PhysPt addr);
+bool FPU_FST_I32_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FISTTP_I32(PhysPt addr);
 void FPU_FST_I64(PhysPt addr);
 void FPU_FISTTP_I64(PhysPt addr);

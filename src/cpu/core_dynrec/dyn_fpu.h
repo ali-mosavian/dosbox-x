@@ -90,6 +90,23 @@ static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
 	gen_call_function_RR(value,FC_OP1,FC_OP2);
 }
 
+// Store the result of an FPU store of the instruction's memory form through
+// the checked inline writes, unless an unmasked exception suppresses it.
+static void dyn_fpu_store(bool (*value)(),Bitu size) {
+	dyn_fill_ea(FC_ADDR);
+	gen_call_function_raw(value);
+	gen_and_imm(FC_RETOP,0xff);
+	const DRC_PTR_SIZE_IM skip=gen_create_branch_long_leqzero(FC_RETOP);
+	gen_mov_word_to_reg(FC_OP2,&FPU_StoreResult,true);
+	dyn_write_word(FC_ADDR,FC_OP2,size!=2);
+	if (size==8) {
+		gen_add_imm(FC_ADDR,4);
+		gen_mov_word_to_reg(FC_OP2,(uint8_t*)&FPU_StoreResult+4,true);
+		dyn_write_word(FC_ADDR,FC_OP2,true);
+	}
+	gen_fill_branch_long(skip);
+}
+
 static void dyn_eatree() {
 	auto group = decode.modrm.reg; //It is already that, but compilers.
 	switch (group){
@@ -319,12 +336,10 @@ static void dyn_fpu_esc1(){
 			LOG(LOG_FPU,LOG_WARN)("ESC EA 1:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
 			break;
 		case 0x02: /* FST float*/
-			dyn_fill_ea(FC_ADDR);
-			gen_call_function_R(FPU_FST_F32,FC_ADDR);
+			dyn_fpu_store(FPU_FST_F32_Value,4);
 			break;
 		case 0x03: /* FSTP float*/
-			dyn_fill_ea(FC_ADDR);
-			gen_call_function_R(FPU_FST_F32,FC_ADDR);
+			dyn_fpu_store(FPU_FST_F32_Value,4);
 			gen_call_function_raw(FPU_FPOP);
 			break;
 		case 0x04: /* FLDENV */
@@ -470,12 +485,10 @@ static void dyn_fpu_esc3(){
 			}
 			break;
 		case 0x02:	/* FIST */
-			dyn_fill_ea(FC_ADDR); 
-			gen_call_function_R(FPU_FST_I32,FC_ADDR);
+			dyn_fpu_store(FPU_FST_I32_Value,4);
 			break;
 		case 0x03:	/* FISTP */
-			dyn_fill_ea(FC_ADDR); 
-			gen_call_function_R(FPU_FST_I32,FC_ADDR);
+			dyn_fpu_store(FPU_FST_I32_Value,4);
 			gen_call_function_raw(FPU_FPOP);
 			break;
 		case 0x05:	/* FLD 80 Bits Real */
@@ -587,12 +600,10 @@ static void dyn_fpu_esc5(){
 			}
 			break;
 		case 0x02:   /* FST double real*/
-			dyn_fill_ea(FC_ADDR); 
-			gen_call_function_R(FPU_FST_F64,FC_ADDR);
+			dyn_fpu_store(FPU_FST_F64_Value,8);
 			break;
 		case 0x03:	/* FSTP double real*/
-			dyn_fill_ea(FC_ADDR); 
-			gen_call_function_R(FPU_FST_F64,FC_ADDR);
+			dyn_fpu_store(FPU_FST_F64_Value,8);
 			gen_call_function_raw(FPU_FPOP);
 			break;
 		case 0x04:	/* FRSTOR */
@@ -733,12 +744,10 @@ static void dyn_fpu_esc7(){
 			}
 			break;
 		case 0x02:   /* FIST int16_t */
-			dyn_fill_ea(FC_ADDR); 
-			gen_call_function_R(FPU_FST_I16,FC_ADDR);
+			dyn_fpu_store(FPU_FST_I16_Value,2);
 			break;
 		case 0x03:	/* FISTP int16_t */
-			dyn_fill_ea(FC_ADDR); 
-			gen_call_function_R(FPU_FST_I16,FC_ADDR);
+			dyn_fpu_store(FPU_FST_I16_Value,2);
 			gen_call_function_raw(FPU_FPOP);
 			break;
 		case 0x04:   /* FBLD packed BCD */

@@ -1378,7 +1378,9 @@ void FPU_FSAVE(PhysPt addr, bool op16)
     FPU_FINIT();
 }
 
-void FPU_FST_F32(PhysPt addr)
+uint64_t FPU_StoreResult = 0;
+
+bool FPU_FST_F32_Value()
 {
     fpu_detail::StackValid(TOP);
 
@@ -1406,13 +1408,19 @@ void FPU_FST_F32(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writed(addr, result.raw);
+    FPU_StoreResult = result.raw;
+    return true;
 }
 
-void FPU_FST_F64(PhysPt addr)
+void FPU_FST_F32(PhysPt addr)
+{
+    if (FPU_FST_F32_Value()) mem_writed(addr, static_cast<uint32_t>(FPU_StoreResult));
+}
+
+bool FPU_FST_F64_Value()
 {
     fpu_detail::StackValid(TOP);
 
@@ -1435,10 +1443,16 @@ void FPU_FST_F64(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writeq(addr, result.raw);
+    FPU_StoreResult = result.raw;
+    return true;
+}
+
+void FPU_FST_F64(PhysPt addr)
+{
+    if (FPU_FST_F64_Value()) mem_writeq(addr, FPU_StoreResult);
 }
 
 void FPU_FST_F80(PhysPt addr)
@@ -1448,7 +1462,7 @@ void FPU_FST_F80(PhysPt addr)
     fpu_StoreRegister80(addr, TOP);
 }
 
-void FPU_FST_I16(PhysPt addr)
+bool FPU_FST_I16_Value()
 {
     fpu_detail::StackValid(TOP);
     FPU_Reg_80 value = {};
@@ -1458,10 +1472,16 @@ void FPU_FST_I16(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writew(addr, static_cast<uint16_t>(conversion.value));
+    FPU_StoreResult = static_cast<uint16_t>(conversion.value);
+    return true;
+}
+
+void FPU_FST_I16(PhysPt addr)
+{
+    if (FPU_FST_I16_Value()) mem_writew(addr, static_cast<uint16_t>(FPU_StoreResult));
 }
 
 void FPU_FISTTP_I16(PhysPt addr)
@@ -1484,7 +1504,7 @@ void FPU_FISTTP_I16(PhysPt addr)
     FPU_FPOP();
 }
 
-void FPU_FST_I32(PhysPt addr)
+bool FPU_FST_I32_Value()
 {
     fpu_detail::StackValid(TOP);
     FPU_Reg_80 value = {};
@@ -1494,10 +1514,16 @@ void FPU_FST_I32(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writed(addr, static_cast<uint32_t>(conversion.value));
+    FPU_StoreResult = static_cast<uint32_t>(conversion.value);
+    return true;
+}
+
+void FPU_FST_I32(PhysPt addr)
+{
+    if (FPU_FST_I32_Value()) mem_writed(addr, static_cast<uint32_t>(FPU_StoreResult));
 }
 
 void FPU_FISTTP_I32(PhysPt addr)
