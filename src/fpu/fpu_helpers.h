@@ -30,6 +30,7 @@ InputClass ClassifyInput(int op);
 bool StackValid(int pos);
 void SetQNaN(int pos);
 void SetInfinity(int pos, bool negative);
+bool InputsAreOrdinary(int op1, int op2);
 bool InputIsInfinity(int op);
 bool InputIsNegative(int op);
 bool InputIsNaN(int op);

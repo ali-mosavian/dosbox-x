@@ -25,10 +25,15 @@
 #include <gtest/gtest.h>
 
 #include "fpu.h"
+#include "mem.h"
 
 namespace
 {
 
+const uint16_t STATUS_IE = 0x0001;
+const uint16_t STATUS_DE = 0x0002;
+const uint16_t STATUS_ZE = 0x0004;
+const uint16_t STATUS_SF = 0x0040;
 const uint16_t STATUS_PE = 0x0020;
 
 /* 1/pi in ST1, ST0 popped: inexact, raised by the host's divide. */
@@ -74,6 +79,55 @@ TEST(FpuMaskedExceptions, InitClearsFlags)
     AddOneToOne();
 
     EXPECT_FALSE(FPU_GetStatusWord() & STATUS_PE);
+}
+
+/* Special operands of arithmetic still take their checks: skipped, an empty register read as a
+   number and infinity minus infinity gave the host's NaN. */
+TEST(FpuSpecialOperands, DivideByZero)
+{
+    FPU_FINIT();
+    FPU_FLD1();
+    FPU_FLDZ();
+    FPU_FDIV(STV(1), TOP);
+
+    EXPECT_TRUE(FPU_GetStatusWord() & STATUS_ZE);
+}
+
+TEST(FpuSpecialOperands, InfinityMinusInfinity)
+{
+    FPU_FINIT();
+    FPU_FLD1();
+    FPU_FLDZ();
+    FPU_FDIV(STV(1), TOP); // ST1 = +inf
+    FPU_FPOP();
+    FPU_FLD(TOP);
+    FPU_FSUB(TOP, STV(1));
+
+    const PhysPt result = 0x80000;
+    FPU_FST_F64(result);
+    EXPECT_TRUE(FPU_GetStatusWord() & STATUS_IE);
+    EXPECT_EQ(mem_readq(result), 0xfff8000000000000ULL); // the default NaN, not the host's
+}
+
+TEST(FpuSpecialOperands, EmptyRegister)
+{
+    FPU_FINIT();
+    FPU_FLD1();
+    FPU_FADD(TOP, STV(1));
+
+    EXPECT_EQ(FPU_GetStatusWord() & (STATUS_IE | STATUS_SF), STATUS_IE | STATUS_SF);
+}
+
+TEST(FpuSpecialOperands, DenormalOperand)
+{
+    const PhysPt denormal = 0x80000;
+    mem_writed(denormal, 0x00000001); // smallest single precision denormal
+    FPU_FINIT();
+    FPU_FLD1();
+    FPU_FLD_F32_EA(denormal);
+    FPU_FMUL(TOP, 8);
+
+    EXPECT_TRUE(FPU_GetStatusWord() & STATUS_DE);
 }
 
 }

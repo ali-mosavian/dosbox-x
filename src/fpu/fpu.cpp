@@ -162,18 +162,20 @@ void FPU_F2XM1()
 
 void FPU_FADD(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if (fpu_detail::InputIsInfinity(op1) &&
-        fpu_detail::InputIsInfinity(op2) &&
-        fpu_detail::InputIsNegative(op1) != fpu_detail::InputIsNegative(op2)) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if (fpu_detail::InputIsInfinity(op1) &&
+            fpu_detail::InputIsInfinity(op2) &&
+            fpu_detail::InputIsNegative(op1) != fpu_detail::InputIsNegative(op2)) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
 	FPUD_ARITH1(faddp);
@@ -400,28 +402,30 @@ void FPU_FCOS()
 
 void FPU_FDIV(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!(fpu_detail::InputsAreOrdinary(op1, op2) && !fpu_detail::InputIsZero(op2))) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsZero(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsInfinity(op2))) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsZero(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsInfinity(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::InputIsZero(op2) && !fpu_detail::InputIsInfinity(op1)) {
+            fpu.sw.ZE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetInfinity(op1,
+                                    fpu_detail::InputIsNegative(op1) !=
+                                            fpu_detail::InputIsNegative(op2));
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::InputIsZero(op2) && !fpu_detail::InputIsInfinity(op1)) {
-        fpu.sw.ZE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetInfinity(op1,
-                                fpu_detail::InputIsNegative(op1) !=
-                                        fpu_detail::InputIsNegative(op2));
-        return;
-    }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH3(fdivp)
@@ -445,28 +449,30 @@ void FPU_FDIV_EA(int op1)
 
 void FPU_FDIVR(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!(fpu_detail::InputsAreOrdinary(op1, op2) && !fpu_detail::InputIsZero(op1))) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsZero(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsInfinity(op2))) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsZero(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsInfinity(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::InputIsZero(op1) && !fpu_detail::InputIsInfinity(op2)) {
+            fpu.sw.ZE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetInfinity(op1,
+                                    fpu_detail::InputIsNegative(op1) !=
+                                            fpu_detail::InputIsNegative(op2));
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::InputIsZero(op1) && !fpu_detail::InputIsInfinity(op2)) {
-        fpu.sw.ZE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetInfinity(op1,
-                                fpu_detail::InputIsNegative(op1) !=
-                                        fpu_detail::InputIsNegative(op2));
-        return;
-    }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH3(fdivrp)
@@ -793,19 +799,21 @@ void FPU_FLDZ()
 
 void FPU_FMUL(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsInfinity(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsZero(op2))) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsInfinity(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsZero(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH1(fmulp)
@@ -1471,18 +1479,20 @@ void FPU_FISTTP_I64(PhysPt addr)
 
 void FPU_FSUB(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if (fpu_detail::InputIsInfinity(op1) &&
-        fpu_detail::InputIsInfinity(op2) &&
-        fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if (fpu_detail::InputIsInfinity(op1) &&
+            fpu_detail::InputIsInfinity(op2) &&
+            fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH1(fsubp)
@@ -1506,18 +1516,20 @@ void FPU_FSUB_EA(int op1)
 
 void FPU_FSUBR(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if (fpu_detail::InputIsInfinity(op1) &&
-        fpu_detail::InputIsInfinity(op2) &&
-        fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if (fpu_detail::InputIsInfinity(op1) &&
+            fpu_detail::InputIsInfinity(op2) &&
+            fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH1(fsubrp)

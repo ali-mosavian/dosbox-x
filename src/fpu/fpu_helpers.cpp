@@ -247,6 +247,17 @@ bool StackValid(int pos)
     return false;
 }
 
+// Valid, normal or zero: none of the checks for special operands applies.
+bool InputsAreOrdinary(int op1, int op2)
+{
+    const auto ordinary = [](int op) {
+        if (!fpu.regvalid[op] || (op == 8 && fpu.ea_denormal)) return false;
+        const auto input_class = ClassifyInput(op);
+        return input_class == InputClass::Normal || input_class == InputClass::Zero;
+    };
+    return ordinary(op1) && ordinary(op2);
+}
+
 bool InputIsInfinity(int op)
 {
 #if C_FPU_X86 || defined(HAS_LONG_DOUBLE)
