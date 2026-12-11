@@ -524,6 +524,30 @@ TEST_F(PagedDynrecTest, IndirectBranchFollowsRemappedPage)
     EXPECT_EQ(reg_ebx, 48u);
 }
 
+
+/* With ESP in a host register, a push that missed the TLB went through the C
+   helper, which moved ESP in cpu_regs only; the next push reused the old ESP. */
+TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
+{
+    PAGING_ClearTLB(); // the first push misses the TLB
+    Write(Code, {
+        0xb8, 0x11, 0x11, 0x11, 0x11, // mov eax,11111111h
+        0xbb, 0x22, 0x22, 0x22, 0x22, // mov ebx,22222222h
+        0x50,                         // push eax
+        0x53,                         // push ebx
+        0x59,                         // pop ecx
+        0x5a,                         // pop edx
+        0xeb, 0xfe,                   // jmp $
+    });
+
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_esp, Stack);
+    EXPECT_EQ(reg_ecx, 0x22222222u);
+    EXPECT_EQ(reg_edx, 0x11111111u);
+    EXPECT_EQ(mem_readd(Stack - 4), 0x11111111u);
+}
+
 }
 
 #endif

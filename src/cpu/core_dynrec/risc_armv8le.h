@@ -25,7 +25,7 @@
 // or aspects of the recompiling
 
 // protect FC_ADDR over function calls if necessary
-// #define DRC_PROTECT_ADDR_REG
+#define DRC_PROTECT_ADDR_REG
 
 // try to use non-flags generating functions if possible
 #define DRC_FLAGS_INVALIDATION
@@ -180,7 +180,7 @@ typedef uint8_t HostReg;
 #define FC_RETOP HOST_r0
 
 // register used for address calculations,
-#define FC_ADDR HOST_r19			// has to be saved across calls, see DRC_PROTECT_ADDR_REG
+#define FC_ADDR HOST_r14			// has to be saved across calls, see DRC_PROTECT_ADDR_REG
 
 // register that holds the first parameter
 #define FC_OP1 HOST_r0
@@ -208,12 +208,12 @@ typedef uint8_t HostReg;
 #define tlb_read_addr HOST_r23
 
 // Guest general registers live in these host registers while generated code
-// runs, indexed by guest register number; ESP stays in cpu_regs. They are
+// runs, indexed by guest register number. They are
 // loaded in gen_run_code, stored in gen_return_function, and synced around
 // calls to C, see gen_call_function_raw.
 #define DRC_PINNED_GUEST_REGS
 static const HostReg pinned_guest_reg[8] = {
-	HOST_r21, HOST_r22, HOST_r24, HOST_r25, HOST_zr, HOST_r26, HOST_r27, HOST_r28
+	HOST_r21, HOST_r22, HOST_r24, HOST_r25, HOST_r19, HOST_r26, HOST_r27, HOST_r28
 };
 
 // scratch registers of the inline TLB lookup
@@ -1085,7 +1085,7 @@ template <typename T> static void gen_stack_op(bool push,Bitu size,const T func)
 		return;
 	}
 	const HostReg old_esp=temp1, new_esp=temp2, temp=temp3, addr=HOST_r13;
-	cache_addd( LDR_IMM(old_esp, FC_REGS_ADDR, esp) );                  // ldr old_esp, [reg_esp]
+	gen_mov_word_to_reg(old_esp, &reg_esp, true);
 	cache_addd( LDR_IMM(temp, FC_REGS_ADDR, mask) );                    // ldr temp, [cpu.stack.mask]
 	if (push) cache_addd( SUB_IMM(new_esp, old_esp, size, 0) );          // sub new_esp, old_esp, #size
 	else cache_addd( ADD_IMM(new_esp, old_esp, size, 0) );               // add new_esp, old_esp, #size
@@ -1098,11 +1098,11 @@ template <typename T> static void gen_stack_op(bool push,Bitu size,const T func)
 	cache_addd( ADD_REG_LSL_IMM(addr, addr, temp, 0) );                 // add addr, addr, temp
 	const DRC_PTR_SIZE_IM slow = push ? gen_tlb_write(addr, FC_OP1, size)
 	                                  : gen_tlb_read(addr, FC_RETOP, size);
-	cache_addd( STR_IMM(new_esp, FC_REGS_ADDR, esp) );                  // str new_esp, [reg_esp]
+	gen_mov_word_from_reg(new_esp, &reg_esp, true);
 	const DRC_PTR_SIZE_IM done = gen_create_jump();
 	gen_fill_branch(slow);
 	const GenCallSync sync = gen_call_sync;
-	gen_call_sync = CALL_SYNC_STORE;    // the helper moves ESP only, which is not pinned
+	gen_call_sync = CALL_SYNC_FULL;     // the helper moves ESP
 	gen_call_function_raw(func);
 	gen_call_sync = sync;
 	gen_fill_jump(done);

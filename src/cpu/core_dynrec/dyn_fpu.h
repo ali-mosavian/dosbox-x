@@ -82,8 +82,10 @@ static uint32_t dyn_fpu_load_low;
 
 static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
 	dyn_fill_ea(FC_ADDR);
+	gen_protect_addr_reg();
 	dyn_read_word(FC_ADDR,FC_OP1,true);
 	gen_mov_word_from_reg(FC_OP1,&dyn_fpu_load_low,true);
+	gen_restore_addr_reg();
 	gen_add_imm(FC_ADDR,4);
 	dyn_read_word(FC_ADDR,FC_OP2,true);
 	gen_mov_word_to_reg(FC_OP1,&dyn_fpu_load_low,true);
@@ -94,12 +96,15 @@ static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
 // the checked inline writes, unless an unmasked exception suppresses it.
 static void dyn_fpu_store(bool (*value)(),Bitu size) {
 	dyn_fill_ea(FC_ADDR);
+	gen_protect_addr_reg();
 	gen_call_function_raw(value);
 	gen_and_imm(FC_RETOP,0xff);
 	const DRC_PTR_SIZE_IM skip=gen_create_branch_long_leqzero(FC_RETOP);
+	gen_restore_addr_reg();
 	gen_mov_word_to_reg(FC_OP2,&FPU_StoreResult,true);
 	dyn_write_word(FC_ADDR,FC_OP2,size!=2);
 	if (size==8) {
+		gen_restore_addr_reg();
 		gen_add_imm(FC_ADDR,4);
 		gen_mov_word_to_reg(FC_OP2,(uint8_t*)&FPU_StoreResult+4,true);
 		dyn_write_word(FC_ADDR,FC_OP2,true);
