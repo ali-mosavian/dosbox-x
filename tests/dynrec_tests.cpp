@@ -508,6 +508,39 @@ TEST_F(DynrecTest, JumpsSeeFlagsAcrossMoves)
     EXPECT_EQ(reg_si, 0);
 }
 
+/* 32-bit adc/sbb run in generated code with the CF of the instruction
+   before them: 64-bit add and subtract, then a carry out. That instruction
+   keeps its flags even when a later one makes them dead; dropping them gave
+   adc a stale CF and broke Doom's timedemo. */
+TEST_F(DynrecTest, AdcSbbUsePreviousCarry)
+{
+    Run({
+        0x66, 0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax,0ffffffffh
+        0x66, 0xba, 0x01, 0x00, 0x00, 0x00, // mov edx,1
+        0x66, 0xbb, 0x02, 0x00, 0x00, 0x00, // mov ebx,2
+        0x66, 0x31, 0xc9,                   // xor ecx,ecx
+        0x66, 0x01, 0xd8,                   // add eax,ebx -> 1, CF
+        0x66, 0x11, 0xca,                   // adc edx,ecx -> 2
+        0x66, 0x83, 0xe8, 0x02,             // sub eax,2 -> ffffffff, CF
+        0x66, 0x83, 0xda, 0x00,             // sbb edx,0 -> 1
+        0x66, 0x83, 0xfa, 0x05,             // cmp edx,5 (CF)
+        0x66, 0x19, 0xdb,                   // sbb ebx,ebx -> ffffffff
+        0x9c,                               // pushf
+        0x5e,                               // pop si
+        0x66, 0x31, 0xc9,                   // xor ecx,ecx
+        0x66, 0x83, 0xe8, 0x01,             // sub eax,1 (no CF)
+        0x66, 0x83, 0xe8, 0xff,             // sub eax,-1 (CF)
+        0x66, 0x83, 0xd1, 0x00,             // adc ecx,0 -> 1
+        0x66, 0x83, 0xc7, 0x00,             // add edi,0: flags of the sub dead
+    });
+
+    EXPECT_EQ(reg_ecx, 1u);
+    EXPECT_EQ(reg_eax, 0xffffffffu);
+    EXPECT_EQ(reg_edx, 1u);
+    EXPECT_EQ(reg_ebx, 0xffffffffu);
+    EXPECT_EQ(reg_si & 0x01, 0x01);             // sbb ebx,ebx borrowed
+}
+
 /* FPU memory loads read their operand through generated code; a 64-bit
    operand is read as two halves, which must not be swapped. */
 TEST_F(DynrecTest, FpuLoadsReadMemoryOperands)

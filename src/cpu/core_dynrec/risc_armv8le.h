@@ -1350,9 +1350,9 @@ static void gen_flags_compare(uint32_t a,uint32_t b,bool use_b,Bitu size,bool si
 	cache_addd( 0x1a9f07e0 + ((cond ^ 1) << 12) + FC_RETOP );                      // cset FC_RETOP, cond
 }
 
-// Writes into reg_flags the CF that the lazy flags of prev_type (the type
-// the previous instruction set) give. False if prev_type is not handled.
-static bool gen_load_cf(Bitu prev_type) {
+// reg = the CF (0 or 1) that the lazy flags of prev_type give; temp2 and
+// temp3 are scratch. False if prev_type is not handled.
+static bool gen_cf_to_reg(Bitu prev_type,HostReg reg) {
 	Bitu size=4;
 	enum { CF_ADD, CF_SUB, CF_ZERO, CF_KEPT } kind;
 	switch (prev_type) {
@@ -1369,22 +1369,64 @@ static bool gen_load_cf(Bitu prev_type) {
 			kind=CF_KEPT; break;
 		default: return false;
 	}
-	if (kind==CF_KEPT) return true;
 	uint32_t flags,var1,var2,res;
 	if (!gen_flags_field_offset(&reg_flags,4,flags) || !gen_flags_field_offset(&lflags.var1,size,var1) ||
 	    !gen_flags_field_offset(&lflags.var2,size,var2) || !gen_flags_field_offset(&lflags.res,size,res)) return false;
-	cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, flags) );            // ldr temp1, reg_flags
-	if (kind==CF_ZERO) {
-		cache_addd( BFI(temp1, HOST_zr, 0, 1) );                  // bfi temp1, wzr, #0, #1
-	} else {
-		// CF: the borrow out of a - b, both zero-extended to 64 bits
-		const bool add=kind==CF_ADD;
-		cache_addd( gen_flags_load(temp2, add ? res : var1, size) );
-		cache_addd( gen_flags_load(temp3, add ? var1 : var2, size) );
-		cache_addd( 0xcb000000 + temp2 + (temp2 << 5) + (temp3 << 16) );  // sub temp2, temp2, temp3 (64-bit)
-		cache_addd( UBFM64(temp2, temp2, 63, 63) );                // lsr temp2, temp2, #63
-		cache_addd( BFI(temp1, temp2, 0, 1) );                     // bfi temp1, temp2, #0, #1
+	switch (kind) {
+		case CF_ZERO:
+			cache_addd( MOVZ(reg, 0, 0) );                             // mov reg, #0
+			break;
+		case CF_KEPT:
+			cache_addd( LDR_IMM(reg, FC_REGS_ADDR, flags) );          // ldr reg, reg_flags
+			cache_addd( UBFM(reg, reg, 0, 0) );                        // and reg, reg, #1
+			break;
+		default: {
+			// the borrow out of a - b, both zero-extended to 64 bits
+			const bool add=kind==CF_ADD;
+			cache_addd( gen_flags_load(temp2, add ? res : var1, size) );
+			cache_addd( gen_flags_load(temp3, add ? var1 : var2, size) );
+			cache_addd( 0xcb000000 + reg + (temp2 << 5) + (temp3 << 16) );  // sub reg, temp2, temp3 (64-bit)
+			cache_addd( UBFM64(reg, reg, 63, 63) );                    // lsr reg, reg, #63
+			break;
+		}
 	}
+	return true;
+}
+
+// dst = a + b + CF (adc) or a - (b + CF) (sbb), 32-bit, with the lazy flags
+// of t_ADCd or t_SBBd; CF from prev_type, see gen_cf_to_reg. Returns the
+// start of the six-instruction layout of gen_flags_op, or nullptr.
+static uint8_t* gen_adcsbb_flags(bool sbb,Bitu prev_type,HostReg dst,HostReg a,HostReg b) {
+	uint32_t var1,var2,res,type,oldcf;
+	if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.var2,4,var2) ||
+	    !gen_flags_field_offset(&lflags.res,4,res) || !gen_flags_field_offset(&lflags.type,8,type) ||
+	    !gen_flags_field_offset(&lflags.oldcf,1,oldcf)) return nullptr;
+	if (!gen_cf_to_reg(prev_type,temp1)) return nullptr;
+	cache_addd( gen_flags_store(temp1, oldcf, 1) );         // strb oldcf, temp1
+	cache_addd( ADD_REG_LSL_IMM(temp1, b, temp1, 0) );      // add temp1, b, temp1
+	uint8_t* start=cache.pos;
+	cache_addd( gen_flags_store(a, var1, 4) );              // str var1, a
+	cache_addd( gen_flags_store(b, var2, 4) );              // str var2, b
+	cache_addd( sbb ? SUB_REG_LSL_IMM(dst, a, temp1, 0) : ADD_REG_LSL_IMM(dst, a, temp1, 0) );
+	cache_addd( gen_flags_store(dst, res, 4) );             // str res, dst
+	cache_addd( MOVZ64(temp3, sbb ? t_SBBd : t_ADCd, 0) );  // mov temp3, #type
+	cache_addd( gen_flags_store(temp3, type, 8) );          // str type, temp3
+	return start;
+}
+
+// Writes into reg_flags the CF that the lazy flags of prev_type (the type
+// the previous instruction set) give. False if prev_type is not handled.
+static bool gen_load_cf(Bitu prev_type) {
+	switch (prev_type) {
+		case t_INCb: case t_INCw: case t_INCd: case t_DECb: case t_DECw: case t_DECd:
+			return true;  // CF is in reg_flags already
+		default: break;
+	}
+	uint32_t flags;
+	if (!gen_flags_field_offset(&reg_flags,4,flags)) return false;
+	if (!gen_cf_to_reg(prev_type,temp2)) return false;
+	cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, flags) );            // ldr temp1, reg_flags
+	cache_addd( BFI(temp1, temp2, 0, 1) );                        // bfi temp1, temp2, #0, #1
 	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, flags) );            // str temp1, reg_flags
 	return true;
 }

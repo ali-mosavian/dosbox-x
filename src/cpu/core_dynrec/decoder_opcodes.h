@@ -195,9 +195,41 @@ static void dyn_dop_pinned_to(DualOps op,uint8_t dst,HostReg b) {
 #endif
 }
 
+// 32-bit adc/sbb dst,b in generated code when the previous instruction's
+// flags type gives CF here.
+static bool dyn_adcsbb_inlinable(DualOps op) {
+#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+	return decode.big_op && (op==DOP_ADC || op==DOP_SBB) && decode.flags_type!=t_UNKNOWN &&
+	       decode.flags_op_start==decode.prev_op_start;
+#else
+	(void)op;
+	return false;
+#endif
+}
+
+static bool dyn_adcsbb_pinned(DualOps op,uint8_t dst,HostReg b) {
+#if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+	if (!dyn_adcsbb_inlinable(op)) return false;
+	AcquireFlags(FLAG_CF);
+	const bool sbb=op==DOP_SBB;
+	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_adcsbb_flags(sbb,decode.flags_type,
+		gen_pinned_guest(dst,true),gen_pinned_guest(dst,false),b);
+	if (!pos) return false;
+	if (sbb) InvalidateFlagsPartially(dynrec_sbb_dword_simple,pos,t_SBBd);
+	else InvalidateFlagsPartially(dynrec_adc_dword_simple,pos,t_ADCd);
+	return true;
+#else
+	(void)op; (void)dst; (void)b;
+	return false;
+#endif
+}
+
 // 32-bit dst = dst op src with both guest registers in host registers, so no
 // copies; false if op needs the general path.
 static bool dyn_dop_pinned(DualOps op,uint8_t dst,uint8_t src) {
+#ifdef DRC_PINNED_GUEST_REGS
+	if (dyn_adcsbb_pinned(op,dst,gen_pinned_guest(src,false))) return true;
+#endif
 	if (!dyn_dop_pinnable(op)) return false;
 #ifdef DRC_PINNED_GUEST_REGS
 	dyn_dop_pinned_to(op,dst,gen_pinned_guest(src,false));
@@ -377,6 +409,14 @@ static void dyn_prep_word_imm(uint8_t reg) {
 }
 
 static void dyn_dop_word_imm(DualOps op,uint8_t reg) {
+	if (dyn_adcsbb_inlinable(op)) {
+		dyn_prep_word_imm(reg);
+		if (dyn_adcsbb_pinned(op,reg,FC_OP2)) return;
+		MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,true);
+		dyn_dop_word_gencall(op,true);
+		MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,reg,true);
+		return;
+	}
 	if (dyn_dop_pinnable(op)) {
 		dyn_prep_word_imm(reg);
 		dyn_dop_pinned_to(op,reg,FC_OP2);
@@ -389,6 +429,14 @@ static void dyn_dop_word_imm(DualOps op,uint8_t reg) {
 }
 
 static void dyn_dop_word_imm_old(DualOps op,uint8_t reg,Bitu imm) {
+	if (dyn_adcsbb_inlinable(op)) {
+		gen_mov_dword_to_reg_imm(FC_OP2,(uint32_t)imm);
+		if (dyn_adcsbb_pinned(op,reg,FC_OP2)) return;
+		MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,true);
+		dyn_dop_word_gencall(op,true);
+		MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,reg,true);
+		return;
+	}
 	if (dyn_dop_pinnable(op)) {
 		gen_mov_dword_to_reg_imm(FC_OP2,(uint32_t)imm);
 		dyn_dop_pinned_to(op,reg,FC_OP2);
