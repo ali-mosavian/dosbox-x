@@ -441,6 +441,10 @@ void CPU_Core_Dynrec_Init(void) {
 #endif
 }
 
+Bitu CPU_Core_Dynrec_LargestTailEntry(void) {
+	return dyn_save_info_largest;
+}
+
 Bitu CPU_Core_Dynrec_LargestBlock(void) {
 	return cache_largest_block;
 }

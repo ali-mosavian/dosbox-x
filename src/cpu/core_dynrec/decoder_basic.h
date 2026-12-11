@@ -744,11 +744,21 @@ static void dyn_run_code(void) {
 
 // fill in code at the end of the block that contains rarely-executed code
 // which is executed conditionally (like exceptions)
+// Bytes one entry of save_info_dynrec may emit at the block's end; the
+// decoder keeps room for them (see dyn_tail_size).
+static const Bitu DYN_SAVE_INFO_MAX=128;
+static Bitu dyn_save_info_largest=0;
+
+static Bitu dyn_tail_size(void) {
+	return used_save_info_dynrec*DYN_SAVE_INFO_MAX;
+}
+
 static void dyn_fill_blocks(void) {
 #ifdef DRC_PINNED_GUEST_REGS
 	gen_pinned_out_of_line=true;
 #endif
 	for (Bitu sct=0; sct<used_save_info_dynrec; sct++) {
+		const uint8_t* const entry_start=cache.pos;
 		gen_fill_branch_long(save_info_dynrec[sct].branch_pos);
 		switch (save_info_dynrec[sct].type) {
 			case db_exception: {
@@ -783,6 +793,8 @@ static void dyn_fill_blocks(void) {
 				dyn_return(BR_Cycles);
 				break;
 		}
+		const Bitu entry_size=(Bitu)(cache.pos-entry_start);
+		if (entry_size>dyn_save_info_largest) dyn_save_info_largest=entry_size;
 	}
 	used_save_info_dynrec=0;
 }
