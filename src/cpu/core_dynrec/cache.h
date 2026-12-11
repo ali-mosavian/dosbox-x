@@ -572,6 +572,8 @@ skipresize:
 	return block;
 }
 
+static Bitu cache_largest_block;
+
 static void cache_closeblock(void) {
 	CacheBlockDynRec * block=cache.block.active;
 	// links point to the default linking code
@@ -583,6 +585,7 @@ static void cache_closeblock(void) {
 	block->link[1].next=nullptr;
 	// close the block with correct alignment
 	Bitu written=(Bitu)(cache.pos-block->cache.start);
+	if (written>cache_largest_block) cache_largest_block=written;
 	if (written>block->cache.size) {
 		if (!block->cache.next) {
 			if (written>block->cache.size+CACHE_MAXSIZE) E_Exit("CacheBlock overrun 1 %lu",(unsigned long)written-block->cache.size);

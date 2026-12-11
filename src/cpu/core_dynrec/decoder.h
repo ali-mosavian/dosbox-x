@@ -152,7 +152,10 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	used_save_info_dynrec++;
 
 	decode.cycles=0;
+	const uint8_t* const code_start=cache.pos;
 	while (max_opcodes--) {
+		// leave room for the longest instruction and the block's exits
+		if ((Bitu)(cache.pos-code_start)>CACHE_MAXSIZE-4096) break;
 		// Init prefixes
 		decode.big_addr=cpu.code.big;
 		decode.big_op=cpu.code.big;

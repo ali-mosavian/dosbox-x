@@ -22,11 +22,13 @@
 
 #if C_DYNREC
 
+#include <cstring>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "cpu.h"
+#include "fpu.h"
 #include "mem.h"
 #include "paging.h"
 #include "regs.h"
@@ -539,6 +541,51 @@ TEST_F(DynrecTest, AdcSbbUsePreviousCarry)
     EXPECT_EQ(reg_edx, 1u);
     EXPECT_EQ(reg_ebx, 0xffffffffu);
     EXPECT_EQ(reg_si & 0x01, 0x01);             // sbb ebx,ebx borrowed
+}
+
+/* With every x87 exception masked, x87 arithmetic, loads, stores, fxch and
+   pops run in generated code on host doubles. */
+TEST_F(DynrecTest, FpuOpsOnHostDoubles)
+{
+    mem_writed(DATA + 0x40, 0x40400000);  // 3.0f
+    mem_writed(DATA + 0x44, 10);          // int 10
+    mem_writed(DATA + 0x48, 0);           // 0.5 as double
+    mem_writed(DATA + 0x4c, 0x3fe00000);
+
+    Run({
+        0xdb, 0xe3,                   // fninit
+        0xd9, 0x06, 0x40, 0x00,       // fld dword [40h]      3
+        0xda, 0x06, 0x44, 0x00,       // fiadd dword [44h]    13
+        0xdd, 0x06, 0x48, 0x00,       // fld qword [48h]      0.5, 13
+        0xd9, 0xc9,                   // fxch                 13, 0.5
+        0xd8, 0xe1,                   // fsub st,st1          12.5, 0.5
+        0xdc, 0x0e, 0x48, 0x00,       // fmul qword [48h]     6.25, 0.5
+        0xde, 0xf1,                   // fdivrp               12.5 (st0/st1)
+        0xd9, 0x1e, 0x50, 0x00,       // fstp dword [50h]
+        0xd9, 0xe8,                   // fld1
+        0xdd, 0x1e, 0x58, 0x00,       // fstp qword [58h]
+    });
+
+    uint32_t f = mem_readd(DATA + 0x50);
+    float v;
+    memcpy(&v, &f, 4);
+    EXPECT_FLOAT_EQ(v, 12.5f);
+    EXPECT_EQ(mem_readd(DATA + 0x5c), 0x3ff00000u);
+    EXPECT_EQ(mem_readd(DATA + 0x58), 0u);
+    EXPECT_EQ(fpu.sw.top, 0u);
+}
+
+/* A block of many x87 ops outgrew its cache block ("CacheBlock overrun")
+   once each op carried its host-double and C paths; blocks now end early. */
+TEST_F(DynrecTest, LongX87BlockFitsItsCacheBlock)
+{
+    std::vector<uint8_t> code = {0xdb, 0xe3, 0xd9, 0xe8};                 // fninit; fld1
+    for (int i = 0; i < 31; i++) code.insert(code.end(), {0xdd, 0x16, 0x60, 0x00});  // fst qword [60h]
+
+    Run(code);
+
+    EXPECT_EQ(mem_readd(DATA + 0x64), 0x3ff00000u);  // 1.0
+    EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(4096 * 3));  // CACHE_MAXSIZE
 }
 
 /* FPU memory loads read their operand through generated code; a 64-bit

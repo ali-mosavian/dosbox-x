@@ -1451,6 +1451,196 @@ static uint8_t* gen_incdec_flags(bool dec,HostReg dst,HostReg a,const uint8_t* c
 	return start;
 }
 
+// x87 on host doubles, as 86Box does: ST(i) is fpu.regs[i].v, written with
+// use80 cleared; no exceptions, stack faults or precision control.
+#define DRC_FPU_HOST_DOUBLES
+
+enum FpuArith { FPU_ARITH_ADD, FPU_ARITH_MUL, FPU_ARITH_SUB, FPU_ARITH_SUBR, FPU_ARITH_DIV, FPU_ARITH_DIVR };
+
+static const HostReg fpu_base=temp1;    // &fpu while an x87 op is emitted
+static const uint32_t fpu_d0=16, fpu_d1=17;
+
+static uint32_t gen_fpu_offset(const void* field) {
+	return (uint32_t)((const uint8_t*)field-(const uint8_t*)&fpu);
+}
+
+static void gen_fpu_base(void) {
+	static_assert(sizeof(fpu.regs[0])==8 && sizeof(fpu.regs_80[0])==16 && sizeof(fpu.use80[0])==1 &&
+	              sizeof(fpu.regvalid[0])==1, "x87 register layout");
+	gen_mov_qword_to_reg_imm(fpu_base,(uint64_t)&fpu);
+}
+
+// add dst, fpu_base, #offset of field
+static void gen_fpu_field(HostReg dst,const void* field) {
+	const uint32_t off=gen_fpu_offset(field);
+	cache_addd( 0x91000000 + dst + (fpu_base << 5) + ((off & 0xfff) << 10) );          // add dst, fpu_base, #off
+	if (off >> 12) cache_addd( 0x91400000 + dst + (dst << 5) + ((off >> 12) << 10) );  // add dst, dst, #off, lsl #12
+}
+
+// dst = TOP
+static void gen_fpu_top(HostReg dst) {
+	cache_addd( LDRH_IMM(dst, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	cache_addd( UBFM(dst, dst, 11, 13) );                     // ubfx dst, dst, #11, #3
+}
+
+// TOP = top (its low three bits)
+static void gen_fpu_set_top(HostReg top) {
+	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	cache_addd( BFI(temp3, top, 11, 3) );
+	cache_addd( STRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+}
+
+// d = fpu.regs[idx].v
+static void gen_fpu_load(uint32_t d,HostReg idx) {
+	cache_addd( 0xfc607800 + d + (fpu_base << 5) + (idx << 16) );   // ldr d, [fpu_base, idx, lsl #3]
+}
+
+// fpu.regs[idx].v = d, use80[idx] = false, regvalid[idx] = true
+static void gen_fpu_store(uint32_t d,HostReg idx) {
+	cache_addd( 0xfc207800 + d + (fpu_base << 5) + (idx << 16) );   // str d, [fpu_base, idx, lsl #3]
+	gen_fpu_field(temp2,&fpu.use80[0]);
+	cache_addd( 0x38206800 + HOST_zr + (temp2 << 5) + (idx << 16) );  // strb wzr, [temp2, idx]
+	gen_fpu_field(temp2,&fpu.regvalid[0]);
+	cache_addd( MOVZ(temp3, 1, 0) );
+	cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (idx << 16) );    // strb temp3, [temp2, idx]
+}
+
+// regs[a] = regs[a] op regs[b]; a and b hold register indices.
+static void gen_fpu_arith(FpuArith op,HostReg a,HostReg b) {
+	gen_fpu_base();
+	gen_fpu_load(fpu_d0,a);
+	gen_fpu_load(fpu_d1,b);
+	uint32_t n=fpu_d0, m=fpu_d1, base;
+	switch (op) {
+		case FPU_ARITH_ADD: base=0x1e602800; break;
+		case FPU_ARITH_MUL: base=0x1e600800; break;
+		case FPU_ARITH_SUB: base=0x1e603800; break;
+		case FPU_ARITH_SUBR: base=0x1e603800; n=fpu_d1; m=fpu_d0; break;
+		case FPU_ARITH_DIV: base=0x1e601800; break;
+		default: base=0x1e601800; n=fpu_d1; m=fpu_d0; break;
+	}
+	cache_addd( base + fpu_d0 + (n << 5) + (m << 16) );
+	gen_fpu_store(fpu_d0,a);
+}
+
+// Copies x87 register src to dst: the double, the 80-bit value and use80.
+static void gen_fpu_copy(HostReg dst,HostReg src) {
+	gen_fpu_load(fpu_d0,src);
+	cache_addd( 0xfc207800 + fpu_d0 + (fpu_base << 5) + (dst << 16) );   // str d0, [fpu_base, dst, lsl #3]
+	gen_fpu_field(temp2,&fpu.regs_80[0]);
+	cache_addd( 0x3ce07800 + fpu_d0 + (temp2 << 5) + (src << 16) );      // ldr q0, [temp2, src, lsl #4]
+	cache_addd( 0x3ca07800 + fpu_d0 + (temp2 << 5) + (dst << 16) );      // str q0, [temp2, dst, lsl #4]
+	gen_fpu_field(temp2,&fpu.use80[0]);
+	cache_addd( 0x38606800 + temp3 + (temp2 << 5) + (src << 16) );       // ldrb temp3, [temp2, src]
+	cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (dst << 16) );       // strb temp3, [temp2, dst]
+	gen_fpu_field(temp2,&fpu.regvalid[0]);
+	cache_addd( MOVZ(temp3, 1, 0) );
+	cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (dst << 16) );       // strb temp3, [temp2, dst]
+}
+
+// FXCH: swaps x87 registers a and b, all of their state.
+static void gen_fpu_xchg(HostReg a,HostReg b) {
+	gen_fpu_base();
+	gen_fpu_load(fpu_d0,a);
+	gen_fpu_load(fpu_d1,b);
+	cache_addd( 0xfc207800 + fpu_d1 + (fpu_base << 5) + (a << 16) );
+	cache_addd( 0xfc207800 + fpu_d0 + (fpu_base << 5) + (b << 16) );
+	gen_fpu_field(temp2,&fpu.regs_80[0]);
+	cache_addd( 0x3ce07800 + fpu_d0 + (temp2 << 5) + (a << 16) );
+	cache_addd( 0x3ce07800 + fpu_d1 + (temp2 << 5) + (b << 16) );
+	cache_addd( 0x3ca07800 + fpu_d1 + (temp2 << 5) + (a << 16) );
+	cache_addd( 0x3ca07800 + fpu_d0 + (temp2 << 5) + (b << 16) );
+	const void* const bytes[2]={&fpu.use80[0],&fpu.regvalid[0]};
+	for (const void* field : bytes) {
+		gen_fpu_field(temp2,field);
+		cache_addd( 0x38606800 + temp3 + (temp2 << 5) + (a << 16) );    // ldrb temp3, [temp2, a]
+		cache_addd( 0x38606800 + HOST_x13 + (temp2 << 5) + (b << 16) ); // ldrb w13, [temp2, b]
+		cache_addd( 0x38206800 + HOST_x13 + (temp2 << 5) + (a << 16) );
+		cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (b << 16) );
+	}
+}
+
+// FPOP: regvalid[TOP] = false, TOP += 1. Leaves fpu_base set.
+static void gen_fpu_pop(void) {
+	gen_fpu_base();
+	gen_fpu_top(temp3);
+	gen_fpu_field(temp2,&fpu.regvalid[0]);
+	cache_addd( 0x38206800 + HOST_zr + (temp2 << 5) + (temp3 << 16) );  // strb wzr, [temp2, top]
+	cache_addd( ADD_IMM(temp2, temp3, 1, 0) );
+	gen_fpu_set_top(temp2);
+}
+
+// Pushes d0. Expects fpu_base set.
+static void gen_fpu_push_d0(void) {
+	gen_fpu_top(HOST_x13);
+	cache_addd( SUB_IMM(HOST_x13, HOST_x13, 1, 0) );
+	cache_addd( UBFM(HOST_x13, HOST_x13, 0, 2) );              // and w13, w13, #7
+	gen_fpu_set_top(HOST_x13);
+	gen_fpu_store(fpu_d0,HOST_x13);
+}
+
+// FLD ST(idx): pushes a copy of x87 register idx.
+static void gen_fpu_fld_reg(HostReg idx) {
+	gen_fpu_base();
+	gen_fpu_top(HOST_x13);
+	cache_addd( SUB_IMM(HOST_x13, HOST_x13, 1, 0) );
+	cache_addd( UBFM(HOST_x13, HOST_x13, 0, 2) );
+	gen_fpu_set_top(HOST_x13);
+	gen_fpu_copy(HOST_x13,idx);
+}
+
+// FST ST(dst): copies ST(0) to x87 register dst.
+static void gen_fpu_fst_reg(HostReg top,HostReg dst) {
+	gen_fpu_base();
+	gen_fpu_copy(dst,top);
+}
+
+enum FpuMemType { FPU_MEM_F32, FPU_MEM_F64, FPU_MEM_I16, FPU_MEM_I32 };
+
+// d1 = the memory operand in raw (low word in w0, high in w1 for F64)
+static void gen_fpu_from_raw(FpuMemType type) {
+	switch (type) {
+		case FPU_MEM_F32:
+			cache_addd( 0x1e270000 + fpu_d1 + (HOST_w0 << 5) );   // fmov s1, w0
+			cache_addd( 0x1e22c000 + fpu_d1 + (fpu_d1 << 5) );    // fcvt d1, s1
+			break;
+		case FPU_MEM_F64:
+			cache_addd( 0xaa000000 + HOST_x13 + (HOST_x0 << 16) + (HOST_xzr << 5) );  // mov x13, x0
+			cache_addd( BFI64(HOST_x13, HOST_x1, 32, 32) );        // bfi x13, x1, #32, #32
+			cache_addd( 0x9e670000 + fpu_d1 + (HOST_x13 << 5) );   // fmov d1, x13
+			break;
+		case FPU_MEM_I16:
+			cache_addd( SBFM(HOST_w0, HOST_w0, 0, 15) );           // sxth w0, w0
+			cache_addd( 0x1e620000 + fpu_d1 + (HOST_w0 << 5) );   // scvtf d1, w0
+			break;
+		default:
+			cache_addd( 0x1e620000 + fpu_d1 + (HOST_w0 << 5) );   // scvtf d1, w0
+			break;
+	}
+}
+
+// FLD m: pushes the operand in raw.
+static void gen_fpu_fld_mem(FpuMemType type) {
+	gen_fpu_from_raw(type);
+	gen_fpu_base();
+	cache_addd( 0x1e604000 + fpu_d0 + (fpu_d1 << 5) );   // fmov d0, d1
+	gen_fpu_push_d0();
+}
+
+// dst = ST(0) as a float (F32) or the low word of a double (F64; high word
+// in FC_OP2 too, see the caller).
+static void gen_fpu_st0_to_raw(FpuMemType type,HostReg dst) {
+	gen_fpu_base();
+	gen_fpu_top(HOST_x13);
+	gen_fpu_load(fpu_d0,HOST_x13);
+	if (type==FPU_MEM_F32) {
+		cache_addd( 0x1e624000 + fpu_d0 + (fpu_d0 << 5) );   // fcvt s0, d0
+		cache_addd( 0x1e260000 + dst + (fpu_d0 << 5) );      // fmov dst, s0
+	} else {
+		cache_addd( 0x9e660000 + dst + (fpu_d0 << 5) );      // fmov xdst, d0
+	}
+}
+
 #ifdef DRC_FLAGS_INVALIDATION
 
 // called when a call to a function can be replaced by a

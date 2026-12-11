@@ -44,6 +44,7 @@
 #include "inout.h"
 #include "lazyflags.h"
 #include "pic.h"
+#include "fpu.h"
 
 extern bool do_lds_wraparound;
 extern bool enable_fpu;
@@ -438,6 +439,10 @@ void CPU_Core_Dynrec_Init(void) {
 #if defined(WIN32) && defined(_M_ARM)
     is_win10 = IsWin10OrGreater();
 #endif
+}
+
+Bitu CPU_Core_Dynrec_LargestBlock(void) {
+	return cache_largest_block;
 }
 
 void CPU_Core_Dynrec_PagingChanged(void) {
