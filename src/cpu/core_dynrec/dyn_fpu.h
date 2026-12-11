@@ -520,7 +520,16 @@ static void dyn_fpu_esc1(){
 			break;
 		case 0x05: /* FLDCW */
 			dyn_fill_ea(FC_ADDR);
+#ifdef DRC_FPU_HOST_DOUBLES
+			// with exceptions masked no host exceptions wait to be collected
+			dyn_fpu_guarded([]{
+				dyn_read_word(FC_ADDR,FC_OP1,false);
+				gen_fpu_base();
+				cache_addd( STRH_IMM(FC_OP1, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
+			},[]{ gen_call_function_R(FPU_FLDCW,FC_ADDR); });
+#else
 			gen_call_function_R(FPU_FLDCW,FC_ADDR);
+#endif
 			break;
 		case 0x06: /* FSTENV */
 			dyn_fill_ea(FC_ADDR);

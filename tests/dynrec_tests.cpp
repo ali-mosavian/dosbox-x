@@ -588,7 +588,7 @@ TEST_F(DynrecTest, LongX87BlockFitsItsCacheBlock)
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(4096 * 3));  // CACHE_MAXSIZE
 }
 
-/* fcom, fnstsw ax and fist run in generated code on host doubles; fist
+/* fcom, fnstsw ax, fldcw and fist run in generated code on host doubles; fist
    rounds as the control word's RC says. */
 TEST_F(DynrecTest, FpuCompareAndIntegerStores)
 {
