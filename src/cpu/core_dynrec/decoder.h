@@ -28,6 +28,8 @@
 static void dyn_check_guarded_fault(void) {
 	gen_mov_byte_to_reg_low(FC_OP2,&dyn_guarded_fault);
 	dyn_check_exception(FC_OP2);
+	// reg_eip already holds the instruction's start, not the block's
+	if (decode.eip_op_start==decode.op_start) save_info_dynrec[used_save_info_dynrec-1].eip_change=0;
 }
 
 // see dyn_call_guarded
@@ -141,6 +143,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	// initialize a load of variables
 	decode.code_start=start;
 	decode.code=start;
+	decode.eip_op_start=(PhysPt)-1;
 	decode.page.code=codepage;
 	decode.page.index=start&4095;
 	decode.page.wmap=codepage->write_map;

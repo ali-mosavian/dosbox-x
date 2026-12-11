@@ -98,6 +98,7 @@ static struct DynDecodeDynRec {
 	PhysPt code_start;		// pointer to the start of the current code block
 	PhysPt op_start;		// pointer to the start of the current instruction
 	PhysPt prev_op_start;	// pointer to the start of the previous instruction
+	PhysPt eip_op_start;	// the instruction whose start generated code stored in reg_eip
 	Bitu flags_type;		// lazy flags type the instruction at flags_op_start sets
 	PhysPt flags_op_start;
 	bool keeps_flags;		// the instruction at op_start leaves the lazy flags alone
@@ -497,11 +498,13 @@ static INLINE void dyn_set_eip_last_end(HostReg reg) {
 	gen_mov_word_to_reg(reg,&reg_eip,true);
 	gen_add_imm(reg,(uint32_t)(decode.code-decode.code_start));
 	gen_add_direct_word(&reg_eip,decode.op_start-decode.code_start,decode.big_op);
+	decode.eip_op_start=decode.op_start;
 }
 
 // set reg_eip to the start of the current instruction
 static INLINE void dyn_set_eip_last(void) {
 	gen_add_direct_word(&reg_eip,decode.op_start-decode.code_start,cpu.code.big);
+	decode.eip_op_start=decode.op_start;
 }
 
 // set reg_eip to the start of the next instruction

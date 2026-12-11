@@ -964,6 +964,22 @@ TEST_F(PagedDynrecTest, FaultInHelperRestoresEsp)
 }
 
 
+/* Far transfers set EIP to their own start before calling the helper, and a
+   fault in it added the instruction's offset in the block once more, so the
+   guest restarted past the faulting instruction. */
+TEST_F(PagedDynrecTest, FaultInFarReturnRestartsIt)
+{
+    Write(Code, {0x90, 0xcb});                           // nop; retf
+    Write(Handler, {0x8b, 0x5c, 0x24, 0x04, 0xeb, 0xfe}); // mov ebx,[esp+4]; jmp $
+    reg_esp = Missing - 4; // the offset pops, the selector faults
+    phys_writed(Missing - 4, Code);
+
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_eip, Handler + 4);
+    EXPECT_EQ(reg_ebx, Code + 1); // the faulting retf
+}
+
 
 }
 
