@@ -976,6 +976,9 @@ Bitu PAGING_GetDirBase(void) {
 }
 
 void PAGING_InitTLB(void) {
+#if C_DYNREC
+	CPU_Core_Dynrec_PagingChanged();
+#endif
 	for (Bitu i=0;i<TLB_SIZE;i++) {
 		paging.tlb.read[i]=nullptr;
 		paging.tlb.write[i]=nullptr;
@@ -989,6 +992,9 @@ void PAGING_InitTLB(void) {
 }
 
 void PAGING_ClearTLB(void) {
+#if C_DYNREC
+	CPU_Core_Dynrec_PagingChanged();
+#endif
 //	LOG_MSG("CLEAR                          m% 4u, kr% 4u, krw% 4u, ur% 4u",
 //		paging.links.used, paging.kro_links.used, paging.krw_links.used, paging.ure_links.used);
 
@@ -1007,6 +1013,9 @@ void PAGING_ClearTLB(void) {
 }
 
 void PAGING_UnlinkPages(PageNum lin_page,PageNum pages) {
+#if C_DYNREC
+	CPU_Core_Dynrec_PagingChanged();
+#endif
 	for (;pages>0;pages--) {
 		paging.tlb.read[lin_page]=nullptr;
 		paging.tlb.write[lin_page]=nullptr;
@@ -1017,6 +1026,9 @@ void PAGING_UnlinkPages(PageNum lin_page,PageNum pages) {
 }
 
 void PAGING_MapPage(PageNum lin_page,PageNum phys_page) {
+#if C_DYNREC
+	CPU_Core_Dynrec_PagingChanged();
+#endif
 	if (lin_page<LINK_START) {
 		paging.firstmb[lin_page]=(uint32_t)phys_page;
 		paging.tlb.read[lin_page]=nullptr;
@@ -1433,9 +1445,6 @@ void PAGING_Enable(bool enabled) {
 	if (enabled) {
 //		LOG(LOG_PAGING,LOG_NORMAL)("Enabled");
 		PAGING_SetDirBase(paging.cr3);
-#if C_DYNREC
-		CPU_Core_Dynrec_PagingEnabled();
-#endif
 	}
 	PAGING_ClearTLB();
 }

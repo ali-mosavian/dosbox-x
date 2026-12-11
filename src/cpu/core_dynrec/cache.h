@@ -62,6 +62,7 @@ public:
 		uint8_t * site;			// jump to patch with the to-block's code, or nullptr
 	} link[2];	// maximum two links (conditional jumps)
 	CacheBlockDynRec * crossblock;
+	Bitu lookup_slot;	// dyn_block_lookup slot plus one, or 0
 };
 
 static struct {
@@ -90,30 +91,42 @@ static bool dyn_guarded_fault=false;
 static const Bitu LINK_BLOCK_SIZE=128;
 
 // Blocks by the linear address they start at, for generated code to find the
-// target of an indirect branch without returning to the dispatcher. Filled by
-// the dispatcher while paging is off, so linear addresses are physical; an
-// empty slot leads to code that returns BR_Normal.
+// target of an indirect branch without returning to the dispatcher, which
+// fills it. A key holds the linear address and the generation it was made
+// in; a change to the guest's page mapping starts a new generation, so the
+// lookup never outlives the mapping it was made under. An empty slot leads to
+// code that returns BR_Normal.
 struct DynBlockLookup {
-	uint32_t ip;
+	uint64_t key;
 	uint8_t * xstart;
 };
 static const Bitu DYN_LOOKUP_BITS=12;
 static DynBlockLookup dyn_block_lookup[1<<DYN_LOOKUP_BITS];
 static CacheBlockDynRec * dyn_block_lookup_block[1<<DYN_LOOKUP_BITS];
 static uint8_t * dyn_block_lookup_miss=nullptr;
+static uint32_t dyn_block_lookup_gen=0;
 
 static Bitu DynBlockLookupSlot(uint32_t ip) {
 	return (ip ^ (ip >> DYN_LOOKUP_BITS)) & ((1 << DYN_LOOKUP_BITS) - 1);
 }
 
+static uint64_t DynBlockLookupKey(uint32_t ip) {
+	return ((uint64_t)dyn_block_lookup_gen << 32) | ip;
+}
+
 static void DynBlockLookupClear(Bitu slot) {
-	dyn_block_lookup[slot].ip=0xffffffff;
+	dyn_block_lookup[slot].key=~(uint64_t)0; // generation ~0 is never used
 	dyn_block_lookup[slot].xstart=dyn_block_lookup_miss;
 	dyn_block_lookup_block[slot]=nullptr;
 }
 
 static void DynBlockLookupReset(void) {
 	for (Bitu slot=0;slot<(1<<DYN_LOOKUP_BITS);slot++) DynBlockLookupClear(slot);
+	dyn_block_lookup_gen=0;
+}
+
+static void DynBlockLookupNewGeneration(void) {
+	if (++dyn_block_lookup_gen==0xffffffff) DynBlockLookupReset();
 }
 
 static CacheBlockDynRec * cache_blocks=NULL;
@@ -127,7 +140,6 @@ public:
     CodePageHandlerDynRec() {
     }
 
-	Bitu GetPhysPage(void) const { return phys_page; }
 	void SetupAt(Bitu _phys_page,PageHandler * _old_pagehandler) {
 		// initialize this codepage handler
 		phys_page=_phys_page;
@@ -483,10 +495,8 @@ static CacheBlockDynRec * cache_getblock(void) {
 }
 
 void CacheBlockDynRec::Clear(void) {
-	if (page.handler) {
-		const Bitu slot=DynBlockLookupSlot((uint32_t)((page.handler->GetPhysPage()<<12)+page.start));
-		if (dyn_block_lookup_block[slot]==this) DynBlockLookupClear(slot);
-	}
+	if (lookup_slot && dyn_block_lookup_block[lookup_slot-1]==this) DynBlockLookupClear(lookup_slot-1);
+	lookup_slot=0;
 	// check if this is not a cross page block
 	if (hash.index) for (Bitu ind=0;ind<2;ind++) {
 		CacheBlockDynRec * fromlink=link[ind].from;

@@ -308,11 +308,12 @@ Bits CPU_Core_Dynrec_Run(void) {
 			}
 		}
 
-		if (!paging.enabled) {
+		{
 			const Bitu slot=DynBlockLookupSlot(ip_point);
-			dyn_block_lookup[slot].ip=ip_point;
+			dyn_block_lookup[slot].key=DynBlockLookupKey(ip_point);
 			dyn_block_lookup[slot].xstart=block->cache.xstart;
 			dyn_block_lookup_block[slot]=block;
+			block->lookup_slot=slot+1;
 		}
 
 run_block:
@@ -439,8 +440,8 @@ void CPU_Core_Dynrec_Init(void) {
 #endif
 }
 
-void CPU_Core_Dynrec_PagingEnabled(void) {
-	if (cache_initialized) DynBlockLookupReset(); // it maps linear addresses as physical
+void CPU_Core_Dynrec_PagingChanged(void) {
+	DynBlockLookupNewGeneration();
 }
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {

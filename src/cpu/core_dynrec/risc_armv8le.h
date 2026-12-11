@@ -1203,9 +1203,11 @@ static void gen_block_lookup(void) {
 	gen_mov_qword_to_reg_imm(entry, (uint64_t)dyn_block_lookup);
 	static_assert(sizeof(DynBlockLookup) == 16, "slot << 4 indexes dyn_block_lookup");
 	cache_addd( 0x8b000000 + entry + (entry << 5) + (slot << 16) + (4 << 10) ); // add entry, entry, slot, lsl #4
-	cache_addd( LDR_IMM(entry_ip, entry, 0) );                          // ldr entry_ip, [entry, #ip]
+	gen_mov_word_to_reg(temp1, &dyn_block_lookup_gen, true);
+	cache_addd( 0xaa000000 + ip + (ip << 5) + (temp1 << 16) + (32 << 10) ); // orr ip, ip, temp1, lsl #32
+	cache_addd( LDR64_IMM(entry_ip, entry, 0) );                        // ldr entry_ip, [entry, #key]
 	cache_addd( LDR64_IMM(temp1, entry, 8) );                           // ldr temp1, [entry, #xstart]
-	cache_addd( 0x6b00001f + (ip << 16) + (entry_ip << 5) );            // cmp entry_ip, ip
+	cache_addd( 0xeb00001f + (ip << 16) + (entry_ip << 5) );            // cmp entry_ip, ip
 	cache_addd( 0x54000001 + (8 << 3) );                                // b.ne +8
 	cache_addd( BR(temp1) );                                            // br temp1
 }
