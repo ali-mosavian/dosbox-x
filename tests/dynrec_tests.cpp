@@ -31,6 +31,7 @@
 
 #include "cpu.h"
 #include "fpu.h"
+#include "inout.h"
 #include "mem.h"
 #include "paging.h"
 #include "regs.h"
@@ -1169,6 +1170,28 @@ TEST_F(DynrecTest, AdcChainsAndMemory)
     EXPECT_EQ(mem_readd(DATA + 0x44), 1u);
 }
 
+TEST(MemoryCallout, MovingDeviceOffBiosLeavesResetVectorReadable)
+{
+    const auto saved_a20 = MEM_A20_Enabled();
+    MEM_A20_Enable(true);
+    const uint32_t top_page = (1u << (MEM_get_address_bits4GB() - 12)) - 1;
+    const uint32_t vector = (top_page << 12) + 0xff0;
+    auto *bios = MEM_GetPageHandler(top_page);
+    const auto expected = mem_readd(0xffff0);
+    EXPECT_NE(expected, 0xffffffffu);
+    EXPECT_EQ(mem_readd(vector), expected);
+
+    MEM_CalloutObject device;
+    device.Install(top_page, MEMMASK_FULL, nullptr);
+    device.Uninstall();
+    PAGING_ClearTLB();
+    EXPECT_EQ(mem_readd(vector), expected);
+
+    MEM_SetPageHandler(top_page, 1, bios);
+    PAGING_ClearTLB();
+    MEM_A20_Enable(saved_a20);
+}
+
 /* Video memory writes charge (CPU_CycleMax * delay_ns * 3) / 4e6 cycles. The
    charge is cached; a stale one after a cycles change would shift guest
    timing. */
@@ -1317,6 +1340,44 @@ protected:
     bool saved_with_paging = false;
     CPU_Decoder * saved_decoder = nullptr;
 };
+
+TEST_F(PagedDynrecTest, ResetFromPortWriteReachesMachineLoopInsteadOfAborting)
+{
+    IO_WriteHandleObject device;
+    device.Install(0x1234, [](Bitu, Bitu, Bitu) { throw 3; }, IO_MB);
+    Write(Code, {
+        0xb0, 0xfe, // mov al,feh
+        0xee,       // out dx,al
+        0x43,       // inc ebx
+        0xeb, 0xfe,
+    });
+    reg_dx = 0x1234;
+    reg_ebx = 0;
+    try {
+        RunFrom(Code);
+        FAIL() << "Lost guest reset";
+    } catch (int signal) {
+        EXPECT_EQ(signal, 3);
+    }
+    EXPECT_EQ(reg_ebx, 0u);
+    RunFrom(Code + 3);
+    EXPECT_EQ(reg_ebx, 1u);
+}
+
+TEST_F(PagedDynrecTest, PortResetResumesAtVectorWithoutOldBlockOffset)
+{
+    IO_WriteHandleObject device;
+    device.Install(0x1234, [](Bitu, Bitu, Bitu) {
+        reg_eip = 0x5678;
+        CPU_Cycles = 0;
+        throw 4; // CMOS shutdown resumes at the vector set by the handler
+    }, IO_MB);
+    Write(Code, {0xb0, 0xfe, 0xee, 0xeb, 0xfe}); // mov al,feh / out dx,al
+    reg_dx = 0x1234;
+    EXPECT_THROW(RunFrom(Code), int);
+    EXPECT_EQ(reg_eip, 0x5678u);
+    EXPECT_EQ(CPU_Cycles, 0);
+}
 
 /* Each checked memory access adds out-of-line code at the block's end. The
    decoder counted only the inline code, so this block from Quake's

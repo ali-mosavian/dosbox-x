@@ -733,6 +733,8 @@ static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d) {
 // function that is called on exceptions
 static BlockReturnDynRec DynRunException(uint32_t eip_add,uint32_t cycle_sub) {
 	dyn_guarded_fault=false;
+	// A reset handler may already have replaced EIP and the cycle budget.
+	if (dynrec_io_exception) return BR_IOException;
 	reg_eip+=eip_add;
 	CPU_Cycles-=cycle_sub;
 	if (cpu.exception.which==SMC_CURRENT_BLOCK) return BR_SMCBlock;

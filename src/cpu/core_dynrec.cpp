@@ -35,6 +35,7 @@
 #endif
 #endif /* C_HAVE_MPROTECT */
 
+#include <exception>
 #include "callback.h"
 #include "regs.h"
 #include "mem.h"
@@ -113,6 +114,7 @@ enum BlockReturnDynRec {
 	BR_CallBack,
 	BR_SMCBlock,
 	BR_Trap,
+	BR_IOException,
 	BR_Retranslate		// the block was translated for state that no longer holds at its start
 };
 
@@ -121,6 +123,7 @@ enum BlockReturnDynRec {
 
 
 static Bitu retranslations;
+static std::exception_ptr dynrec_io_exception;
 
 static void IllegalOptionDynrec(const char* msg) {
 	E_Exit("DynrecCore: illegal option in %s",msg);
@@ -397,6 +400,12 @@ run_block:
 			CPU_Cycles=1;
 			dosbox_allow_nonrecursive_page_fault = true;
 			return CPU_Core_Normal_Run();
+
+		case BR_IOException: {
+			const auto exception=dynrec_io_exception;
+			dynrec_io_exception=nullptr;
+			std::rethrow_exception(exception);
+		}
 
 		case BR_Retranslate:
 			retranslations++;

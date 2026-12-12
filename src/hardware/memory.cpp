@@ -488,11 +488,16 @@ void MEM_FreeHandler(Bitu phys_page,Bitu page_range) {
 }
 
 void MEM_CalloutObject::InvalidateCachedHandlers(void) {
-    Bitu p;
-
-    /* for both the base page, as well as its aliases, revert the pages back to "slow path" */
-    for (p=m_base;p < memory.handler_pages;p += alias_mask+1)
-        MEM_InvalidateCachedHandler(p,range_mask+1);
+    for (Bitu p=m_base;p < memory.handler_pages;p += alias_mask+1) {
+        assert(p+range_mask < memory.handler_pages);
+        for (Bitu i=0;i <= range_mask;i++) {
+            auto &handler = memory.phandlers[p+i];
+            // ROM mappings, including the reset vector, are installed directly.
+            // The callout slow path cannot reconstruct them after a PCI BAR probe.
+            if (handler && !(handler->flags & PFLAG_HASROM))
+                handler = nullptr;
+        }
+    }
 }
 
 void MEM_CalloutObject::Install(Bitu page,Bitu pagemask/*MEMMASK_ISA_10BIT, etc.*/,MEM_CalloutHandler *handler) {
