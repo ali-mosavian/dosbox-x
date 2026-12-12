@@ -112,7 +112,8 @@ enum BlockReturnDynRec {
 	BR_Iret,
 	BR_CallBack,
 	BR_SMCBlock,
-	BR_Trap
+	BR_Trap,
+	BR_Retranslate		// the block was translated for state that no longer holds at its start
 };
 
 // identificator to signal self-modification of the currently executed block
@@ -390,6 +391,10 @@ run_block:
 			CPU_Cycles=1;
 			dosbox_allow_nonrecursive_page_fault = true;
 			return CPU_Core_Normal_Run();
+
+		case BR_Retranslate:
+			if (cache.block.running) cache.block.running->Clear();
+			break;
 
 		case BR_Link1:
 		case BR_Link2:

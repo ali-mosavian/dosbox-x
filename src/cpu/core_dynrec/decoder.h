@@ -76,8 +76,42 @@ static void dyn_fpu_check_irqrequest()
 	used_save_info_dynrec++;
 }
 
+// Whether op loads the x87 control word: fldenv, fldcw, frstor, fnsave, fninit.
+static bool dyn_fpu_loads_cw(const DynIrOp &op) {
+	const Bitu which=(op.modrm>>3)&7;
+	if (op.modrm>=0xc0) return op.opcode==0xdb && op.modrm==0xe3;
+	return (op.opcode==0xd9 && (which==4 || which==5)) || (op.opcode==0xdd && (which==4 || which==6));
+}
+
+// Leaves the block where the x87 op at op_start would run, unless the
+// exception masks are those the block is translated for. A block that
+// changed them itself goes on in one translated from there; any other is
+// retranslated.
+static void dyn_fpu_check_masks(void)
+{
+	gen_mov_word_to_reg(FC_OP1,&fpu.cw.reg,false);
+	gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask);
+	if (decode.fpu_masked) gen_add_imm(FC_OP1,(uint32_t)-FPUStatusWord::exceptionMask);
+	else {
+		// all masked carries into bit 6
+		gen_add_imm(FC_OP1,1);
+		gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask+1);
+	}
+	save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_nonzero(FC_OP1,true);
+	save_info_dynrec[used_save_info_dynrec].cycles=decode.cycles-1;
+	save_info_dynrec[used_save_info_dynrec].eip_change=decode.op_start-decode.code_start;
+	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
+	save_info_dynrec[used_save_info_dynrec].type=decode.fpu_masks_loaded ? fpu_resume : fpu_retranslate;
+	used_save_info_dynrec++;
+	decode.fpu_masks_checked=true;
+}
+
 static void dyn_fpu_post_instruction(uint16_t opcode)
 {
+	if (dyn_fpu_loads_cw(decode.head)) {
+		decode.fpu_masks_loaded=true;
+		decode.fpu_masks_checked=false;
+	} else if (decode.fpu_masked) return;	// no exception is pending while all are masked
 	DYN_CALLS_NO_REG_WRITES;
 #ifdef DRC_FPU_HOST_DOUBLES
 	gen_fpu_unmasked_pending(FC_OP1);
@@ -105,15 +139,17 @@ static void dyn_fpu_post_wait()
 
 static void dyn_fpu_pre_instruction()
 {
-	if (decode.fpu_cr0_checked) return;
-	decode.fpu_cr0_checked=true;
-	DYN_CALLS_NO_REG_WRITES;
-	gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
-	gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
-	const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1,true);
-	gen_call_function_raw(FPU_CoprocessorException);
-	dyn_check_exception(FC_RETOP);
-	gen_fill_branch(available);
+	if (!decode.fpu_cr0_checked) {
+		decode.fpu_cr0_checked=true;
+		DYN_CALLS_NO_REG_WRITES;
+		gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
+		gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
+		const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1,true);
+		gen_call_function_raw(FPU_CoprocessorException);
+		dyn_check_exception(FC_RETOP);
+		gen_fill_branch(available);
+	}
+	if (!decode.fpu_masks_checked) dyn_fpu_check_masks();
 }
 
 #include "lock.h"
@@ -188,6 +224,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 
 	decode.cycles=0;
 	decode.fpu_cr0_checked=false;
+	decode.fpu_masked=(fpu.cw.reg & FPUStatusWord::exceptionMask)==FPUStatusWord::exceptionMask;
+	decode.fpu_masks_checked=false;
+	decode.fpu_masks_loaded=false;
 	const uint8_t* const code_start=cache.pos;
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the

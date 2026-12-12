@@ -93,22 +93,11 @@ static bool dyn_fpu_is_ea_value(const void* f) {
 #endif
 
 #ifdef DRC_FPU_HOST_DOUBLES
-// Runs fast, the host-double code, while every x87 exception is masked, else
-// slow, the C helpers that raise them.
+// Emits fast, the host-double code, in a block translated for every x87
+// exception masked, else slow, the C helpers that raise them.
 template <typename Fast,typename Slow> static void dyn_fpu_guarded(Fast fast,Slow slow) {
-	gen_fpu_base();
-	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
-	cache_addd( UBFM(temp3, temp3, 0, 5) );            // and temp3, temp3, #0x3f
-	cache_addd( SUB_IMM(temp3, temp3, 0x3f, 0) );
-	const DRC_PTR_SIZE_IM unmasked=gen_create_branch_on_nonzero(temp3,true);
-	fast();
-	const DRC_PTR_SIZE_IM done=gen_create_jump();
-	gen_fill_branch(unmasked);
-	const bool out_of_line=gen_pinned_out_of_line;
-	gen_pinned_out_of_line=true;
-	slow();
-	gen_pinned_out_of_line=out_of_line;
-	gen_fill_jump(done);
+	if (decode.fpu_masked) fast();
+	else slow();
 }
 #endif
 
@@ -896,7 +885,10 @@ static void dyn_fpu_esc7(){
 			switch(decode.modrm.rm){
 				case 0x00:     /* FNSTSW AX*/
 #ifdef DRC_FPU_HOST_DOUBLES
-					dyn_fpu_guarded([]{ cache_addd( LDRH_IMM(FC_RETOP, fpu_base, gen_fpu_offset(&fpu.sw.reg)) ); },
+					dyn_fpu_guarded([]{
+						gen_fpu_base();
+						cache_addd( LDRH_IMM(FC_RETOP, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+					},
 					                []{ gen_call_function_raw(FPU_GetStatusWord); });
 #else
 					gen_call_function_raw(FPU_GetStatusWord);

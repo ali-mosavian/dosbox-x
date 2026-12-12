@@ -107,6 +107,9 @@ static struct DynDecodeDynRec {
 	uint8_t flags_live;		// FLG_ flags code after the instruction at op_start may read
 	const uint8_t* op_host_start;	// cache.pos when the instruction at op_start began
 	bool fpu_cr0_checked;	// an x87 op of this block checked CR0, which no later one in it can change
+	bool fpu_masked;		// the block is translated for all x87 exceptions masked
+	bool fpu_masks_checked;	// generated code checked the masks agree with fpu_masked since they last changed
+	bool fpu_masks_loaded;	// an x87 op of this block loaded the control word
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
 	REP_Type rep;			// current repeat prefix
@@ -680,7 +683,7 @@ template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_mm(const T
 
 
 
-enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal};
+enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal, fpu_resume, fpu_retranslate};
 
 
 // Helpers that touch guest memory without the _checked accessors. Under paging
@@ -825,10 +828,13 @@ static void dyn_fill_blocks(void) {
 				dyn_return(BR_Trap);
 				break;
 			case normal:
+			case fpu_resume:
+			case fpu_retranslate:
 				decode.cycles=save_info_dynrec[sct].cycles;
 				dyn_reduce_cycles();
 				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
-				dyn_return(BR_Cycles);
+				dyn_return(save_info_dynrec[sct].type==fpu_retranslate ? BR_Retranslate :
+				           save_info_dynrec[sct].type==fpu_resume ? BR_Normal : BR_Cycles);
 				break;
 		}
 		const Bitu entry_size=(Bitu)(cache.pos-entry_start);

@@ -219,6 +219,66 @@ TEST_F(DynrecTest, FpuUnmaskedExceptionRaisesMF)
     EXPECT_NE(reg_eip, End(code));
 }
 
+/* fnstsw ax read the status word through a base register it never loaded,
+   so after a push reused that register AX held garbage: Quake quit at
+   start-up. */
+TEST_F(DynrecTest, FnstswAxAfterPush)
+{
+    FPU_FINIT();
+    const std::vector<uint8_t> code = {
+        0xd9, 0xee, // fldz
+        0xd9, 0xe8, // fld1
+        0xde, 0xd9, // fcompp
+        0x53,       // push bx
+        0xdf, 0xe0, // fnstsw ax
+        0x5b,       // pop bx
+    };
+    Run(code);
+
+    EXPECT_EQ(reg_eip, End(code));
+    EXPECT_EQ(reg_ax, 0x0000); // 1 > 0: C0, C2, C3 clear, stack empty
+}
+
+/* A block translated with x87 exceptions masked runs again after code
+   outside it unmasked them: it must raise the exception, not keep the
+   host-double code it was translated with. */
+TEST_F(DynrecTest, FpuBlockFollowsMasksChangedOutsideIt)
+{
+    const uint16_t trap = TrapVector(0x10);
+    cpu.cr0 |= CR0_NUMERICERROR;
+    const std::vector<uint8_t> code = {
+        0xd9, 0xe8, // fld1
+        0xd9, 0xee, // fldz
+        0xde, 0xf9, // fdivp
+        0xdd, 0xd8, // fstp st0
+    };
+    FPU_FINIT();
+    Run(code);
+    ASSERT_EQ(reg_eip, End(code));
+
+    FPU_FINIT();
+    fpu.cw.reg = 0x037b; // all masked but ZE
+    Run(code);
+
+    EXPECT_EQ(reg_eip, trap);
+}
+
+/* With every exception masked, x87 arithmetic is the host-double code alone:
+   it was translated with a check of the masks before each op and of pending
+   exceptions after it. */
+TEST_F(DynrecTest, MaskedFpuBlockChecksMasksOnce)
+{
+    CPU_Core_Dynrec_Cache_Reset();
+    FPU_FINIT();
+    std::vector<uint8_t> code = {0xd9, 0xe8, 0xd9, 0xe8}; // fld1; fld1
+    for (int i = 0; i < 20; i++) code.insert(code.end(), {0xd8, 0xc1}); // fadd st,st1
+    code.insert(code.end(), {0xdd, 0xd8, 0xdd, 0xd8});                   // fstp st0 twice
+    Run(code);
+
+    EXPECT_EQ(reg_eip, End(code));
+    EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(20 * 4 * 24 + 1024));
+}
+
 /* Jcc on ZF and SF read straight from the previous instruction's result:
    inverted, the wrong branch ran. */
 TEST_F(DynrecTest, BranchOnResultFlags)
