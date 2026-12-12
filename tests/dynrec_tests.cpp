@@ -1413,6 +1413,29 @@ TEST_F(PagedDynrecTest, RewrittenImmediateInRegionTakesEffect)
     }
 }
 
+/* Repeated computations share one register. Thirteen of them, all live at
+   once, are more than the region has registers for, so the region is
+   emitted without sharing; it used to abort translation. */
+TEST_F(PagedDynrecTest, RegionWithMoreSharedValuesThanRegisters)
+{
+    const PhysPt data = 0x50000;
+    std::vector<uint8_t> code;
+    uint32_t expect = 0;
+    for (uint8_t k = 1; k <= 13; k++) code.insert(code.end(), {0x8d, 0x56, uint8_t(k * 4)}); // lea edx,[esi+k*4]
+    for (uint8_t k = 1; k <= 13; k++) {
+        code.insert(code.end(), {0x03, 0x46, uint8_t(k * 4)}); // add eax,[esi+k*4]
+        mem_writed(data + k * 4, 0x01010101u * k);
+        expect += 0x01010101u * k;
+    }
+    code.insert(code.end(), {0xeb, 0xfe});
+    Write(Code, code);
+    reg_eax = 0;
+    reg_esi = data;
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_eax, expect);
+}
+
 /* PF is the parity of the result's low byte. jp and jnp took it from all 32
    bits, so they disagreed with pushfd, in both cores. */
 TEST_F(PagedDynrecTest, JnpReadsParityOfLowByte)

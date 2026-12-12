@@ -59,10 +59,21 @@ static uint32_t region_host_cond(BranchTypes btype) {
 }
 
 
+static bool region_is_pure(RegionKind k) {
+	return k==RK_LEA || k==RK_ALU || k==RK_ALUI || k==RK_SHIFTI || k==RK_EXT || k==RK_EXTR;
+}
+
+static bool region_same_value(const RegionNode &x,const RegionNode &y) {
+	return x.kind==y.kind && x.op==y.op && x.size==y.size && x.g==y.g && x.scale==y.scale &&
+	       x.a==y.a && x.b==y.b && x.c==y.c && x.imm==y.imm;
+}
+
 // Merges each segment base, and each guest register read no write separates,
-// into its first instance.
-static void region_cse(void) {
+// into its first instance; with values, each pure computation as well.
+static void region_cse(bool values) {
 	int16_t seg[REGION_VARS], guest[8];
+	int16_t pure[REGION_MAX_NODES];
+	Bitu pures=0;
 	for (Bitu i=0;i<REGION_VARS;i++) seg[i]=REGION_NONE;
 	for (Bitu i=0;i<8;i++) guest[i]=REGION_NONE;
 	int16_t map[REGION_MAX_NODES];
@@ -78,6 +89,12 @@ static void region_cse(void) {
 			if (guest[n.g]!=REGION_NONE) map[i]=guest[n.g];
 			else guest[n.g]=(int16_t)i;
 		} else if (n.kind==RK_PUT) guest[n.g]=REGION_NONE;
+		else if (values && region_is_pure(n.kind)) {
+			Bitu k=0;
+			while (k<pures && !region_same_value(region.node[pure[k]],n)) k++;
+			if (k<pures) map[i]=pure[k];
+			else pure[pures++]=(int16_t)i;
+		}
 	}
 }
 
@@ -131,7 +148,7 @@ static void region_coalesce(void) {
 	}
 }
 
-static void region_allocate(void) {
+static bool region_allocate(void) {
 	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
 	region_coalesce();
 	bool used[32]={};
@@ -145,11 +162,12 @@ static void region_allocate(void) {
 		if (region_alloc.home[i]!=REGION_NO_REG || n.kind==RK_CONST || (region_has_effect(n.kind) && n.kind!=RK_LOAD)) continue;
 		HostReg r=REGION_NO_REG;
 		for (HostReg c : region_pool) if (!used[c]) { r=c; break; }
-		if (r==REGION_NO_REG) IllegalOptionDynrec("region_allocate");
+		if (r==REGION_NO_REG) return false;
 		used[r]=true;
 		region_alloc.home[i]=r;
 		if (region_alloc.last_use[i]==(int16_t)i) used[r]=false;	// a load nothing reads
 	}
+	return true;
 }
 
 // The register holding node n's value; a constant is put in scratch.
@@ -293,9 +311,18 @@ static void region_emit_stubs(void) {
 }
 
 static void region_emit(void) {
-	region_cse();
+	// Merged values live longer; when they need more registers than there
+	// are, the region is emitted unmerged.
+	static RegionNode unmerged[REGION_MAX_NODES];
+	std::copy(region.node,region.node+region.nodes,unmerged);
+	region_cse(true);
 	region_liveness();
-	region_allocate();
+	if (!region_allocate()) {
+		std::copy(unmerged,unmerged+region.nodes,region.node);
+		region_cse(false);
+		region_liveness();
+		if (!region_allocate()) IllegalOptionDynrec("region_allocate");
+	}
 	for (Bitu i=0;i<region.nodes;i++) {
 		if (!region_alloc.live[i]) continue;
 		const RegionNode &n=region.node[i];
