@@ -1392,6 +1392,27 @@ TEST_F(PagedDynrecTest, IncKeepsCarryOfSbb)
     EXPECT_EQ(reg_ebx & FLAG_CF, FLAG_CF);
 }
 
+/* Doom's renderer rewrites the immediates of its adds. The instruction list
+   stopped at the first rewritten byte, so nothing after it was lifted; a
+   lifted immediate is read where it lives, so each rewrite takes effect. */
+TEST_F(PagedDynrecTest, RewrittenImmediateInRegionTakesEffect)
+{
+    Write(Code, {
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax,1
+        0x05, 0x00, 0x00, 0x00, 0x00, // add eax,imm32: rewritten
+        0x83, 0xc0, 0x00,             // add eax,imm8: rewritten
+        0x89, 0xc3,                   // mov ebx,eax
+        0xeb, 0xfe,
+    });
+    for (uint32_t pass = 1; pass <= 6; pass++) {
+        for (int k = 0; k < 4; k++) mem_writeb(Code + 6 + k, uint8_t((pass << 4) >> (8 * k)));
+        mem_writeb(Code + 12, uint8_t(-int(pass)));
+        RunFrom(Code);
+
+        EXPECT_EQ(reg_ebx, 1 + (pass << 4) - pass) << pass;
+    }
+}
+
 /* PF is the parity of the result's low byte. jp and jnp took it from all 32
    bits, so they disagreed with pushfd, in both cores. */
 TEST_F(PagedDynrecTest, JnpReadsParityOfLowByte)

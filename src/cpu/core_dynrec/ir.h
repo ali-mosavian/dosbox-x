@@ -62,7 +62,9 @@ static struct {
 } ir;
 
 // Bytes [pos,4096) of the code page at linear address page, none of them
-// modified since the page was first translated.
+// modified since the page was first translated, except immediates: the
+// translator reads a rewritten one where it lives, or translates again when
+// it is rewritten.
 class IrBytes {
 public:
 	IrBytes(PhysPt page,const uint8_t* invmap,Bitu pos) : page(page),invmap(invmap),pos(pos),ok(true) {}
@@ -72,7 +74,10 @@ public:
 	}
 	uint32_t imm(Bitu size) {
 		uint32_t v=0;
-		for (Bitu i=0;i<size;i++) v|=(uint32_t)b() << (8*i);
+		for (Bitu i=0;i<size;i++,pos++) {
+			if (pos>=4096) { ok=false; return 0; }
+			v|=(uint32_t)mem_readb(page+(PhysPt)pos) << (8*i);
+		}
 		return v;
 	}
 	void skip(Bitu n) { while (n--) b(); }

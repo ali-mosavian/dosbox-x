@@ -29,6 +29,7 @@
 
 enum RegionKind : uint8_t {
 	RK_CONST,		// imm
+	RK_CODE,		// size bytes at host address region.code[imm], zero- or sign-extended: a patched immediate
 	RK_GUEST,		// guest register g as it is in its host register
 	RK_SEGBASE,		// Segs.phys[g], or the cpu variable g names past the segments (REGION_STACK_MASK..)
 	RK_ALU,			// a alu b
@@ -82,6 +83,8 @@ static struct {
 		int16_t before,behind;	// its flags nodes, ahead of and behind its ALU node
 	} flags;
 	DRC_PTR_SIZE_IM branch_site;	// the branch RK_BRANCH emitted
+	Bitu code_ptr[REGION_MAX_INSNS];	// see RK_CODE
+	Bitu code_ptrs;
 } region;
 
 static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION_NONE,uint32_t imm=0) {
@@ -93,6 +96,24 @@ static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION
 }
 
 static int16_t region_const(uint32_t imm) { return region_add(RK_CONST,REGION_NONE,REGION_NONE,imm); }
+
+// The next size-byte immediate of the instruction, sign-extended if sign. One
+// the guest has rewritten is read where it lives each time, so rewriting it
+// again keeps the translation.
+static int16_t region_imm(Bitu size,bool sign=false) {
+	Bitu v;
+	const bool at=size==1 ? decode_fetchb_imm(v) : size==2 ? decode_fetchw_imm(v) : decode_fetchd_imm(v);
+	if (!at) {
+		const uint32_t u=(uint32_t)v;
+		return region_const(!sign || size==4 ? u : size==1 ? (uint32_t)(int32_t)(int8_t)u : (uint32_t)(int32_t)(int16_t)u);
+	}
+	if (region.code_ptrs==REGION_MAX_INSNS) IllegalOptionDynrec("region_imm");
+	region.code_ptr[region.code_ptrs]=v;
+	const int16_t n=region_add(RK_CODE,REGION_NONE,REGION_NONE,(uint32_t)region.code_ptrs++);
+	region.node[n].size=(uint8_t)size;
+	region.node[n].op=sign;
+	return n;
+}
 
 static int16_t region_guest(Bitu g) {
 	const int16_t n=region_add(RK_GUEST);
@@ -235,7 +256,7 @@ static RegionRm region_rm(Bitu size=4,bool sign=false) {
 // The linear address of a moffs operand.
 static int16_t region_moffs(void) {
 	return region_alu(RA_ADD,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS),
-	                  region_const(decode_fetchd()));
+	                  region_imm(4));
 }
 
 // ESP moved by delta within the stack's size, and the linear address of the
@@ -326,7 +347,7 @@ static void region_lift(void) {
 				return;
 			}
 			default:	// op eax,imm32
-				region_alu_insn(which,region_guest(DRC_REG_EAX),region_const(decode_fetchd()),
+				region_alu_insn(which,region_guest(DRC_REG_EAX),region_imm(4),
 				                [](int16_t v) { region_put(DRC_REG_EAX,v); });
 				return;
 		}
@@ -338,11 +359,11 @@ static void region_lift(void) {
 		return;
 	}
 	if (o>=0xb8 && o<=0xbf) {
-		region_put(o&7,region_const(decode_fetchd()));
+		region_put(o&7,region_imm(4));
 		return;
 	}
 	if (o>=0xb0 && o<=0xb7) {
-		region_put_byte(o&7,region_const(decode_fetchb()));
+		region_put_byte(o&7,region_imm(1));
 		return;
 	}
 	if (o>=0x50 && o<=0x57) {
@@ -359,8 +380,8 @@ static void region_lift(void) {
 	switch (o) {
 		case 0x81: case 0x83: {
 			const RegionRm rm=region_rm();
-			const uint32_t imm=o==0x81 ? decode_fetchd() : (uint32_t)(int32_t)(int8_t)decode_fetchb();
-			region_alu_insn(reg,rm.value,region_const(imm),[&](int16_t v) { region_rm_write(rm,v); });
+			const int16_t imm=region_imm(o==0x81 ? 4 : 1,true);
+			region_alu_insn(reg,rm.value,imm,[&](int16_t v) { region_rm_write(rm,v); });
 			return;
 		}
 		case 0x85: {	// test r/m32,r32
@@ -369,7 +390,7 @@ static void region_lift(void) {
 		}
 		case 0xa9: {	// test eax,imm32
 			const int16_t a=region_guest(DRC_REG_EAX);
-			region_flags_op(RA_AND,t_TESTd,a,region_const(decode_fetchd()));
+			region_flags_op(RA_AND,t_TESTd,a,region_imm(4));
 			return;
 		}
 		case 0x89: {
@@ -384,10 +405,10 @@ static void region_lift(void) {
 			region_put(reg,region_rm().value);
 			return;
 		case 0x68:
-			region_push(region_const(decode_fetchd()));
+			region_push(region_imm(4));
 			return;
 		case 0x6a:
-			region_push(region_const((uint32_t)(int32_t)(int8_t)decode_fetchb()));
+			region_push(region_imm(1,true));
 			return;
 		case 0x88:
 			if (decode.modrm.mod==3) region_put_byte(decode.modrm.rm,region_byte_reg(reg));
@@ -400,10 +421,10 @@ static void region_lift(void) {
 			region_put_byte(reg,decode.modrm.mod==3 ? region_byte_reg(decode.modrm.rm) : region_load(region_ea(),1));
 			return;
 		case 0xc6:
-			if (decode.modrm.mod==3) region_put_byte(decode.modrm.rm,region_const(decode_fetchb()));
+			if (decode.modrm.mod==3) region_put_byte(decode.modrm.rm,region_imm(1));
 			else {
 				const int16_t addr=region_ea();
-				region_store(addr,region_const(decode_fetchb()),1);
+				region_store(addr,region_imm(1),1);
 			}
 			return;
 		case 0xa0:
@@ -428,10 +449,10 @@ static void region_lift(void) {
 		case 0x90:
 			return;
 		case 0xc7: {
-			if (decode.modrm.mod==3) region_put(decode.modrm.rm,region_const(decode_fetchd()));
+			if (decode.modrm.mod==3) region_put(decode.modrm.rm,region_imm(4));
 			else {
 				const int16_t addr=region_ea();
-				region_store(addr,region_const(decode_fetchd()),4);
+				region_store(addr,region_imm(4),4);
 			}
 			return;
 		}
@@ -473,6 +494,7 @@ static void region_flush(void) {
 	region.nodes=0;
 	region.insns=0;
 	region.accesses=0;
+	region.code_ptrs=0;
 	region.flags.after=0;
 }
 

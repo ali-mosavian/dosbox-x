@@ -303,6 +303,14 @@ static void region_emit(void) {
 		switch (n.kind) {
 		case RK_CONST:
 			break;
+		case RK_CODE:
+			gen_mov_qword_to_reg_imm(d,(uint64_t)region.code_ptr[n.imm]);
+			switch (n.size) {
+				case 1: cache_addd( (n.op ? 0x39c00000 : 0x39400000) + d + (d << 5) ); break;	// ldr(s)b
+				case 2: cache_addd( (n.op ? 0x79c00000 : 0x79400000) + d + (d << 5) ); break;	// ldr(s)h
+				default: cache_addd( LDR_IMM(d, d, 0) ); break;
+			}
+			break;
 		case RK_GUEST:
 			if (d!=pinned_guest_reg[n.g]) cache_addd( MOV_REG_LSL_IMM(d, pinned_guest_reg[n.g], 0) );
 			break;
