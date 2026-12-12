@@ -40,7 +40,20 @@ template <typename F> static void region_operands(const RegionNode &n,F f) {
 }
 
 static bool region_has_effect(RegionKind k) {
-	return k==RK_STORE || k==RK_PUT || k==RK_FLAGS || k==RK_LOAD;	// a load may fault
+	return k==RK_STORE || k==RK_PUT || k==RK_FLAGS || k==RK_BRANCH || k==RK_LOAD;	// a load may fault
+}
+
+static uint32_t region_host_cond(BranchTypes btype) {
+	static const uint32_t cond[16]={ARM_VS,ARM_VC,ARM_LO,ARM_HS,ARM_EQ,ARM_NE,ARM_LS,ARM_HI,
+	                                4/*mi*/,5/*pl*/,0,0,ARM_LT,ARM_GE,ARM_LE,ARM_GT};
+	return cond[btype];
+}
+
+// A branch on the host flags, which gen_fill_branch points at its target.
+static DRC_PTR_SIZE_IM region_create_branch(uint32_t cond) {
+	const DRC_PTR_SIZE_IM at=(DRC_PTR_SIZE_IM)cache.pos;
+	cache_addd( 0x54000000 + cond );      // b.cond
+	return at;
 }
 
 // Merges each segment base, and each guest register read no write separates,
@@ -351,6 +364,15 @@ static void region_emit(void) {
 			const HostReg to=gen_pinned_guest(n.g,true);
 			if (region_is_const(n.a)) gen_mov_dword_to_reg_imm(to,region.node[n.a].imm);
 			else if (region_alloc.home[n.a]!=to) cache_addd( MOV_REG_LSL_IMM(to, region_alloc.home[n.a], 0) );
+			break;
+		}
+		case RK_BRANCH: {
+			const HostReg a=region_reg(n.a,temp2);
+			const uint32_t imm=region_is_const(n.b) ? region.node[n.b].imm : 0;
+			if (n.b==REGION_NONE || (region_is_const(n.b) && imm<4096)) cache_addd( CMP_IMM(a, imm, 0) );
+			else if (region_is_const(n.b) && (uint32_t)-imm<4096)
+				cache_addd( 0x3100001f + (a << 5) + (((uint32_t)-imm) << 10) );	// cmn a, #-imm
+			else cache_addd( 0x6b00001f + (region_reg(n.b,temp3) << 16) + (a << 5) );	// cmp a, b
 			break;
 		}
 		case RK_FLAGS: {

@@ -39,7 +39,8 @@ enum RegionKind : uint8_t {
 	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended
 	RK_STORE,		// size bytes of b to linear address a
 	RK_PUT,			// guest register g = a
-	RK_FLAGS		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
+	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
+	RK_BRANCH		// host flags of a compared with b, or with 0 without b; the region's last node
 };
 
 enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR };
@@ -70,6 +71,11 @@ static struct {
 	RegionInsn insn[REGION_MAX_INSNS];
 	Bitu insns;
 	Bitu accesses;		// loads and stores, each with a slow path
+	struct {
+		int16_t a,b,res;	// operands and result of the last op that set the flags
+		Bitu type;
+		Bitu after;			// region.insns right after it, 0 for none
+	} flags;
 } region;
 
 static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION_NONE,uint32_t imm=0) {
@@ -162,6 +168,9 @@ static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b
 	if (live) {
 		region.node[region_add(RK_FLAGS)].c=res;
 		RecordFlagsType(flags_type);
+		region.flags.a=a; region.flags.b=b; region.flags.res=res;
+		region.flags.type=flags_type;
+		region.flags.after=region.insns;
 	}
 	return res;
 }
@@ -340,11 +349,56 @@ static void region_flush(void) {
 	region.nodes=0;
 	region.insns=0;
 	region.accesses=0;
+	region.flags.after=0;
+}
+
+// How a jcc of btype right after the region's last instruction reads its
+// flags from a host compare: of its operands (sub, cmp), or of its result
+// with 0 (logic ops; add for ZF and SF only).
+enum RegionCompare { RC_NONE, RC_OPERANDS, RC_RESULT };
+
+static RegionCompare region_branch_compare(BranchTypes btype) {
+	if (!region.flags.after || region.flags.after!=region.insns || btype==BR_P || btype==BR_NP) return RC_NONE;
+	switch (region.flags.type) {
+		case t_SUBd: case t_CMPd:
+			return RC_OPERANDS;
+		case t_ANDd: case t_ORd: case t_XORd: case t_TESTd:
+			return RC_RESULT;
+		case t_ADDd:
+			return btype==BR_Z || btype==BR_NZ || btype==BR_S || btype==BR_NS ? RC_RESULT : RC_NONE;
+		default:
+			return RC_NONE;
+	}
+}
+
+static bool region_is_jcc(const DynIrOp &h) {
+	return (h.opcode>=0x70 && h.opcode<=0x7f) || (h.opcode>=0x0f80 && h.opcode<=0x0f8f);
+}
+
+static uint32_t region_host_cond(BranchTypes btype);
+
+// Emits the open region ending in the compare the jcc of btype branches on,
+// and returns the host condition it is taken on; or emits it as it is and
+// returns -1.
+static int region_branch(BranchTypes btype) {
+	const RegionCompare how=region_branch_compare(btype);
+	if (how==RC_NONE) {
+		region_flush();
+		return -1;
+	}
+	if (how==RC_OPERANDS) region_add(RK_BRANCH,region.flags.a,region.flags.b);
+	else region_add(RK_BRANCH,region.flags.res);
+	region_flush();
+	return (int)region_host_cond(btype);
 }
 
 // Lifts the instruction in decode.head into the open region, or else emits
 // the region so the instruction's template code can follow it.
 static bool region_take(void) {
+	const DynIrOp &h=decode.head;
+	// the x87 stack flush before the jcc goes ahead of the region's code, which leaves it be
+	if (region_is_jcc(h) && region.nodes+1<REGION_MAX_NODES &&
+	    region_branch_compare((BranchTypes)(h.opcode&0xf))!=RC_NONE) return false;	// see region_branch
 	if (region.nodes+16>REGION_MAX_NODES || region.insns==REGION_MAX_INSNS || region_tail_full() ||
 	    !region_can_lift()) {
 		region_flush();
@@ -360,6 +414,8 @@ static bool region_take(void) {
 
 static void region_flush(void) {}
 static void region_emit_stubs(void) {}
+static int region_branch(BranchTypes) { return -1; }
+static DRC_PTR_SIZE_IM region_create_branch(uint32_t) { return 0; }
 static bool region_take(void) { return false; }
 static Bitu region_size_bound(void) { return 0; }
 

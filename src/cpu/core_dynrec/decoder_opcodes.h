@@ -1412,11 +1412,14 @@ static void dyn_exit_link(int32_t eip_change) {
 
 static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	uint32_t eip_base=decode.code-decode.code_start;
-	dyn_reduce_cycles();
+	const int host_cond=region_branch(btype);
+	dyn_reduce_cycles();	// leaves the host flags
 
 	bool taken_if_zero=false;
 	DRC_PTR_SIZE_IM data;
-	if (dyn_branchflag_from_result(btype,taken_if_zero)) {
+	if (host_cond>=0) {
+		data=region_create_branch((uint32_t)host_cond);
+	} else if (dyn_branchflag_from_result(btype,taken_if_zero)) {
 		data=taken_if_zero ? gen_create_branch_on_zero(FC_RETOP,true)
 		                   : gen_create_branch_on_nonzero(FC_RETOP,true);
 	} else {
