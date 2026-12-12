@@ -1392,6 +1392,32 @@ TEST_F(PagedDynrecTest, IncKeepsCarryOfSbb)
     EXPECT_EQ(reg_ebx & FLAG_CF, FLAG_CF);
 }
 
+/* PF is the parity of the result's low byte. jp and jnp took it from all 32
+   bits, so they disagreed with pushfd, in both cores. */
+TEST_F(PagedDynrecTest, JnpReadsParityOfLowByte)
+{
+    Bits (*const cores[2])(void) = {CPU_Core_Normal_Run, CPU_Core_Dynrec_Run};
+    for (int c = 0; c < 2; c++) {
+        CPU_Core_Dynrec_Cache_Reset();
+        Write(Code, {
+            0xb8, 0x00, 0x00, 0x00, 0xe0, // mov eax,0e0000000h
+            0xb9, 0x00, 0x00, 0x2b, 0x6d, // mov ecx,6d2b0000h
+            0xc1, 0xe8, 0x1a,             // shr eax,26: 38h
+            0x31, 0xc1,                   // xor ecx,eax: 38h, odd; all of ecx even
+            0x7b, 0x03,                   // jnp over the setb
+            0x0f, 0x92, 0xc1,             // setb cl
+            0x7b, 0x01,                   // jnp over the inc
+            0x45,                         // inc ebp
+            0xeb, 0xfe,
+        });
+        reg_ebp = 0;
+        RunFrom(Code, cores[c]);
+
+        EXPECT_EQ(reg_ecx, 0x6d2b0038u) << c;
+        EXPECT_EQ(reg_ebp, 0u) << c;
+    }
+}
+
 TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
 {
     std::mt19937 rng(386);
