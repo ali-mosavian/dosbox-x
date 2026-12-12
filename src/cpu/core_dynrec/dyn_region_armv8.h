@@ -40,7 +40,16 @@ template <typename F> static void region_operands(const RegionNode &n,F f) {
 }
 
 static bool region_has_effect(RegionKind k) {
-	return k==RK_STORE || k==RK_PUT || k==RK_FLAGS || k==RK_BRANCH || k==RK_LOAD;	// a load may fault
+	return k==RK_STORE || k==RK_PUT || k==RK_SETVAR || k==RK_FLAGS || k==RK_BRANCH || k==RK_LOAD;	// a load may fault
+}
+
+static void* region_var(Bitu g) {
+	switch (g) {
+		case REGION_STACK_MASK: return &cpu.stack.mask;
+		case REGION_STACK_NOTMASK: return &cpu.stack.notmask;
+		case REGION_EIP: return &reg_eip;
+		default: return &Segs.phys[g];
+	}
 }
 
 static uint32_t region_host_cond(BranchTypes btype) {
@@ -53,8 +62,9 @@ static uint32_t region_host_cond(BranchTypes btype) {
 // Merges each segment base, and each guest register read no write separates,
 // into its first instance.
 static void region_cse(void) {
-	int16_t seg[8], guest[8];
-	for (Bitu i=0;i<8;i++) seg[i]=guest[i]=REGION_NONE;
+	int16_t seg[REGION_VARS], guest[8];
+	for (Bitu i=0;i<REGION_VARS;i++) seg[i]=REGION_NONE;
+	for (Bitu i=0;i<8;i++) guest[i]=REGION_NONE;
 	int16_t map[REGION_MAX_NODES];
 	for (Bitu i=0;i<region.nodes;i++) {
 		RegionNode &n=region.node[i];
@@ -297,8 +307,10 @@ static void region_emit(void) {
 			if (d!=pinned_guest_reg[n.g]) cache_addd( MOV_REG_LSL_IMM(d, pinned_guest_reg[n.g], 0) );
 			break;
 		case RK_SEGBASE:
-			gen_mov_word_to_reg(d,n.g==REGION_STACK_MASK ? (void*)&cpu.stack.mask :
-			                      n.g==REGION_STACK_NOTMASK ? (void*)&cpu.stack.notmask : (void*)&Segs.phys[n.g],true);
+			gen_mov_word_to_reg(d,region_var(n.g),true);
+			break;
+		case RK_SETVAR:
+			gen_mov_word_from_reg(region_reg(n.a,temp2),region_var(n.g),true);
 			break;
 		case RK_ALU:
 			if (region_is_const(n.b) && (n.op==RA_ADD || n.op==RA_SUB))

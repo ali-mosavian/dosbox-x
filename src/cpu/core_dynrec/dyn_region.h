@@ -30,7 +30,7 @@
 enum RegionKind : uint8_t {
 	RK_CONST,		// imm
 	RK_GUEST,		// guest register g as it is in its host register
-	RK_SEGBASE,		// Segs.phys[g], or for g REGION_STACK_MASK and _NOTMASK cpu.stack.mask and notmask
+	RK_SEGBASE,		// Segs.phys[g], or the cpu variable g names past the segments (REGION_STACK_MASK..)
 	RK_ALU,			// a alu b
 	RK_ALUI,		// a alu imm
 	RK_SHIFTI,		// a shifted by imm (1-31)
@@ -39,6 +39,7 @@ enum RegionKind : uint8_t {
 	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended
 	RK_STORE,		// size bytes of b to linear address a
 	RK_PUT,			// guest register g = a, or its size bytes from bit scale
+	RK_SETVAR,		// the cpu variable g = a; the region's last node when g is REGION_EIP
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
 	RK_BRANCH,		// compares a with b, or with 0 without b, then reduces the cycles and
 					// branches on host condition imm; only the fall-through's flags follow
@@ -66,7 +67,7 @@ struct RegionInsn {
 };
 
 enum { REGION_MAX_NODES=256, REGION_MAX_INSNS=32, REGION_NONE=-1 };
-enum { REGION_STACK_MASK=6, REGION_STACK_NOTMASK=7 };
+enum { REGION_STACK_MASK=6, REGION_STACK_NOTMASK=7, REGION_EIP=8, REGION_VARS=9 };
 
 static struct {
 	RegionNode node[REGION_MAX_NODES];
@@ -144,6 +145,11 @@ static int16_t region_segbase(Bitu seg) {
 	const int16_t n=region_add(RK_SEGBASE);
 	region.node[n].g=(uint8_t)seg;
 	return n;
+}
+
+static void region_setvar(Bitu g,int16_t v) {
+	const int16_t n=region_add(RK_SETVAR,v);
+	region.node[n].g=(uint8_t)g;
 }
 
 // The linear address of the current modrm's memory operand, for 32-bit
@@ -294,11 +300,15 @@ static bool region_can_lift(void) {
 }
 
 // Lifts the instruction region_can_lift accepted.
-static void region_lift(void) {
-	if (region.insns==REGION_MAX_INSNS) IllegalOptionDynrec("region_lift");
+static void region_begin_insn(void) {
+	if (region.insns==REGION_MAX_INSNS) IllegalOptionDynrec("region_begin_insn");
 	region.insn[region.insns].op_start=decode.op_start;
 	region.insn[region.insns].cycles=decode.cycles;
 	region.insns++;
+}
+
+static void region_lift(void) {
+	region_begin_insn();
 	const Bitu o=decode.head.opcode;
 	if (decode.head.has_modrm) dyn_get_modrm();
 	const Bitu reg=decode.modrm.reg;
@@ -521,6 +531,47 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site) {
 	return true;
 }
 
+static bool region_has_room(void) {
+	return region.nodes+16<=REGION_MAX_NODES && region.insns<REGION_MAX_INSNS && !region_tail_full();
+}
+
+// Whether a near call or ret in decode.head can end the region, see
+// region_call_near. Like a jcc's, its x87 stack flush goes ahead of the region.
+static bool region_takes_call(void) {
+	const DynIrOp &h=decode.head;
+	return (h.opcode==0xe8 || h.opcode==0xc2 || h.opcode==0xc3) && h.big_op && cpu.code.big && region_has_room();
+}
+
+// Emits the open region ending in a near call to eip end+imm, end being the
+// offset of the next instruction, or else emits it as it is and returns false.
+static bool region_call_near(uint32_t end,uint32_t imm) {
+	if (!region_takes_call()) {
+		region_flush();
+		return false;
+	}
+	region_begin_insn();
+	const int16_t eip=region_segbase(REGION_EIP);
+	region_push(region_alu(RA_ADD,eip,region_const(end)));
+	region_setvar(REGION_EIP,region_alu(RA_ADD,eip,region_const(end+imm)));
+	region_flush();
+	return true;
+}
+
+// The same for a near ret that frees bytes of arguments.
+static bool region_ret_near(Bitu bytes) {
+	if (!region_takes_call()) {
+		region_flush();
+		return false;
+	}
+	region_begin_insn();
+	const RegionStack s=region_stack_move((int32_t)(4+bytes));
+	const int16_t to=region_load(s.addr,4);
+	region_put(DRC_REG_ESP,s.esp);
+	region_setvar(REGION_EIP,to);
+	region_flush();
+	return true;
+}
+
 // Lifts the instruction in decode.head into the open region, or else emits
 // the region so the instruction's template code can follow it.
 static bool region_take(void) {
@@ -528,8 +579,8 @@ static bool region_take(void) {
 	// the x87 stack flush before the jcc goes ahead of the region's code, which leaves it be
 	if (region_is_jcc(h) && region.nodes+2<REGION_MAX_NODES &&
 	    region_branch_compare((BranchTypes)(h.opcode&0xf))!=RC_NONE) return false;	// see region_branch
-	if (region.nodes+16>REGION_MAX_NODES || region.insns==REGION_MAX_INSNS || region_tail_full() ||
-	    !region_can_lift()) {
+	if (region_takes_call()) return false;
+	if (!region_has_room() || !region_can_lift()) {
 		region_flush();
 		return false;
 	}
@@ -544,6 +595,8 @@ static bool region_take(void) {
 static void region_flush(void) {}
 static void region_emit_stubs(void) {}
 static bool region_branch(BranchTypes,DRC_PTR_SIZE_IM &) { return false; }
+static bool region_call_near(uint32_t,uint32_t) { return false; }
+static bool region_ret_near(Bitu) { return false; }
 static bool region_take(void) { return false; }
 static Bitu region_size_bound(void) { return 0; }
 

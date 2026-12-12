@@ -1500,8 +1500,16 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
                 default: code.insert(code.end(), {uint8_t(0xb0 + pick(8)), uint8_t(rng())}); break;
                 }
                 break;
-            case 17: // push, pop
-                switch (pick(4)) {
+            case 17: // push, pop; call +0, and ret to the next instruction
+                switch (pick(6)) {
+                case 4: code.push_back(0xe8); imm32(0); break;
+                case 5: {
+                    const bool imm = pick(2) != 0;
+                    code.push_back(0x68); imm32(Code + uint32_t(code.size()) + 4 + (imm ? 3 : 1));
+                    if (imm) code.insert(code.end(), {0xc2, 0x08, 0x00}); // and drops 8 bytes
+                    else code.push_back(0xc3);
+                    break;
+                }
                 case 0: code.push_back(uint8_t(0x50 + src())); break;
                 case 1: code.push_back(0x68); imm32(rand32()); break;
                 case 2: code.insert(code.end(), {0x6a, uint8_t(rng())}); break;
@@ -1588,10 +1596,10 @@ TEST_F(PagedDynrecTest, FaultInRegionKeepsEarlierInstructions)
     }
 }
 
-/* A push whose write faults leaves ESP as it was. The region moved ESP
-   before the write, so the fault frame held ESP 4 low and Quake quit at
-   start. Runs at ring 3, so the frame goes to the ring 0 stack. */
-TEST_F(PagedDynrecTest, FaultingPushInRegionKeepsEsp)
+/* A push, call or ret whose stack access faults leaves ESP as it was. The
+   region moved ESP before the write, so the fault frame held ESP 4 low and
+   Quake quit at start. Runs at ring 3, so the frame goes to the ring 0 stack. */
+TEST_F(PagedDynrecTest, FaultingStackOpInRegionKeepsEsp)
 {
     const PhysPt tss = 0x14000;
     const uint32_t user[] = {0x0000ffff, 0x00cffa00, 0x0000ffff, 0x00cff200, // ring 3 code and data
@@ -1606,20 +1614,34 @@ TEST_F(PagedDynrecTest, FaultingPushInRegionKeepsEsp)
     for (PhysPt page = 0; page < 0x400000; page += 4096)
         if (page != Missing) phys_writed(PageTable + (page >> 12) * 4, page | 7);
     PAGING_ClearTLB();
-    cpu.cpl = 3;
-    Segs.val[cs] = 0x1b;
-    ASSERT_FALSE(CPU_SetSegGeneral(ss, 0x23));
-    ASSERT_FALSE(CPU_SetSegGeneral(ds, 0x23));
-    Write(Code, {0xb8, 0x01, 0x00, 0x00, 0x00, 0x53, 0xeb, 0xfe}); // mov eax,1; push ebx; jmp $
-    Write(Handler, {0x8b, 0x54, 0x24, 0x10, 0xeb, 0xfe});         // mov edx,[esp+16]: the esp pushed
-    reg_esp = Missing + 4;
+    // mov edx,[esp+16]; mov esi,[esp+4]: the esp and eip pushed
+    Write(Handler, {0x8b, 0x54, 0x24, 0x10, 0x8b, 0x74, 0x24, 0x04, 0xeb, 0xfe});
+    const struct { std::vector<uint8_t> op; uint32_t esp; } cases[] = {
+        {{0x53}, Missing + 4},                         // push ebx
+        {{0xe8, 0x00, 0x00, 0x00, 0x00}, Missing + 4}, // call +0
+        {{0xc3}, Missing},                             // ret
+    };
+    for (const auto& c : cases) {
+        CPU_Core_Dynrec_Cache_Reset();
+        cpu.cpl = 3;
+        Segs.val[cs] = 0x1b;
+        ASSERT_FALSE(CPU_SetSegGeneral(ss, 0x23));
+        ASSERT_FALSE(CPU_SetSegGeneral(ds, 0x23));
+        std::vector<uint8_t> code = {0xb8, 0x01, 0x00, 0x00, 0x00}; // mov eax,1
+        code.insert(code.end(), c.op.begin(), c.op.end());
+        code.insert(code.end(), {0xeb, 0xfe});
+        Write(Code, code);
+        reg_eax = 0;
+        reg_esp = c.esp;
 
-    RunFrom(Code);
+        RunFrom(Code);
 
-    EXPECT_EQ(reg_eip, Handler + 4);
-    EXPECT_EQ(paging.cr2, Missing);
-    EXPECT_EQ(reg_eax, 1u);
-    EXPECT_EQ(reg_edx, Missing + 4);
+        EXPECT_EQ(reg_eip, Handler + 8) << int(c.op[0]);
+        EXPECT_EQ(paging.cr2, Missing) << int(c.op[0]);
+        EXPECT_EQ(reg_eax, 1u) << int(c.op[0]);
+        EXPECT_EQ(reg_edx, c.esp) << int(c.op[0]);
+        EXPECT_EQ(reg_esi, Code + 5) << int(c.op[0]);
+    }
 }
 
 /* A guarded helper that faulted part way through (pushad here) left ESP

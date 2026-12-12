@@ -1501,16 +1501,19 @@ static void dyn_loop(LoopTypes type) {
 
 
 static void dyn_ret_near(uint16_t bytes) {
+	const bool lifted=region_ret_near(bytes);
 	dyn_reduce_cycles();
 
-	if (decode.big_op) dyn_pop_dword_call();
-	else {
-		dyn_pop_word_call();
-		gen_extend_word(false,FC_RETOP);
-	}
-	gen_mov_word_from_reg(FC_RETOP,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),true);
+	if (!lifted) {
+		if (decode.big_op) dyn_pop_dword_call();
+		else {
+			dyn_pop_word_call();
+			gen_extend_word(false,FC_RETOP);
+		}
+		gen_mov_word_from_reg(FC_RETOP,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),true);
 
-	if (bytes) gen_add_direct_word(&reg_esp,bytes,true);
+		if (bytes) gen_add_direct_word(&reg_esp,bytes,true);
+	}
 	dyn_return_via_lookup();
 	dyn_closeblock();
 }
@@ -1519,12 +1522,14 @@ static void dyn_call_near_imm(void) {
 	int32_t imm;
 	if (decode.big_op) imm=(int32_t)decode_fetchd();
 	else imm=(int16_t)decode_fetchw();
-	dyn_set_eip_end(FC_OP1);
-	if (decode.big_op) dyn_push_dword_call();
-	else dyn_push_word_call();
+	if (!region_call_near((uint32_t)(decode.code-decode.code_start),(uint32_t)imm)) {
+		dyn_set_eip_end(FC_OP1);
+		if (decode.big_op) dyn_push_dword_call();
+		else dyn_push_word_call();
 
-	dyn_set_eip_end(FC_OP1,imm);
-	gen_mov_word_from_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
+		dyn_set_eip_end(FC_OP1,imm);
+		gen_mov_word_from_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
+	}
 
 	dyn_reduce_cycles();
 	dyn_jmp_link(0);
