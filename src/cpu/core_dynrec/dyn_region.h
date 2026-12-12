@@ -225,6 +225,21 @@ static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b
 	return res;
 }
 
+// inc and dec set the flags add and sub of 1 do, but keep CF: they are
+// lifted when CF or all the others are dead.
+static bool region_inc_dec_lifts(void) {
+	const uint8_t live=decode.flags_live & FLG_ALL;
+	return !(live & FLG_CF) || !(live & ~FLG_CF);
+}
+
+static int16_t region_inc_dec(int16_t a,bool dec) {
+	if (decode.flags_live & (FLG_ALL & ~FLG_CF))	// CF is dead
+		return region_flags_op(dec ? RA_SUB : RA_ADD,dec ? t_SUBd : t_ADDd,a,region_const(1));
+	const int16_t n=region_add(RK_ALUI,a,REGION_NONE,1);
+	region.node[n].op=dec ? RA_SUB : RA_ADD;
+	return n;
+}
+
 static const Bitu region_alu_flags[8]={t_ADDd,t_ORd,0,0,t_ANDd,t_SUBd,t_XORd,t_CMPd};
 static const RegionAlu region_alu_op[8]={RA_ADD,RA_OR,RA_ADD,RA_SUB,RA_AND,RA_SUB,RA_XOR,RA_SUB};
 
@@ -313,14 +328,14 @@ static bool region_can_lift(void) {
 			// shl, shr, sar of a register whose flags nothing reads
 			return mod==3 && (which==4 || which==5 || which==7) && !(decode.flags_live & FLG_ALL);
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: return true;
+		case 0xff: return which<=1 && region_inc_dec_lifts();
 	}
 	if (o>=0xb8 && o<=0xbf) return true;
 	if (o>=0x50 && o<=0x5f) return true;	// push, pop
-	if (o>=0x40 && o<=0x4f) return !(decode.flags_live & (FLG_ALL & ~FLG_CF));	// inc, dec
+	if (o>=0x40 && o<=0x4f) return region_inc_dec_lifts();
 	return false;
 }
 
-// Lifts the instruction region_can_lift accepted.
 static void region_begin_insn(void) {
 	if (region.insns==REGION_MAX_INSNS) IllegalOptionDynrec("region_begin_insn");
 	region.insn[region.insns].op_start=decode.op_start;
@@ -328,6 +343,7 @@ static void region_begin_insn(void) {
 	region.insns++;
 }
 
+// Lifts the instruction region_can_lift accepted.
 static void region_lift(void) {
 	region_begin_insn();
 	const Bitu o=decode.head.opcode;
@@ -352,10 +368,8 @@ static void region_lift(void) {
 				return;
 		}
 	}
-	if (o>=0x40 && o<=0x4f) {	// inc, dec with dead flags; CF stays the record's
-		const int16_t n=region_add(RK_ALUI,region_guest(o&7),REGION_NONE,1);
-		region.node[n].op=o<0x48 ? RA_ADD : RA_SUB;
-		region_put(o&7,n);
+	if (o>=0x40 && o<=0x4f) {
+		region_put(o&7,region_inc_dec(region_guest(o&7),o>=0x48));
 		return;
 	}
 	if (o>=0xb8 && o<=0xbf) {
@@ -407,6 +421,11 @@ static void region_lift(void) {
 		case 0x68:
 			region_push(region_imm(4));
 			return;
+		case 0xff: {
+			const RegionRm rm=region_rm();
+			region_rm_write(rm,region_inc_dec(rm.value,reg==1));
+			return;
+		}
 		case 0x6a:
 			region_push(region_imm(1,true));
 			return;

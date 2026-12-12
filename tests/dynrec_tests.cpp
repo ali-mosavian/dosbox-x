@@ -1462,10 +1462,11 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
             default: code.insert(code.end(), {uint8_t(0x44 | reg << 3), 0xb7, at}); break;   // [edi+esi*4+disp8]
             }
         };
-        const auto rand32 = [&]() { return pick(2) ? uint32_t(rng()) : uint32_t(pick(5)) - 2; };
+        // random, small, or where signed overflow happens
+        const auto rand32 = [&]() { return pick(2) ? uint32_t(rng()) : pick(2) ? uint32_t(pick(5)) - 2 : 0x7ffffffeu + pick(4); };
         for (int n = 0; n < 30; n++) {
             const uint8_t d = dst[pick(5)];
-            switch (pick(19)) {
+            switch (pick(20)) {
             case 0: case 1: { // alu r/m,r and r,r/m: add or adc sbb and sub xor cmp
                 const uint8_t op = uint8_t(pick(8) << 3), mem = uint8_t(pick(2));
                 if (pick(2)) { code.push_back(uint8_t(op | 1)); rm(src(), mem, d); }
@@ -1536,6 +1537,10 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
                 case 2: code.insert(code.end(), {0x6a, uint8_t(rng())}); break;
                 default: code.push_back(uint8_t(0x58 + d)); break;
                 }
+                break;
+            case 18: // inc, dec r/m32, then often a jcc
+                code.push_back(0xff); rm(uint8_t(pick(2)), pick(2), d);
+                if (pick(2)) code.insert(code.end(), {uint8_t(0x70 + pick(16)), 0x01, 0x90});
                 break;
             case 16: // mov al/eax,[moffs] and back
                 code.push_back(uint8_t(0xa0 + pick(4)));
