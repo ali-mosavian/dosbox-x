@@ -47,7 +47,7 @@ enum RegionKind : uint8_t {
 	RK_NOP			// a node taken out
 };
 
-enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR };
+enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR, RA_BELOW };	// below: a < b unsigned, 0 or 1
 enum RegionShift : uint8_t { RS_SHL, RS_SHR, RS_SAR };
 
 struct RegionNode {
@@ -243,9 +243,38 @@ static int16_t region_inc_dec(int16_t a,bool dec) {
 static const Bitu region_alu_flags[8]={t_ADDd,t_ORd,0,0,t_ANDd,t_SUBd,t_XORd,t_CMPd};
 static const RegionAlu region_alu_op[8]={RA_ADD,RA_OR,RA_ADD,RA_SUB,RA_AND,RA_SUB,RA_XOR,RA_SUB};
 
-// a = a alu b for ALU instruction which (0-7, not adc or sbb), writing back
-// through put unless it is cmp.
+// CF as the region's last flags op left it, when its type gives it.
+static bool region_carry_known(void) {
+	if (!region.flags.after) return false;
+	switch (region.flags.type) {
+		case t_ADDd: case t_SUBd: case t_CMPd: case t_ANDd: case t_ORd: case t_XORd: case t_TESTd: return true;
+		default: return false;
+	}
+}
+
+static int16_t region_carry(void) {
+	switch (region.flags.type) {
+		case t_ADDd: return region_alu(RA_BELOW,region.flags.res,region.flags.a);
+		case t_SUBd: case t_CMPd: return region_alu(RA_BELOW,region.flags.a,region.flags.b);
+		default: return region_const(0);
+	}
+}
+
+// adc and sbb whose own flags are dead, from a carry region_carry_known gives.
+static bool region_adc_lifts(void) {
+	return !(decode.flags_live & FLG_ALL) && region_carry_known();
+}
+
+// a = a alu b for ALU instruction which (0-7), writing back through put
+// unless it is cmp.
 template <typename Put> static void region_alu_insn(Bitu which,int16_t a,int16_t b,Put put) {
+	if (which==2 || which==3) {	// adc, sbb, see region_adc_lifts
+		InvalidateFlags();
+		const RegionAlu alu=region_alu_op[which];
+		put(region_alu(alu,region_alu(alu,a,b),region_carry()));
+		region.flags.after=0;
+		return;
+	}
 	const int16_t res=region_flags_op(region_alu_op[which],region_alu_flags[which],a,b);
 	if (which!=7) put(res);
 }
@@ -317,9 +346,9 @@ static bool region_can_lift(void) {
 	}
 	if (o>=0xb0 && o<=0xb7) return true;
 	if (!h.big_op) return false;
-	if (o<0x40 && (o&7)<6) return (o&1) && (o>>3)!=2 && (o>>3)!=3;	// 32-bit forms, not adc or sbb
+	if (o<0x40 && (o&7)<6) return (o&1) && (((o>>3)!=2 && (o>>3)!=3) || region_adc_lifts());	// 32-bit forms
 	switch (o) {
-		case 0x81: case 0x83: return which!=2 && which!=3;
+		case 0x81: case 0x83: return (which!=2 && which!=3) || region_adc_lifts();
 		case 0x85: case 0x89: case 0x8b: case 0x90: case 0xa1: case 0xa3: case 0xa9: return true;
 		case 0x68: case 0x6a: return true;
 		case 0x8d: return mod!=3;

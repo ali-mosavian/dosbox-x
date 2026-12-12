@@ -321,7 +321,10 @@ static void region_emit(void) {
 			gen_mov_word_from_reg(region_reg(n.a,temp2),region_var(n.g),true);
 			break;
 		case RK_ALU:
-			if (region_is_const(n.b) && (n.op==RA_ADD || n.op==RA_SUB))
+			if (n.op==RA_BELOW) {
+				cache_addd( 0x6b00001f + (region_reg(n.b,temp3) << 16) + (region_reg(n.a,temp2) << 5) );	// cmp a, b
+				cache_addd( 0x1a9f27e0 + d );	// cset d, lo
+			} else if (region_is_const(n.b) && (n.op==RA_ADD || n.op==RA_SUB))
 				region_add_imm(d,region_alloc.home[n.a],n.op==RA_ADD ? region.node[n.b].imm : (uint32_t)-region.node[n.b].imm);
 			else cache_addd( region_alu_code(n.op,d,region_reg(n.a,temp2),region_reg(n.b,temp3)) );
 			break;
