@@ -518,6 +518,14 @@ static bool gen_mov_memval_to_reg(HostReg dest_reg, void *data, Bitu size) {
 
 // helper function - move a 64bit constant value into dest_reg
 static void gen_mov_qword_to_reg_imm(HostReg dest_reg,uint64_t imm) {
+	// three or more moves: an address within 4 GiB of the code is adrp and add
+	const Bitu moves = ((imm & 0xffff) != 0) + (((imm >> 16) & 0xffff) != 0) + (((imm >> 32) & 0xffff) != 0) + ((imm >> 48) != 0);
+	const int64_t pages = (int64_t)(imm >> 12) - (int64_t)((uint64_t)cache_rwtox(cache.pos) >> 12);
+	if (moves > 2 && pages >= -(1 << 20) && pages < (1 << 20)) {
+		cache_addd( 0x90000000 + (((uint32_t)pages & 3) << 29) + ((((uint32_t)pages >> 2) & 0x7ffff) << 5) + dest_reg ); // adrp dest_reg, imm
+		if (imm & 0xfff) cache_addd( 0x91000000 + dest_reg + (dest_reg << 5) + ((imm & 0xfff) << 10) );  // add dest_reg, dest_reg, #(imm & 0xfff)
+		return;
+	}
 	bool isfirst = true;
 
 	if ( (imm & 0xffff) != 0 ) {
