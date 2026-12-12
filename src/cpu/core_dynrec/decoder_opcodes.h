@@ -1001,6 +1001,7 @@ static void dyn_grp3_eb(void) {
 	}
 	switch (decode.modrm.reg) {
 	case 0x0:	// test eb,ib
+	case 0x1:	// its undocumented alias
 		gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,decode_fetchb());
 		dyn_dop_byte_gencall(DOP_TEST);
 		return;
@@ -1045,6 +1046,7 @@ static void dyn_grp3_ev(void) {
 	}
 	switch (decode.modrm.reg) {
 	case 0x0:	// test ev,iv
+	case 0x1:	// its undocumented alias
 		if (decode.big_op) gen_mov_dword_to_reg_imm(FC_OP2,decode_fetchd());
 		else gen_mov_word_to_reg_imm(FC_OP2,decode_fetchw());
 		dyn_dop_word_gencall(DOP_TEST,decode.big_op);

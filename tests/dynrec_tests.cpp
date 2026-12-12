@@ -680,6 +680,21 @@ TEST_F(DynrecTest, ScanSplitsCodeAsTranslatorDoes)
     EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches() - before, 0u);
 }
 
+/* F6 /1 and F7 /1, undocumented aliases of test, take an immediate. The
+   translator skipped it and ran it as code, which swallowed the mov after. */
+TEST_F(DynrecTest, TestAliasTakesItsImmediate)
+{
+    Run({
+        0xf6, 0xc8, 0x01,                         // test al,1 (/1)
+        0xb4, 0x07,                               // mov ah,7
+        0x66, 0xf7, 0xc9, 0x01, 0x00, 0x00, 0x00, // test ecx,1 (/1)
+        0xb7, 0x08,                               // mov bh,8
+    });
+
+    EXPECT_EQ(reg_ah, 7);
+    EXPECT_EQ(reg_bh, 8);
+}
+
 /* 32-bit imul multiplies in generated code and calls C only for flags a
    later instruction reads: jo after an overflowing imul, and the one-operand
    form's EDX, which the call's 32-bit return value must not clobber. */
