@@ -1464,9 +1464,10 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
         };
         // random, small, or where signed overflow happens
         const auto rand32 = [&]() { return pick(2) ? uint32_t(rng()) : pick(2) ? uint32_t(pick(5)) - 2 : 0x7ffffffeu + pick(4); };
+        bool af_undefined = false; // after shld and shrd, which both cores leave as last filled
         for (int n = 0; n < 30; n++) {
             const uint8_t d = dst[pick(5)];
-            switch (pick(20)) {
+            switch (pick(21)) {
             case 0: case 1: { // alu r/m,r and r,r/m: add or adc sbb and sub xor cmp
                 const uint8_t op = uint8_t(pick(8) << 3), mem = uint8_t(pick(2));
                 if (pick(2)) { code.push_back(uint8_t(op | 1)); rm(src(), mem, d); }
@@ -1538,6 +1539,13 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
                 default: code.push_back(uint8_t(0x58 + d)); break;
                 }
                 break;
+            case 19: // rol, ror, shld, shrd by an immediate
+                if (pick(2)) code.insert(code.end(), {0xc1, uint8_t(0xc0 | pick(2) << 3 | d), uint8_t(pick(40))});
+                else {
+                    code.insert(code.end(), {0x0f, uint8_t(pick(2) ? 0xa4 : 0xac), uint8_t(0xc0 | src() << 3 | d), uint8_t(pick(40))});
+                    af_undefined = true;
+                }
+                break;
             case 18: // inc, dec r/m32, then often a jcc
                 code.push_back(0xff); rm(uint8_t(pick(2)), pick(2), d);
                 if (pick(2)) code.insert(code.end(), {uint8_t(0x70 + pick(16)), 0x01, 0x90});
@@ -1585,7 +1593,8 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
         for (uint8_t byte : code) bytes << std::hex << unsigned(byte) << ' ';
         SCOPED_TRACE(testing::Message() << "round " << round << ": " << bytes);
         for (unsigned k = 0; k < 8; k++) ASSERT_EQ(got[1].regs[k], got[0].regs[k]) << "reg " << k;
-        ASSERT_EQ(got[1].flags, got[0].flags);
+        const uint32_t flags_mask = af_undefined ? ~uint32_t(FLAG_AF) : ~0u;
+        ASSERT_EQ(got[1].flags & flags_mask, got[0].flags & flags_mask);
         ASSERT_EQ(0, memcmp(got[1].mem, got[0].mem, 64));
     }
 }

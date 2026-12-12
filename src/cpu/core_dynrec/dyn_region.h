@@ -35,6 +35,7 @@ enum RegionKind : uint8_t {
 	RK_ALU,			// a alu b
 	RK_ALUI,		// a alu imm
 	RK_SHIFTI,		// a shifted by imm (1-31)
+	RK_EXTR,		// the low half of a:b shifted right by imm (1-31): rotates, shld, shrd
 	RK_LEA,			// a + (b << scale) + imm; a, b or both may be absent
 	RK_EXT,			// size bytes of a from bit scale, zero- or sign-extended
 	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended
@@ -354,8 +355,9 @@ static bool region_can_lift(void) {
 		case 0x8d: return mod!=3;
 		case 0xc7: return which==0;
 		case 0xc1:
-			// shl, shr, sar of a register whose flags nothing reads
-			return mod==3 && (which==4 || which==5 || which==7) && !(decode.flags_live & FLG_ALL);
+			// rol, ror, shl, shr, sar of a register whose flags nothing reads
+			return mod==3 && which!=2 && which!=3 && which!=6 && !(decode.flags_live & FLG_ALL);
+		case 0x0fa4: case 0x0fac: return mod==3 && !(decode.flags_live & FLG_ALL);	// shld, shrd
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: return true;
 		case 0xff: return which<=1 && region_inc_dec_lifts();
 	}
@@ -504,13 +506,27 @@ static void region_lift(void) {
 			}
 			return;
 		}
-		case 0xc1: {	// shl, shr, sar r32,imm8 with dead flags
+		case 0xc1: {	// rol, ror, shl, shr, sar r32,imm8 with dead flags
 			const uint8_t count=decode_fetchb()&0x1f;
 			if (!count) return;
 			InvalidateFlags();
-			const int16_t n=region_add(RK_SHIFTI,region_guest(decode.modrm.rm),REGION_NONE,count);
-			region.node[n].op=reg==4 ? RS_SHL : reg==5 ? RS_SHR : RS_SAR;
+			const int16_t r=region_guest(decode.modrm.rm);
+			int16_t n;
+			if (reg<=1) n=region_add(RK_EXTR,r,r,reg ? count : 32-count);
+			else {
+				n=region_add(RK_SHIFTI,r,REGION_NONE,count);
+				region.node[n].op=reg==4 ? RS_SHL : reg==5 ? RS_SHR : RS_SAR;
+			}
 			region_put(decode.modrm.rm,n);
+			return;
+		}
+		case 0x0fa4: case 0x0fac: {	// shld, shrd r32,r32,imm8 with dead flags
+			const uint8_t count=decode_fetchb()&0x1f;
+			if (!count) return;
+			InvalidateFlags();
+			const int16_t dst=region_guest(decode.modrm.rm), src=region_guest(reg);
+			region_put(decode.modrm.rm,o==0x0fa4 ? region_add(RK_EXTR,dst,src,32-count)
+			                                     : region_add(RK_EXTR,src,dst,count));
 			return;
 		}
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: {

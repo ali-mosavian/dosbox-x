@@ -331,6 +331,9 @@ static void region_emit(void) {
 		case RK_ALUI:
 			region_add_imm(d,region_alloc.home[n.a],n.op==RA_ADD ? n.imm : (uint32_t)-n.imm);
 			break;
+		case RK_EXTR:
+			cache_addd( 0x13800000 + (region_reg(n.b,temp3) << 16) + (n.imm << 10) + (region_reg(n.a,temp2) << 5) + d );	// extr d, a, b, #imm
+			break;
 		case RK_SHIFTI: {
 			const HostReg a=region_alloc.home[n.a];
 			const Bitu s=n.imm;
