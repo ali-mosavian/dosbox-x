@@ -713,6 +713,26 @@ TEST_F(DynrecTest, StoreAfterBlockRetranslatesItsFlags)
     EXPECT_EQ(CPU_Core_Dynrec_IrMismatches(), 0u);
 }
 
+/* Code rewritten often runs an instruction at a time on the normal core, and
+   the dynrec went on doing so past the end of its cycles: a loop there never
+   returned to the scheduler, and "jmp $" hung the emulator. */
+TEST_F(DynrecTest, RewrittenCodeReturnsWhenCyclesRunOut)
+{
+    std::vector<uint8_t> code = {0xe2, 0xfe}; // loop $
+    for (int pass = 0; pass < 6; pass++) {
+        code[0] = pass & 1 ? 0xe1 : 0xe2;     // loope $, then loop $ again
+        reg_ecx = 1;
+        Run(code);
+    }
+
+    reg_eip = CODE_OFF;
+    reg_ecx = 1000;
+    CPU_Cycles = 10;
+    CPU_Core_Dynrec_Run();
+
+    EXPECT_GT(reg_cx, 900u);
+}
+
 /* The instruction list splits random code into the instructions the
    translator decodes, in 16- and 32-bit code: a list that splits it otherwise
    gives liveness to the wrong instructions. */
