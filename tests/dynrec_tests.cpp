@@ -22,6 +22,7 @@
 
 #if C_DYNREC
 
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -61,6 +62,9 @@ protected:
         saved_stack_notmask = cpu.stack.notmask;
         for (unsigned i = 0; i < 256; i++) saved_ivt[i] = mem_readd(i * 4);
         CPU_Core_Dynrec_Cache_Init(true);
+        // code pages count the stores to their code across tests: enough of
+        // them hand it to the normal core
+        CPU_Core_Dynrec_Cache_Reset();
     }
 
     void TearDown() override
@@ -268,7 +272,6 @@ TEST_F(DynrecTest, FpuBlockFollowsMasksChangedOutsideIt)
    exceptions after it. */
 TEST_F(DynrecTest, MaskedFpuBlockChecksMasksOnce)
 {
-    CPU_Core_Dynrec_Cache_Reset();
     FPU_FINIT();
     std::vector<uint8_t> code = {0xd9, 0xe8, 0xd9, 0xe8}; // fld1; fld1
     for (int i = 0; i < 20; i++) code.insert(code.end(), {0xd8, 0xc1}); // fadd st,st1
@@ -277,6 +280,186 @@ TEST_F(DynrecTest, MaskedFpuBlockChecksMasksOnce)
 
     EXPECT_EQ(reg_eip, End(code));
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(20 * 4 * 24 + 1024));
+}
+
+/* A masked block keeps the x87 stack in host registers: memory must have it
+   where the block ends. */
+TEST_F(DynrecTest, X87StackReachesMemoryAtBlockEnd)
+{
+    FPU_FINIT();
+    Run({
+        0xd9, 0xee, // fldz
+        0xd9, 0xe8, // fld1
+        0xd9, 0xc9, // fxch    0, 1
+        0xd9, 0xe8, // fld1
+        0xde, 0xc1, // faddp   1, 1
+    });
+
+    ASSERT_EQ(fpu.sw.top, 6u);
+    EXPECT_EQ(fpu.regs[6].v, 1.0);
+    EXPECT_EQ(fpu.regs[7].v, 1.0);
+    EXPECT_TRUE(fpu.regvalid[6] && fpu.regvalid[7]);
+    EXPECT_FALSE(fpu.regvalid[5]);
+}
+
+/* An x87 op translated to a C helper reads the stack from memory, so memory
+   must have it first. */
+TEST_F(DynrecTest, X87StackReachesMemoryBeforeHelperOp)
+{
+    FPU_FINIT();
+    Run({
+        0xd9, 0xe8,             // fld1
+        0xd9, 0xe8,             // fld1
+        0xde, 0xc1,             // faddp      2
+        0xd9, 0xfa,             // fsqrt      in C
+        0xd9, 0xe8,             // fld1
+        0xde, 0xc1,             // faddp
+        0xd9, 0x1e, 0x00, 0x00, // fstp dword [0]
+    });
+
+    uint32_t f = mem_readd(DATA);
+    float v;
+    memcpy(&v, &f, 4);
+    EXPECT_FLOAT_EQ(v, 2.41421356f);
+    EXPECT_EQ(fpu.sw.top, 0u);
+}
+
+/* Register-to-register x87 arithmetic is one host instruction once the
+   stack is in host registers. */
+TEST_F(DynrecTest, X87StackOpsAreOneInstruction)
+{
+    FPU_FINIT();
+    std::vector<uint8_t> code = {0xd9, 0xe8, 0xd9, 0xe8}; // fld1; fld1
+    for (int i = 0; i < 20; i++) code.insert(code.end(), {0xd8, 0xc1}); // fadd st,st1
+    Run(code);
+    const Bitu twenty = CPU_Core_Dynrec_LargestBlock();
+    EXPECT_EQ(fpu.regs[fpu.sw.top].v, 21.0);
+
+    CPU_Core_Dynrec_Cache_Reset();
+    code.resize(4 + 2 * 10);
+    Run(code);
+    const Bitu ten = CPU_Core_Dynrec_LargestBlock();
+
+    EXPECT_LE(twenty - ten, Bitu(10 * 4));
+}
+
+/* The x87 state a random sequence of the ops the dynrec keeps in host
+   registers leaves, with integer ops, block ends and C-helper x87 ops
+   between them, is the normal core's. */
+TEST_F(DynrecTest, X87SequencesMatchNormalCore)
+{
+    std::mt19937 rng(87);
+    const auto pick = [&rng](unsigned n) { return unsigned(rng() % n); };
+    const uint32_t data[] = {0x40400000, 0xbf000000, 0x501502f9, 7, 0xfffffffd, 0x9999999a, 0x3fb99999};
+    // m32 float, m32 float, m32 float, m32 int, m32 int, m64 (0.1) at 0x14
+    const uint8_t m32f[] = {0x00, 0x04, 0x08}, m32i[] = {0x0c, 0x10};
+
+    for (int round = 0; round < 400; round++) {
+        std::vector<uint8_t> code;
+        unsigned depth = 0;
+        for (int n = 0; n < 24; n++) {
+            const uint8_t i = uint8_t(depth ? pick(depth) : 0);
+            const auto mem = [&code](uint8_t op, uint8_t reg, uint8_t at) {
+                code.insert(code.end(), {op, uint8_t(0x06 | reg << 3), at, 0x00});
+            };
+            switch (depth < 2 ? pick(3) : depth == 8 ? 3 + pick(9) : pick(12)) {
+            case 0: code.insert(code.end(), {0xd9, uint8_t(pick(2) ? 0xe8 : 0xee)}); depth++; break; // fld1, fldz
+            case 1:
+                switch (pick(4)) {
+                case 0: mem(0xd9, 0, m32f[pick(3)]); break;   // fld m32
+                case 1: mem(0xdb, 0, m32i[pick(2)]); break;   // fild m32
+                case 2: mem(0xdf, 0, 0x0c); break;            // fild m16
+                default: mem(0xdd, 0, 0x14); break;           // fld m64
+                }
+                depth++;
+                break;
+            case 2:
+                if (!depth) { code.insert(code.end(), {0xd9, 0xe8}); depth++; break; }
+                code.insert(code.end(), {0xd9, uint8_t(0xc0 + i)}); depth++; break;  // fld st(i)
+            case 3: {  // op st,st(i); fcomp pops
+                const uint8_t op = uint8_t(pick(8));
+                code.insert(code.end(), {0xd8, uint8_t(0xc0 | (op << 3) | i)});
+                depth -= op == 3;
+                break;
+            }
+            case 4: code.insert(code.end(), {0xdc, uint8_t(0xc0 | ((pick(2) ? pick(2) : 4 + pick(4)) << 3) | i)}); break;
+            case 5:  // op st(i),st and pop; fcompp
+                if (pick(4)) code.insert(code.end(), {0xde, uint8_t(0xc0 | ((pick(2) ? pick(2) : 4 + pick(4)) << 3) | i)});
+                else { code.insert(code.end(), {0xde, 0xd9}); depth--; }
+                depth--;
+                break;
+            case 6: code.insert(code.end(), {0xd9, uint8_t(0xc8 + i)}); break;                         // fxch
+            case 7: code.insert(code.end(), {0xdd, uint8_t((pick(2) ? 0xd0 : 0xd8) + i)}); depth -= code.back() >= 0xd8; break;
+            case 8: {
+                const uint8_t reg = uint8_t(pick(8));
+                switch (pick(4)) {
+                case 0: mem(0xd8, reg, m32f[pick(3)]); break;
+                case 1: mem(0xdc, reg, 0x14); break;
+                case 2: mem(0xda, reg, m32i[pick(2)]); break;
+                default: mem(0xde, reg, 0x0c); break;
+                }
+                depth -= reg == 3;
+                break;
+            }
+            case 9: {  // stores to 0x20..0x3f
+                const uint8_t at = uint8_t(0x20 + 8 * pick(4)), pop = uint8_t(pick(2));
+                switch (pick(4)) {
+                case 0: mem(0xd9, 2 + pop, at); break;
+                case 1: mem(0xdd, 2 + pop, at); break;
+                case 2: mem(0xdb, 2 + pop, at); break;
+                default: mem(0xdf, 2 + pop, at); break;
+                }
+                depth -= pop;
+                break;
+            }
+            case 10:
+                switch (pick(5)) {
+                case 0: code.insert(code.end(), {0xd9, 0xe0}); break;                    // fchs
+                case 1: code.insert(code.end(), {0xd9, 0xe1, 0xd9, 0xfa}); break;        // fabs; fsqrt in C
+                case 2: code.insert(code.end(), {0xdf, 0xe0}); break;                    // fnstsw ax
+                case 3: code.insert(code.end(), {0xd8, uint8_t(0xd0 + i), 0xdf, 0xe0}); break; // fcom; fnstsw ax
+                default: code.insert(code.end(), {0xd9, 0xe1}); break;                   // fabs
+                }
+                break;
+            default:
+                switch (pick(3)) {
+                case 0: code.insert(code.end(), {0x43}); break;          // inc bx
+                case 1: code.insert(code.end(), {0xeb, 0x00}); break;    // jmp $+2, a block end
+                default: code.insert(code.end(), {0x8b, 0x1e, 0x00, 0x00}); break; // mov bx,[0]
+                }
+                break;
+            }
+        }
+
+        struct State { uint16_t top, sw, ax; double v[8]; bool valid[8]; uint8_t out[32]; } got[2];
+        Bits (*const cores[2])(void) = {CPU_Core_Normal_Run, CPU_Core_Dynrec_Run};
+        for (int c = 0; c < 2; c++) {
+            for (unsigned k = 0; k < 7; k++) mem_writed(DATA + 4 * k, data[k]);
+            for (unsigned k = 0; k < 32; k++) mem_writeb(DATA + 0x20 + k, 0);
+            FPU_FINIT();
+            reg_eax = 0;
+            reg_ebx = 0;
+            Run(code, cores[c]);
+            State &st = got[c];
+            st.top = uint16_t(fpu.sw.top);
+            st.sw = uint16_t(fpu.sw.reg & 0x4700);  // C3, C2, C1, C0
+            st.ax = reg_ax;
+            for (unsigned k = 0; k < 8; k++) {
+                st.valid[k] = fpu.regvalid[k];
+                st.v[k] = st.valid[k] ? fpu.regs[k].v : 0.0;
+            }
+            for (unsigned k = 0; k < 32; k++) st.out[k] = mem_readb(DATA + 0x20 + k);
+        }
+        SCOPED_TRACE(testing::Message() << "round " << round);
+        ASSERT_EQ(got[1].top, got[0].top);
+        ASSERT_EQ(got[1].sw, got[0].sw);
+        ASSERT_EQ(got[1].ax & 0x4700, got[0].ax & 0x4700);
+        for (unsigned k = 0; k < 8; k++) {
+            ASSERT_EQ(got[1].valid[k], got[0].valid[k]) << "reg " << k;
+            if (!(std::isnan(got[0].v[k]) && std::isnan(got[1].v[k]))) ASSERT_EQ(got[1].v[k], got[0].v[k]) << "reg " << k;
+        }
+        ASSERT_EQ(0, memcmp(got[1].out, got[0].out, 32));
+    }
 }
 
 /* Jcc on ZF and SF read straight from the previous instruction's result:
@@ -656,7 +839,6 @@ TEST_F(DynrecTest, LongX87BlockFitsItsCacheBlock)
    stores as nops: 24 bytes of host code for one instruction. */
 TEST_F(DynrecTest, DeadFlagsLeaveNoPadding)
 {
-    CPU_Core_Dynrec_Cache_Reset();
     std::vector<uint8_t> code;
     for (int i = 0; i < 30; i++) code.insert(code.end(), {0x66, 0x01, 0xd8}); // add eax,ebx; a block holds 32
     reg_eax = 0;
@@ -672,7 +854,6 @@ TEST_F(DynrecTest, DeadFlagsLeaveNoPadding)
    rebuilt the add's carry from them, every pass. */
 TEST_F(DynrecTest, LoopCounterFlagsLeftDead)
 {
-    CPU_Core_Dynrec_Cache_Reset();
     std::vector<uint8_t> code;
     for (int i = 0; i < 10; i++) code.insert(code.end(), {0x66, 0x83, 0xc7, 0x08, 0x66, 0x49}); // add edi,8; dec ecx
     code.insert(code.end(), {0x75, uint8_t(-int(code.size()) - 2)});                        // jnz back
@@ -692,7 +873,6 @@ TEST_F(DynrecTest, LoopCounterFlagsLeftDead)
    sbb read a carry of 0 and left DX 0. */
 TEST_F(DynrecTest, StoreAfterBlockRetranslatesItsFlags)
 {
-    CPU_Core_Dynrec_Cache_Reset(); // earlier tests' stores mark these bytes modified, which stops the scan
     std::vector<uint8_t> code = {
         0x66, 0x01, 0xd8, // add eax,ebx (CF=1)
         0x66, 0x49,       // dec ecx -> 0
@@ -1116,6 +1296,30 @@ TEST_F(PagedDynrecTest, PageFaultInHelperLeavesBlock)
     EXPECT_EQ(reg_ecx, 4u);
     EXPECT_EQ(reg_edi, Missing);
     EXPECT_EQ(phys_readd(Missing - 4), 0xaaaaaaaau);
+}
+
+/* A page fault after x87 ops in the same block leaves it through out-of-line
+   code, which must put the x87 stack the ops built in memory. */
+TEST_F(PagedDynrecTest, PageFaultWritesBackX87Stack)
+{
+    FPU_FINIT();
+    Write(Code, {
+        0xd9, 0xe8,                   // fld1
+        0xd9, 0xe8,                   // fld1
+        0xde, 0xc1,                   // faddp   2
+        0xd9, 0xe8,                   // fld1    1, 2
+        0xa1, 0x00, 0x00, 0x04, 0x00, // mov eax,[Missing]
+        0xeb, 0xfe,                   // jmp $
+    });
+    Write(Handler, {0xeb, 0xfe});
+
+    RunFrom(Code);
+
+    ASSERT_EQ(reg_eip, Handler);
+    ASSERT_EQ(fpu.sw.top, 6u);
+    EXPECT_EQ(fpu.regs[6].v, 1.0);
+    EXPECT_EQ(fpu.regs[7].v, 2.0);
+    EXPECT_TRUE(fpu.regvalid[6] && fpu.regvalid[7]);
 }
 
 /* Generated code found the target of a ret by linear address alone, so after

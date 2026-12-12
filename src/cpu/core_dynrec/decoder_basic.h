@@ -92,6 +92,17 @@ static DualOps grp1_table[8]={
 };
 
 
+// The x87 stack as the code translated so far leaves it, relative to the
+// stack at block entry: ST(i) is slot (top+i)&7, in d-register reg[slot] once
+// loaded. See dyn_fpu_stack.h.
+struct DynFpuStack {
+	uint8_t top;
+	uint8_t loaded;		// slots in their d-register
+	uint8_t written;	// loaded slots whose value memory does not have yet
+	uint8_t freed;		// slots popped and not written since
+	uint8_t reg[8];
+};
+
 // decoding information used during translation of a code block
 static struct DynDecodeDynRec {
 	PhysPt code;			// pointer to next byte in the instruction stream
@@ -110,6 +121,7 @@ static struct DynDecodeDynRec {
 	bool fpu_masked;		// the block is translated for all x87 exceptions masked
 	bool fpu_masks_checked;	// generated code checked the masks agree with fpu_masked since they last changed
 	bool fpu_masks_loaded;	// an x87 op of this block loaded the control word
+	DynFpuStack fpu_stack;
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
 	REP_Type rep;			// current repeat prefix
@@ -731,9 +743,40 @@ static struct {
 	DRC_PTR_SIZE_IM branch_pos;
 	uint32_t eip_change;
 	Bitu cycles;
+	DynFpuStack fpu;		// the x87 stack where the branch leaves
 } save_info_dynrec[512];
 
 Bitu used_save_info_dynrec=0;
+
+// Bytes one entry of save_info_dynrec may emit at the block's end besides
+// writing back its x87 stack; the decoder keeps room for them (see dyn_tail_size).
+static const Bitu DYN_SAVE_INFO_MAX=128;
+static Bitu dyn_save_info_largest=0;
+static Bitu dyn_tail_reserved=0;
+
+static Bitu dyn_tail_size(void) {
+	return dyn_tail_reserved;
+}
+
+static Bitu dyn_fpu_stack_writeback_size(const DynFpuStack &stack);
+
+// Adds out-of-line code that the branch at branch_pos reaches; the caller
+// fills in what the type needs.
+static Bitu dyn_add_save_info(save_info_type_dynrec type,DRC_PTR_SIZE_IM branch_pos) {
+	save_info_dynrec[used_save_info_dynrec].type=type;
+	save_info_dynrec[used_save_info_dynrec].branch_pos=branch_pos;
+	save_info_dynrec[used_save_info_dynrec].fpu=decode.fpu_stack;
+	dyn_tail_reserved+=DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(decode.fpu_stack);
+	return used_save_info_dynrec++;
+}
+
+// The EIP change from the block's start to the instruction at at.
+static uint32_t dyn_eip_change(PhysPt at) {
+	const uint32_t change=(uint32_t)(at-decode.code_start);
+	return cpu.code.big ? change : change&0xffff;
+}
+
+static void dyn_fpu_stack_writeback(const DynFpuStack &stack);
 
 
 // return from current block, with returncode
@@ -787,22 +830,15 @@ static void dyn_run_code(void) {
 
 // fill in code at the end of the block that contains rarely-executed code
 // which is executed conditionally (like exceptions)
-// Bytes one entry of save_info_dynrec may emit at the block's end; the
-// decoder keeps room for them (see dyn_tail_size).
-static const Bitu DYN_SAVE_INFO_MAX=128;
-static Bitu dyn_save_info_largest=0;
-
-static Bitu dyn_tail_size(void) {
-	return used_save_info_dynrec*DYN_SAVE_INFO_MAX;
-}
 
 static void dyn_fill_blocks(void) {
 #ifdef DRC_PINNED_GUEST_REGS
 	gen_pinned_out_of_line=true;
 #endif
 	for (Bitu sct=0; sct<used_save_info_dynrec; sct++) {
-		const uint8_t* const entry_start=cache.pos;
 		gen_fill_branch_long(save_info_dynrec[sct].branch_pos);
+		dyn_fpu_stack_writeback(save_info_dynrec[sct].fpu);
+		const uint8_t* const entry_start=cache.pos;
 		switch (save_info_dynrec[sct].type) {
 			case db_exception: {
 				// code for exception handling, load cycles and call DynRunException
@@ -843,6 +879,7 @@ static void dyn_fill_blocks(void) {
 		if (entry_size>dyn_save_info_largest) dyn_save_info_largest=entry_size;
 	}
 	used_save_info_dynrec=0;
+	dyn_tail_reserved=0;
 }
 
 
@@ -857,14 +894,11 @@ static void dyn_closeblock(void) {
 
 // add a check that can branch to the exception handling
 static void dyn_check_exception(HostReg reg) {
-	save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_nonzero(reg,false);
+	const Bitu i=dyn_add_save_info(db_exception,gen_create_branch_long_nonzero(reg,false));
 	if (!decode.cycles) decode.cycles++;
-	save_info_dynrec[used_save_info_dynrec].cycles=decode.cycles;
+	save_info_dynrec[i].cycles=decode.cycles;
 	// in case of an exception eip will point to the start of the current instruction
-	save_info_dynrec[used_save_info_dynrec].eip_change=decode.op_start-decode.code_start;
-	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
-	save_info_dynrec[used_save_info_dynrec].type=db_exception;
-	used_save_info_dynrec++;
+	save_info_dynrec[i].eip_change=dyn_eip_change(decode.op_start);
 }
 
 
@@ -872,12 +906,9 @@ static void dyn_check_exception(HostReg reg) {
 static void dyn_check_trapflag(void) {
 	MOV_FLAGS_TO_HOST_REG(FC_OP1);
 	gen_and_imm(FC_OP1, FLAG_TF);
-	save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_nonzero(FC_OP1,true);
-	save_info_dynrec[used_save_info_dynrec].cycles=decode.cycles;
-	save_info_dynrec[used_save_info_dynrec].eip_change=decode.code-decode.code_start;
-	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
-	save_info_dynrec[used_save_info_dynrec].type=trap;
-	used_save_info_dynrec++;
+	const Bitu i=dyn_add_save_info(trap,gen_create_branch_long_nonzero(FC_OP1,true));
+	save_info_dynrec[i].cycles=decode.cycles;
+	save_info_dynrec[i].eip_change=dyn_eip_change(decode.code);
 }
 
 

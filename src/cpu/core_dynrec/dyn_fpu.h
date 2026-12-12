@@ -64,149 +64,47 @@ static INLINE void dyn_fpu_top_swapped() {
 	gen_and_imm(FC_OP2,7);
 }
 
-
-#ifdef DRC_FPU_HOST_DOUBLES
-static bool dyn_fpu_arith_kind(void (*f)(int,int),FpuArith &op) {
-	if (f==FPU_FADD) op=FPU_ARITH_ADD;
-	else if (f==FPU_FMUL) op=FPU_ARITH_MUL;
-	else if (f==FPU_FSUB) op=FPU_ARITH_SUB;
-	else if (f==FPU_FSUBR) op=FPU_ARITH_SUBR;
-	else if (f==FPU_FDIV) op=FPU_ARITH_DIV;
-	else if (f==FPU_FDIVR) op=FPU_ARITH_DIVR;
-	else return false;
-	return true;
-}
-
-static bool dyn_fpu_mem_type(const void* f,FpuMemType &type) {
-	if (f==(const void*)FPU_FLD_F32_Value || f==(const void*)FPU_FLD_F32_EA_Value) type=FPU_MEM_F32;
-	else if (f==(const void*)FPU_FLD_F64_Value || f==(const void*)FPU_FLD_F64_EA_Value) type=FPU_MEM_F64;
-	else if (f==(const void*)FPU_FLD_I16_Value || f==(const void*)FPU_FLD_I16_EA_Value) type=FPU_MEM_I16;
-	else if (f==(const void*)FPU_FLD_I32_Value || f==(const void*)FPU_FLD_I32_EA_Value) type=FPU_MEM_I32;
-	else return false;
-	return true;
-}
-
-static bool dyn_fpu_is_ea_value(const void* f) {
-	return f==(const void*)FPU_FLD_F32_EA_Value || f==(const void*)FPU_FLD_F64_EA_Value ||
-	       f==(const void*)FPU_FLD_I16_EA_Value || f==(const void*)FPU_FLD_I32_EA_Value;
-}
-#endif
-
-#ifdef DRC_FPU_HOST_DOUBLES
-// Emits fast, the host-double code, in a block translated for every x87
-// exception masked, else slow, the C helpers that raise them.
-template <typename Fast,typename Slow> static void dyn_fpu_guarded(Fast fast,Slow slow) {
-	if (decode.fpu_masked) fast();
-	else slow();
-}
-#endif
-
-// An x87 op on registers FC_OP1 and FC_OP2 (stack indices), in generated
-// code when it is arithmetic, FXCH or FST.
+// The C helper f on x87 registers FC_OP1 and FC_OP2 (stack indices).
 static void dyn_fpu_rr(void (*f)(int,int)) {
-#ifdef DRC_FPU_HOST_DOUBLES
-	FpuArith op;
-	const auto slow=[f]{ gen_call_function_RR(f,FC_OP1,FC_OP2); };
-	if (dyn_fpu_arith_kind(f,op)) { dyn_fpu_guarded([op]{ gen_fpu_arith(op,FC_OP1,FC_OP2); },slow); return; }
-	if (f==FPU_FXCH) { dyn_fpu_guarded([]{ gen_fpu_xchg(FC_OP1,FC_OP2); },slow); return; }
-	if (f==FPU_FST) { dyn_fpu_guarded([]{ gen_fpu_fst_reg(FC_OP1,FC_OP2); },slow); return; }
-	if (f==FPU_FCOM) { dyn_fpu_guarded([]{ gen_fpu_compare(FC_OP1,FC_OP2); },slow); return; }
-#endif
 	gen_call_function_RR(f,FC_OP1,FC_OP2);
 }
 
 // The arithmetic op of an _EA C helper on ST(FC_OP1) and the operand in
 // x87 register 8.
 static void dyn_fpu_ea(void (*f)(int)) {
-#ifdef DRC_FPU_HOST_DOUBLES
-	void (*rr)(int,int)=nullptr;
-	if (f==FPU_FADD_EA) rr=FPU_FADD;
-	else if (f==FPU_FMUL_EA) rr=FPU_FMUL;
-	else if (f==FPU_FSUB_EA) rr=FPU_FSUB;
-	else if (f==FPU_FSUBR_EA) rr=FPU_FSUBR;
-	else if (f==FPU_FDIV_EA) rr=FPU_FDIV;
-	else if (f==FPU_FDIVR_EA) rr=FPU_FDIVR;
-	if (rr) {
-		gen_mov_dword_to_reg_imm(FC_OP2,8);
-		dyn_fpu_rr(rr);
-		return;
-	}
-#endif
 	gen_call_function_R(f,FC_OP1);
 }
 
 static void dyn_fpu_fcom_ea(void) {
-#ifdef DRC_FPU_HOST_DOUBLES
-	gen_mov_dword_to_reg_imm(FC_OP2,8);
-	dyn_fpu_rr(FPU_FCOM);
-#else
 	gen_call_function_R(FPU_FCOM_EA,FC_OP1);
-#endif
 }
 
 static void dyn_fpu_pop(void) {
-#ifdef DRC_FPU_HOST_DOUBLES
-	dyn_fpu_guarded([]{ gen_fpu_pop(); },[]{ gen_call_function_raw(FPU_FPOP); });
-#else
 	gen_call_function_raw(FPU_FPOP);
-#endif
 }
 
 static void dyn_fpu_fld_reg(void) {
-#ifdef DRC_FPU_HOST_DOUBLES
-	dyn_fpu_guarded([]{ gen_fpu_fld_reg(FC_OP1); },[]{ gen_call_function_R(FPU_FLD,FC_OP1); });
-#else
 	gen_call_function_R(FPU_FLD,FC_OP1);
-#endif
 }
 
 // The raw operand in FC_OP1 (and FC_OP2) goes to value(): a push, or x87
 // register 8 for an _EA form.
 template <typename F> static void dyn_fpu_value(F value,bool two) {
-#ifdef DRC_FPU_HOST_DOUBLES
-	FpuMemType type;
-	if (dyn_fpu_mem_type((const void*)value,type)) {
-		const auto slow=[value,two]{
-			if (two) gen_call_function_RR(value,FC_OP1,FC_OP2);
-			else gen_call_function_R(value,FC_OP1);
-		};
-		if (!dyn_fpu_is_ea_value((const void*)value)) {
-			dyn_fpu_guarded([type]{ gen_fpu_fld_mem(type); },slow);
-			return;
-		}
-		dyn_fpu_guarded([type]{
-			gen_fpu_from_raw(type);
-			gen_fpu_base();
-			gen_mov_dword_to_reg_imm(HOST_x13,8);
-			cache_addd( 0x1e604000 + fpu_d0 + (fpu_d1 << 5) );   // fmov d0, d1
-			gen_fpu_store(fpu_d0,HOST_x13);
-			cache_addd( STRB_IMM(HOST_zr, fpu_base, gen_fpu_offset(&fpu.ea_denormal)) );
-		},slow);
-		return;
-	}
-#endif
 	if (two) gen_call_function_RR(value,FC_OP1,FC_OP2);
 	else gen_call_function_R(value,FC_OP1);
 }
 
-// Load an FPU operand of the instruction's memory form through the checked
-// inline reads, so a fault leaves the block before the FPU changes.
-static void dyn_fpu_load16(void (*value)(uint16_t)) {
-	dyn_fill_ea(FC_ADDR);
-	dyn_read_word(FC_ADDR,FC_OP1,false);
-	dyn_fpu_value(value,false);
-}
-
-static void dyn_fpu_load32(void (*value)(uint32_t)) {
-	dyn_fill_ea(FC_ADDR);
-	dyn_read_word(FC_ADDR,FC_OP1,true);
-	dyn_fpu_value(value,false);
-}
-
 static uint32_t dyn_fpu_load_low;
 
-static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
+// Reads the size byte memory operand of the instruction, raw, into FC_OP1
+// (its high dword into FC_OP2 for 8 bytes), through the checked inline reads,
+// so a fault leaves the block before the FPU changes.
+static void dyn_fpu_read(Bitu size) {
 	dyn_fill_ea(FC_ADDR);
+	if (size!=8) {
+		dyn_read_word(FC_ADDR,FC_OP1,size==4);
+		return;
+	}
 	gen_protect_addr_reg();
 	dyn_read_word(FC_ADDR,FC_OP1,true);
 	gen_mov_word_from_reg(FC_OP1,&dyn_fpu_load_low,true);
@@ -214,6 +112,20 @@ static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
 	gen_add_imm(FC_ADDR,4);
 	dyn_read_word(FC_ADDR,FC_OP2,true);
 	gen_mov_word_to_reg(FC_OP1,&dyn_fpu_load_low,true);
+}
+
+static void dyn_fpu_load16(void (*value)(uint16_t)) {
+	dyn_fpu_read(2);
+	dyn_fpu_value(value,false);
+}
+
+static void dyn_fpu_load32(void (*value)(uint32_t)) {
+	dyn_fpu_read(4);
+	dyn_fpu_value(value,false);
+}
+
+static void dyn_fpu_load64(void (*value)(uint32_t,uint32_t)) {
+	dyn_fpu_read(8);
 	dyn_fpu_value(value,true);
 }
 
@@ -239,32 +151,6 @@ static void dyn_fpu_store_c(bool (*value)(),Bitu size) {
 
 static void dyn_fpu_store(bool (*value)(),Bitu size) {
 	dyn_fill_ea(FC_ADDR);
-#ifdef DRC_FPU_HOST_DOUBLES
-	if (value==FPU_FST_I32_Value || value==FPU_FST_I16_Value) {
-		gen_protect_addr_reg();
-		dyn_fpu_guarded([size]{
-			gen_fpu_st0_to_int(FC_OP2);
-			dyn_write_word(FC_ADDR,FC_OP2,size!=2);
-		},[value,size]{ dyn_fpu_store_c(value,size); });
-		return;
-	}
-	if (value==FPU_FST_F32_Value || value==FPU_FST_F64_Value) {
-		const FpuMemType type=value==FPU_FST_F32_Value ? FPU_MEM_F32 : FPU_MEM_F64;
-		gen_protect_addr_reg();
-		dyn_fpu_guarded([type]{
-			gen_fpu_st0_to_raw(type,FC_OP2);
-			dyn_write_word(FC_ADDR,FC_OP2,true);
-			if (type==FPU_MEM_F64) {
-				gen_restore_addr_reg();
-				gen_add_imm(FC_ADDR,4);
-				gen_fpu_st0_to_raw(type,FC_OP2);
-				cache_addd( UBFM64(FC_OP2, FC_OP2, 32, 63) );   // lsr x1, x1, #32
-				dyn_write_word(FC_ADDR,FC_OP2,true);
-			}
-		},[value,size]{ dyn_fpu_store_c(value,size); });
-		return;
-	}
-#endif
 	dyn_fpu_store_c(value,size);
 }
 
@@ -510,16 +396,7 @@ static void dyn_fpu_esc1(){
 			break;
 		case 0x05: /* FLDCW */
 			dyn_fill_ea(FC_ADDR);
-#ifdef DRC_FPU_HOST_DOUBLES
-			// with exceptions masked no host exceptions wait to be collected
-			dyn_fpu_guarded([]{
-				dyn_read_word(FC_ADDR,FC_OP1,false);
-				gen_fpu_base();
-				cache_addd( STRH_IMM(FC_OP1, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
-			},[]{ gen_call_function_R(FPU_FLDCW,FC_ADDR); });
-#else
 			gen_call_function_R(FPU_FLDCW,FC_ADDR);
-#endif
 			break;
 		case 0x06: /* FSTENV */
 			dyn_fill_ea(FC_ADDR);
@@ -884,15 +761,7 @@ static void dyn_fpu_esc7(){
 		case 0x04:
 			switch(decode.modrm.rm){
 				case 0x00:     /* FNSTSW AX*/
-#ifdef DRC_FPU_HOST_DOUBLES
-					dyn_fpu_guarded([]{
-						gen_fpu_base();
-						cache_addd( LDRH_IMM(FC_RETOP, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
-					},
-					                []{ gen_call_function_raw(FPU_GetStatusWord); });
-#else
 					gen_call_function_raw(FPU_GetStatusWord);
-#endif
 					MOV_REG_WORD16_FROM_HOST_REG(FC_RETOP,DRC_REG_EAX);
 					break;
 				default:

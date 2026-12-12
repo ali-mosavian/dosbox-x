@@ -25,6 +25,7 @@
 #include "decoder_opcodes.h"
 
 #include "dyn_fpu.h"
+#include "dyn_fpu_stack.h"
 
 #ifdef DRC_GUARDED_CALLS
 // Leaves the block like an exception check if dyn_call_guarded caught a fault.
@@ -66,16 +67,10 @@ static bool dyn_call_may_fault(const void * func) {
 static void dyn_fpu_check_irqrequest()
 {
 	gen_mov_word_to_reg(FC_RETOP,&PIC_IRQCheck,true);
-	save_info_dynrec[used_save_info_dynrec].branch_pos =
-	        gen_create_branch_long_nonzero(FC_RETOP, true);
+	const Bitu i=dyn_add_save_info(normal,gen_create_branch_long_nonzero(FC_RETOP,true));
 	if (!decode.cycles) decode.cycles++;
-	save_info_dynrec[used_save_info_dynrec].cycles = decode.cycles;
-	save_info_dynrec[used_save_info_dynrec].eip_change =
-	        decode.code - decode.code_start;
-	if (!cpu.code.big)
-		save_info_dynrec[used_save_info_dynrec].eip_change &= 0xffff;
-	save_info_dynrec[used_save_info_dynrec].type = normal;
-	used_save_info_dynrec++;
+	save_info_dynrec[i].cycles=decode.cycles;
+	save_info_dynrec[i].eip_change=dyn_eip_change(decode.code);
 }
 
 // Whether op loads the x87 control word: fldenv, fldcw, frstor, fnsave, fninit.
@@ -99,12 +94,10 @@ static void dyn_fpu_check_masks(void)
 		gen_add_imm(FC_OP1,1);
 		gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask+1);
 	}
-	save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_nonzero(FC_OP1,true);
-	save_info_dynrec[used_save_info_dynrec].cycles=decode.cycles-1;
-	save_info_dynrec[used_save_info_dynrec].eip_change=decode.op_start-decode.code_start;
-	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
-	save_info_dynrec[used_save_info_dynrec].type=decode.fpu_masks_loaded ? fpu_resume : fpu_retranslate;
-	used_save_info_dynrec++;
+	const Bitu i=dyn_add_save_info(decode.fpu_masks_loaded ? fpu_resume : fpu_retranslate,
+	                               gen_create_branch_long_nonzero(FC_OP1,true));
+	save_info_dynrec[i].cycles=decode.cycles-1;
+	save_info_dynrec[i].eip_change=dyn_eip_change(decode.op_start);
 	decode.fpu_masks_checked=true;
 }
 
@@ -219,10 +212,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
 
 	// start with the cycles check
+	dyn_fpu_stack_reset();
 	gen_mov_word_to_reg(FC_RETOP,&CPU_Cycles,true);
-	save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_leqzero(FC_RETOP);
-	save_info_dynrec[used_save_info_dynrec].type=cycle_check;
-	used_save_info_dynrec++;
+	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(FC_RETOP));
 
 	decode.cycles=0;
 	decode.fpu_cr0_checked=false;
@@ -256,6 +248,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		if (decode.head.lock_next && CPU_ArchitectureType>=CPU_ARCHTYPE_80186 &&
 			!CPU_LockPrefixValid(decode.op_start+decode.head.lock_next,LockPrefixRead)) goto illegalopcode;
 		decode.keeps_flags=dyn_keeps_flags(decode.head);
+		if (!dyn_fpu_stack_keeps(decode.head)) dyn_fpu_stack_flush();
 		const Bitu opcode=decode.head.opcode>0xff ? 0x0f : decode.head.opcode;
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
@@ -642,62 +635,17 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 
 #ifdef CPU_FPU
 		// floating point instructions
-		case 0xd8:
+		case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf: {
 			if (!enable_fpu) goto let_normal_core_handle_it;
+			static void (*const escape[8])(void)={dyn_fpu_esc0,dyn_fpu_esc1,dyn_fpu_esc2,dyn_fpu_esc3,
+			                                      dyn_fpu_esc4,dyn_fpu_esc5,dyn_fpu_esc6,dyn_fpu_esc7};
 			dyn_fpu_pre_instruction();
-			dyn_fpu_esc0();
-			dyn_fpu_post_instruction((0 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
+			if (dyn_fpu_stack_keeps(decode.head)) dyn_fpu_stack_translate();
+			else escape[opcode-0xd8]();
+			dyn_fpu_post_instruction((uint16_t)(((opcode-0xd8) << 8) | (decode.modrm.mod << 6) |
+			                                    (decode.modrm.reg << 3) | decode.modrm.rm));
 			break;
-		case 0xd9:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc1();
-			dyn_fpu_post_instruction((1 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
-		case 0xda:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc2();
-			dyn_fpu_post_instruction((2 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
-		case 0xdb:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc3();
-			dyn_fpu_post_instruction((3 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
-		case 0xdc:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc4();
-			dyn_fpu_post_instruction((4 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
-		case 0xdd:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc5();
-			dyn_fpu_post_instruction((5 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
-		case 0xde:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc6();
-			dyn_fpu_post_instruction((6 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
-		case 0xdf:
-			if (!enable_fpu) goto let_normal_core_handle_it;
-			dyn_fpu_pre_instruction();
-			dyn_fpu_esc7();
-			dyn_fpu_post_instruction((7 << 8) | (decode.modrm.mod << 6) |
-			                         (decode.modrm.reg << 3) | decode.modrm.rm);
-			break;
+		}
 #endif
 
 
@@ -798,12 +746,14 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	}
 	// link to next block because the maximum number of opcodes has been reached
 	RetireDeadFlags();
+	dyn_fpu_stack_flush();
 	dyn_set_eip_end();
 	dyn_reduce_cycles();
 	dyn_jmp_link(0);
 	dyn_closeblock();
     goto finish_block;
 core_close_block:
+	dyn_fpu_stack_flush();
 	dyn_reduce_cycles();
 	dyn_return_via_lookup();
 	dyn_closeblock();
@@ -811,6 +761,7 @@ core_close_block:
 illegalopcode:
 	ir.expect=4096;	// it may have stopped inside the instruction
 	// some unhandled opcode has been encountered
+	dyn_fpu_stack_flush();
 	dyn_set_eip_last();
 	dyn_reduce_cycles();
 	dyn_return(BR_Opcode);	// tell the core what happened

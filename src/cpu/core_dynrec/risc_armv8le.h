@@ -1127,13 +1127,15 @@ template <typename T> static void gen_stack_op(bool push,Bitu size,const T func)
 
 
 static void gen_run_code(void) {
-	cache_addd( 0xa9ba7bfd );                                           // stp fp, lr, [sp, #-96]!
+	cache_addd( 0xa9b67bfd );                                           // stp fp, lr, [sp, #-160]!
 	cache_addd( 0x910003fd );                                           // mov fp, sp
 	cache_addd( STP64_IMM(HOST_x19, HOST_x20, HOST_sp, 16) );           // stp x19, x20, [sp, #16]
 	cache_addd( STP64_IMM(HOST_x21, HOST_x22, HOST_sp, 32) );           // stp x21, x22, [sp, #32]
 	cache_addd( STP64_IMM(HOST_x23, HOST_x24, HOST_sp, 48) );           // stp x23, x24, [sp, #48]
 	cache_addd( STP64_IMM(HOST_x25, HOST_x26, HOST_sp, 64) );           // stp x25, x26, [sp, #64]
 	cache_addd( STP64_IMM(HOST_x27, HOST_x28, HOST_sp, 80) );           // stp x27, x28, [sp, #80]
+	for (uint32_t d=8;d<16;d+=2)                                        // stp d, d+1, [sp, #96+8*(d-8)]
+		cache_addd( 0x6d000000 + d + ((d + 1) << 10) + (HOST_sp << 5) + ((12 + d - 8) << 15) );
 
 	uint8_t *pos2 = cache.pos;
 	cache_addd( 0 );
@@ -1185,7 +1187,9 @@ static void gen_return_function(void) {
 	cache_addd( LDP64_IMM(HOST_x23, HOST_x24, HOST_sp, 48) );           // ldp x23, x24, [sp, #48]
 	cache_addd( LDP64_IMM(HOST_x25, HOST_x26, HOST_sp, 64) );           // ldp x25, x26, [sp, #64]
 	cache_addd( LDP64_IMM(HOST_x27, HOST_x28, HOST_sp, 80) );           // ldp x27, x28, [sp, #80]
-	cache_addd( 0xa8c67bfd );                                           // ldp fp, lr, [sp], #96
+	for (uint32_t d=8;d<16;d+=2)                                        // ldp d, d+1, [sp, #96+8*(d-8)]
+		cache_addd( 0x6d400000 + d + ((d + 1) << 10) + (HOST_sp << 5) + ((12 + d - 8) << 15) );
+	cache_addd( 0xa8ca7bfd );                                           // ldp fp, lr, [sp], #160
 	cache_addd( RET );                                                  // ret
 }
 
@@ -1482,21 +1486,25 @@ static uint8_t* gen_incdec_flags(bool dec,HostReg dst,HostReg a,const uint8_t* c
 }
 
 // x87 on host doubles, as 86Box does: ST(i) is fpu.regs[i].v, written with
-// use80 cleared; no exceptions, stack faults or precision control.
+// use80 cleared; no exceptions, stack faults or precision control. While a
+// block runs, d8-d15, which calls keep, hold the x87 registers it loaded; see
+// dyn_fpu_stack.h.
 #define DRC_FPU_HOST_DOUBLES
 
 enum FpuArith { FPU_ARITH_ADD, FPU_ARITH_MUL, FPU_ARITH_SUB, FPU_ARITH_SUBR, FPU_ARITH_DIV, FPU_ARITH_DIVR };
+enum FpuMemType { FPU_MEM_F32, FPU_MEM_F64, FPU_MEM_I16, FPU_MEM_I32 };
 
 static const HostReg fpu_base=temp1;    // &fpu while an x87 op is emitted
 static const uint32_t fpu_d0=16, fpu_d1=17;
+static const uint32_t fpu_stack_d=8;    // d8-d15
 
 static uint32_t gen_fpu_offset(const void* field) {
 	return (uint32_t)((const uint8_t*)field-(const uint8_t*)&fpu);
 }
 
 static void gen_fpu_base(void) {
-	static_assert(sizeof(fpu.regs[0])==8 && sizeof(fpu.regs_80[0])==16 && sizeof(fpu.use80[0])==1 &&
-	              sizeof(fpu.regvalid[0])==1, "x87 register layout");
+	static_assert(sizeof(fpu.regs[0])==8 && sizeof(fpu.use80[0])==1 && sizeof(fpu.regvalid[0])==1,
+	              "x87 register layout");
 	gen_mov_qword_to_reg_imm(fpu_base,(uint64_t)&fpu);
 }
 
@@ -1513,6 +1521,12 @@ static void gen_fpu_top(HostReg dst) {
 	cache_addd( UBFM(dst, dst, 11, 13) );                     // ubfx dst, dst, #11, #3
 }
 
+// dst = (top + slot) & 7
+static void gen_fpu_index(HostReg dst,HostReg top,Bitu slot) {
+	cache_addd( ADD_IMM(dst, top, slot, 0) );
+	cache_addd( UBFM(dst, dst, 0, 2) );                       // and dst, dst, #7
+}
+
 // dst = the x87 exceptions raised and unmasked, zero if none
 static void gen_fpu_unmasked_pending(HostReg dst) {
 	gen_fpu_base();
@@ -1522,156 +1536,117 @@ static void gen_fpu_unmasked_pending(HostReg dst) {
 	cache_addd( UBFM(dst, dst, 0, 5) );                       // and dst, dst, #0x3f
 }
 
-// TOP = top (its low three bits)
-static void gen_fpu_set_top(HostReg top) {
-	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
-	cache_addd( BFI(temp3, top, 11, 3) );
-	cache_addd( STRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
-}
-
-// d = fpu.regs[idx].v
-static void gen_fpu_load(uint32_t d,HostReg idx) {
-	cache_addd( 0xfc607800 + d + (fpu_base << 5) + (idx << 16) );   // ldr d, [fpu_base, idx, lsl #3]
-}
-
-// fpu.regs[idx].v = d, use80[idx] = false, regvalid[idx] = true
-static void gen_fpu_store(uint32_t d,HostReg idx) {
-	cache_addd( 0xfc207800 + d + (fpu_base << 5) + (idx << 16) );   // str d, [fpu_base, idx, lsl #3]
-	gen_fpu_field(temp2,&fpu.use80[0]);
-	cache_addd( 0x38206800 + HOST_zr + (temp2 << 5) + (idx << 16) );  // strb wzr, [temp2, idx]
-	gen_fpu_field(temp2,&fpu.regvalid[0]);
-	cache_addd( MOVZ(temp3, 1, 0) );
-	cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (idx << 16) );    // strb temp3, [temp2, idx]
-}
-
-// regs[a] = regs[a] op regs[b]; a and b hold register indices.
-static void gen_fpu_arith(FpuArith op,HostReg a,HostReg b) {
+// d = fpu.regs[TOP+slot].v
+static void gen_fpu_load_slot(uint32_t d,Bitu slot) {
 	gen_fpu_base();
-	gen_fpu_load(fpu_d0,a);
-	gen_fpu_load(fpu_d1,b);
-	uint32_t n=fpu_d0, m=fpu_d1, base;
+	gen_fpu_top(temp3);
+	gen_fpu_index(temp3,temp3,slot);
+	cache_addd( 0xfc607800 + d + (fpu_base << 5) + (temp3 << 16) );   // ldr d, [fpu_base, temp3, lsl #3]
+}
+
+// For each slot s of the stack at TOP: fpu.regs[TOP+s] = d-register reg[s],
+// use80 clear and regvalid set if s is in written, regvalid clear if it is
+// only in freed. Then TOP += top.
+static void gen_fpu_writeback(const uint8_t reg[8],uint8_t written,uint8_t freed,Bitu top) {
+	gen_fpu_base();
+	gen_fpu_top(temp3);
+	gen_fpu_field(temp2,&fpu.use80[0]);
+	gen_fpu_field(HOST_x15,&fpu.regvalid[0]);
+	if (written) cache_addd( MOVZ(HOST_x9, 1, 0) );
+	for (Bitu s=0;s<8;s++) {
+		if (!(((written|freed)>>s)&1)) continue;
+		gen_fpu_index(HOST_x13,temp3,s);
+		if ((written>>s)&1) {
+			cache_addd( 0xfc207800 + reg[s] + (fpu_base << 5) + (HOST_x13 << 16) );  // str d, [fpu_base, x13, lsl #3]
+			cache_addd( 0x38206800 + HOST_zr + (temp2 << 5) + (HOST_x13 << 16) );    // strb wzr, [use80, x13]
+			cache_addd( 0x38206800 + HOST_x9 + (HOST_x15 << 5) + (HOST_x13 << 16) );  // strb w9, [regvalid, x13]
+		} else {
+			cache_addd( 0x38206800 + HOST_zr + (HOST_x15 << 5) + (HOST_x13 << 16) ); // strb wzr, [regvalid, x13]
+		}
+	}
+	if (top) {
+		gen_fpu_index(HOST_x13,temp3,top);
+		cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+		cache_addd( BFI(temp3, HOST_x13, 11, 3) );
+		cache_addd( STRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	}
+}
+
+// Bytes gen_fpu_writeback emits at most.
+static Bitu gen_fpu_writeback_size(uint8_t written,uint8_t freed,Bitu top) {
+	if (!written && !freed && !top) return 0;
+	Bitu n=4+2+4+1+(top ? 5 : 0);
+	for (Bitu s=0;s<8;s++) n+=((written>>s)&1) ? 5 : ((freed>>s)&1) ? 3 : 0;
+	return 4*n;
+}
+
+// dst = the status word with TOP + top in place of TOP
+static void gen_fpu_status(HostReg dst,Bitu top) {
+	gen_fpu_base();
+	cache_addd( LDRH_IMM(dst, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	if (!top) return;
+	cache_addd( UBFM(temp3, dst, 11, 13) );
+	gen_fpu_index(temp3,temp3,top);
+	cache_addd( BFI(dst, temp3, 11, 3) );
+}
+
+// a = a op b; SUBR and DIVR take b op a
+static void gen_fpu_arith(FpuArith op,uint32_t a,uint32_t b) {
+	uint32_t n=a, m=b, base;
 	switch (op) {
 		case FPU_ARITH_ADD: base=0x1e602800; break;
 		case FPU_ARITH_MUL: base=0x1e600800; break;
 		case FPU_ARITH_SUB: base=0x1e603800; break;
-		case FPU_ARITH_SUBR: base=0x1e603800; n=fpu_d1; m=fpu_d0; break;
+		case FPU_ARITH_SUBR: base=0x1e603800; n=b; m=a; break;
 		case FPU_ARITH_DIV: base=0x1e601800; break;
-		default: base=0x1e601800; n=fpu_d1; m=fpu_d0; break;
+		default: base=0x1e601800; n=b; m=a; break;
 	}
-	cache_addd( base + fpu_d0 + (n << 5) + (m << 16) );
-	gen_fpu_store(fpu_d0,a);
+	cache_addd( base + a + (n << 5) + (m << 16) );
 }
 
-// Copies x87 register src to dst: the double, the 80-bit value and use80.
-static void gen_fpu_copy(HostReg dst,HostReg src) {
-	gen_fpu_load(fpu_d0,src);
-	cache_addd( 0xfc207800 + fpu_d0 + (fpu_base << 5) + (dst << 16) );   // str d0, [fpu_base, dst, lsl #3]
-	gen_fpu_field(temp2,&fpu.regs_80[0]);
-	cache_addd( 0x3ce07800 + fpu_d0 + (temp2 << 5) + (src << 16) );      // ldr q0, [temp2, src, lsl #4]
-	cache_addd( 0x3ca07800 + fpu_d0 + (temp2 << 5) + (dst << 16) );      // str q0, [temp2, dst, lsl #4]
-	gen_fpu_field(temp2,&fpu.use80[0]);
-	cache_addd( 0x38606800 + temp3 + (temp2 << 5) + (src << 16) );       // ldrb temp3, [temp2, src]
-	cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (dst << 16) );       // strb temp3, [temp2, dst]
-	gen_fpu_field(temp2,&fpu.regvalid[0]);
-	cache_addd( MOVZ(temp3, 1, 0) );
-	cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (dst << 16) );       // strb temp3, [temp2, dst]
+static void gen_fpu_mov(uint32_t dst,uint32_t src) {
+	if (dst!=src) cache_addd( 0x1e604000 + dst + (src << 5) );   // fmov dst, src
 }
 
-// FXCH: swaps x87 registers a and b, all of their state.
-static void gen_fpu_xchg(HostReg a,HostReg b) {
-	gen_fpu_base();
-	gen_fpu_load(fpu_d0,a);
-	gen_fpu_load(fpu_d1,b);
-	cache_addd( 0xfc207800 + fpu_d1 + (fpu_base << 5) + (a << 16) );
-	cache_addd( 0xfc207800 + fpu_d0 + (fpu_base << 5) + (b << 16) );
-	gen_fpu_field(temp2,&fpu.regs_80[0]);
-	cache_addd( 0x3ce07800 + fpu_d0 + (temp2 << 5) + (a << 16) );
-	cache_addd( 0x3ce07800 + fpu_d1 + (temp2 << 5) + (b << 16) );
-	cache_addd( 0x3ca07800 + fpu_d1 + (temp2 << 5) + (a << 16) );
-	cache_addd( 0x3ca07800 + fpu_d0 + (temp2 << 5) + (b << 16) );
-	const void* const bytes[2]={&fpu.use80[0],&fpu.regvalid[0]};
-	for (const void* field : bytes) {
-		gen_fpu_field(temp2,field);
-		cache_addd( 0x38606800 + temp3 + (temp2 << 5) + (a << 16) );    // ldrb temp3, [temp2, a]
-		cache_addd( 0x38606800 + HOST_x13 + (temp2 << 5) + (b << 16) ); // ldrb w13, [temp2, b]
-		cache_addd( 0x38206800 + HOST_x13 + (temp2 << 5) + (a << 16) );
-		cache_addd( 0x38206800 + temp3 + (temp2 << 5) + (b << 16) );
-	}
+static void gen_fpu_neg(uint32_t d) {
+	cache_addd( 0x1e614000 + d + (d << 5) );                     // fneg d, d
 }
 
-// FPOP: regvalid[TOP] = false, TOP += 1. Leaves fpu_base set.
-static void gen_fpu_pop(void) {
-	gen_fpu_base();
-	gen_fpu_top(temp3);
-	gen_fpu_field(temp2,&fpu.regvalid[0]);
-	cache_addd( 0x38206800 + HOST_zr + (temp2 << 5) + (temp3 << 16) );  // strb wzr, [temp2, top]
-	cache_addd( ADD_IMM(temp2, temp3, 1, 0) );
-	gen_fpu_set_top(temp2);
+static void gen_fpu_abs(uint32_t d) {
+	cache_addd( 0x1e60c000 + d + (d << 5) );                     // fabs d, d
 }
 
-// Pushes d0. Expects fpu_base set.
-static void gen_fpu_push_d0(void) {
-	gen_fpu_top(HOST_x13);
-	cache_addd( SUB_IMM(HOST_x13, HOST_x13, 1, 0) );
-	cache_addd( UBFM(HOST_x13, HOST_x13, 0, 2) );              // and w13, w13, #7
-	gen_fpu_set_top(HOST_x13);
-	gen_fpu_store(fpu_d0,HOST_x13);
+// d = 1.0 or 0.0
+static void gen_fpu_const(uint32_t d,bool one) {
+	if (one) cache_addd( 0x1e6e1000 + d );                       // fmov d, #1.0
+	else cache_addd( 0x9e6703e0 + d );                           // fmov d, xzr
 }
 
-// FLD ST(idx): pushes a copy of x87 register idx.
-static void gen_fpu_fld_reg(HostReg idx) {
-	gen_fpu_base();
-	gen_fpu_top(HOST_x13);
-	cache_addd( SUB_IMM(HOST_x13, HOST_x13, 1, 0) );
-	cache_addd( UBFM(HOST_x13, HOST_x13, 0, 2) );
-	gen_fpu_set_top(HOST_x13);
-	gen_fpu_copy(HOST_x13,idx);
-}
-
-// FST ST(dst): copies ST(0) to x87 register dst.
-static void gen_fpu_fst_reg(HostReg top,HostReg dst) {
-	gen_fpu_base();
-	gen_fpu_copy(dst,top);
-}
-
-enum FpuMemType { FPU_MEM_F32, FPU_MEM_F64, FPU_MEM_I16, FPU_MEM_I32 };
-
-// d1 = the memory operand in raw (low word in w0, high in w1 for F64)
-static void gen_fpu_from_raw(FpuMemType type) {
+// d = the memory operand in raw (low word in w0, high in w1 for F64)
+static void gen_fpu_from_raw(FpuMemType type,uint32_t d) {
 	switch (type) {
 		case FPU_MEM_F32:
-			cache_addd( 0x1e270000 + fpu_d1 + (HOST_w0 << 5) );   // fmov s1, w0
-			cache_addd( 0x1e22c000 + fpu_d1 + (fpu_d1 << 5) );    // fcvt d1, s1
+			cache_addd( 0x1e270000 + d + (HOST_w0 << 5) );   // fmov s, w0
+			cache_addd( 0x1e22c000 + d + (d << 5) );         // fcvt d, s
 			break;
 		case FPU_MEM_F64:
-			cache_addd( 0xaa000000 + HOST_x13 + (HOST_x0 << 16) + (HOST_xzr << 5) );  // mov x13, x0
-			cache_addd( BFI64(HOST_x13, HOST_x1, 32, 32) );        // bfi x13, x1, #32, #32
-			cache_addd( 0x9e670000 + fpu_d1 + (HOST_x13 << 5) );   // fmov d1, x13
+			cache_addd( BFI64(HOST_x0, HOST_x1, 32, 32) );    // bfi x0, x1, #32, #32
+			cache_addd( 0x9e670000 + d + (HOST_x0 << 5) );   // fmov d, x0
 			break;
 		case FPU_MEM_I16:
-			cache_addd( SBFM(HOST_w0, HOST_w0, 0, 15) );           // sxth w0, w0
-			cache_addd( 0x1e620000 + fpu_d1 + (HOST_w0 << 5) );   // scvtf d1, w0
+			cache_addd( SBFM(HOST_w0, HOST_w0, 0, 15) );      // sxth w0, w0
+			cache_addd( 0x1e620000 + d + (HOST_w0 << 5) );   // scvtf d, w0
 			break;
 		default:
-			cache_addd( 0x1e620000 + fpu_d1 + (HOST_w0 << 5) );   // scvtf d1, w0
+			cache_addd( 0x1e620000 + d + (HOST_w0 << 5) );   // scvtf d, w0
 			break;
 	}
 }
 
-// FLD m: pushes the operand in raw.
-static void gen_fpu_fld_mem(FpuMemType type) {
-	gen_fpu_from_raw(type);
+// FCOM: C3, C2 and C0 of a compared with b, C1 clear.
+static void gen_fpu_compare(uint32_t a,uint32_t b) {
 	gen_fpu_base();
-	cache_addd( 0x1e604000 + fpu_d0 + (fpu_d1 << 5) );   // fmov d0, d1
-	gen_fpu_push_d0();
-}
-
-// FCOM: C3, C2 and C0 of x87 registers a and b compared, C1 clear.
-static void gen_fpu_compare(HostReg a,HostReg b) {
-	gen_fpu_base();
-	gen_fpu_load(fpu_d0,a);
-	gen_fpu_load(fpu_d1,b);
-	cache_addd( 0x1e602000 + (fpu_d1 << 16) + (fpu_d0 << 5) );        // fcmp d0, d1
+	cache_addd( 0x1e602000 + (b << 16) + (a << 5) );                  // fcmp a, b
 	cache_addd( 0x1a9f07e0 + ((6 ^ 1) << 12) + temp2 );               // cset temp2, vs (unordered)
 	cache_addd( 0x1a9f07e0 + ((0 ^ 1) << 12) + HOST_x13 );            // cset w13, eq
 	cache_addd( 0x1a9f07e0 + ((4 ^ 1) << 12) + temp3 );               // cset temp3, mi (less)
@@ -1685,14 +1660,13 @@ static void gen_fpu_compare(HostReg a,HostReg b) {
 	cache_addd( STRH_IMM(HOST_w0, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
 }
 
-// dst = ST(0) rounded to an integer as the control word's RC says.
-static void gen_fpu_st0_to_int(HostReg dst) {
+// dst = d rounded to a dword (or word) as the control word's RC says; NaN and
+// values out of range give the integer indefinite, as the x87 stores.
+static void gen_fpu_to_int(HostReg dst,uint32_t d,bool dword) {
 	gen_fpu_base();
-	gen_fpu_top(HOST_x13);
-	gen_fpu_load(fpu_d0,HOST_x13);
 	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
 	cache_addd( UBFM(temp3, temp3, 10, 11) );                         // ubfx temp3, temp3, #10, #2
-	const auto frint=[](uint32_t base) { return base + fpu_d0 + (fpu_d0 << 5); };
+	const auto frint=[d](uint32_t base) { return base + fpu_d0 + (d << 5); };
 	// RC 0 falls through to nearest; 1-3 branch to down, up and chop
 	cache_addd( CMP_IMM(temp3, 1, 0) );
 	cache_addd( 0x54000000 + (7 << 5) );                              // b.eq down
@@ -1700,28 +1674,30 @@ static void gen_fpu_st0_to_int(HostReg dst) {
 	cache_addd( 0x54000000 + (7 << 5) );                              // b.eq up
 	cache_addd( CMP_IMM(temp3, 3, 0) );
 	cache_addd( 0x54000000 + (7 << 5) );                              // b.eq chop
-	cache_addd( frint(0x1e644000) );                                  // frintn d0, d0
+	cache_addd( frint(0x1e644000) );                                  // frintn d0, d
 	cache_addd( 0x14000000 + 6 );                                     // b done
-	cache_addd( frint(0x1e654000) );                                  // down: frintm d0, d0
+	cache_addd( frint(0x1e654000) );                                  // down: frintm d0, d
 	cache_addd( 0x14000000 + 4 );                                     // b done
-	cache_addd( frint(0x1e64c000) );                                  // up: frintp d0, d0
+	cache_addd( frint(0x1e64c000) );                                  // up: frintp d0, d
 	cache_addd( 0x14000000 + 2 );                                     // b done
-	cache_addd( frint(0x1e65c000) );                                  // chop: frintz d0, d0
-	cache_addd( 0x1e780000 + dst + (fpu_d0 << 5) );                   // done: fcvtzs dst, d0
+	cache_addd( frint(0x1e65c000) );                                  // chop: frintz d0, d
+	cache_addd( 0x9e780000 + dst + (fpu_d0 << 5) );                   // done: fcvtzs xdst, d0
+	cache_addd( 0x93400000 + temp3 + (dst << 5) + ((dword ? 31 : 15) << 10) ); // sxtw/sxth xtemp3, xdst
+	cache_addd( 0xeb00001f + (dst << 5) + (temp3 << 16) );            // cmp xdst, xtemp3
+	cache_addd( 0x1e600400 + (fpu_d0 << 16) + (fpu_d0 << 5) );        // fccmp d0, d0, #0, eq: unordered is ne
+	cache_addd( MOVZ(temp3, 0x8000, dword) );
+	cache_addd( 0x1a800000 + dst + (dst << 5) + (temp3 << 16) );      // csel dst, dst, temp3, eq
 }
 
-// dst = ST(0) as a float (F32) or the low word of a double (F64; high word
-// in FC_OP2 too, see the caller).
-static void gen_fpu_st0_to_raw(FpuMemType type,HostReg dst) {
-	gen_fpu_base();
-	gen_fpu_top(HOST_x13);
-	gen_fpu_load(fpu_d0,HOST_x13);
+// dst = d as a float (F32), or the low or high dword of it as a double (F64)
+static void gen_fpu_to_raw(FpuMemType type,HostReg dst,uint32_t d,bool high=false) {
 	if (type==FPU_MEM_F32) {
-		cache_addd( 0x1e624000 + fpu_d0 + (fpu_d0 << 5) );   // fcvt s0, d0
+		cache_addd( 0x1e624000 + fpu_d0 + (d << 5) );        // fcvt s0, d
 		cache_addd( 0x1e260000 + dst + (fpu_d0 << 5) );      // fmov dst, s0
-	} else {
-		cache_addd( 0x9e660000 + dst + (fpu_d0 << 5) );      // fmov xdst, d0
+		return;
 	}
+	cache_addd( 0x9e660000 + dst + (d << 5) );               // fmov xdst, d
+	if (high) cache_addd( UBFM64(dst, dst, 32, 63) );        // lsr xdst, xdst, #32
 }
 
 #ifdef DRC_FLAGS_INVALIDATION
