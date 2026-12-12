@@ -406,6 +406,9 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(uint32_t op1,uint32_t op2) {
 template <typename T> static void gen_call_flags_op(const T func,Bitu flags_type,Bitu size) {
 #ifdef DRC_USE_INLINE_FLAGS_OPS
 	if (gen_flags_op(flags_type,size)) return;
+#else
+	(void)flags_type;
+	(void)size;
 #endif
 	gen_call_function_raw(func);
 }
@@ -1723,6 +1726,7 @@ static uint16_t DRC_CALL_CONV dynrec_dimul_word(uint16_t op1,uint16_t op2) {
 	return (uint16_t)(res & 0xffff);
 }
 
+#ifdef DRC_INLINE_IMUL
 // The flags of imul from its 64-bit product; generated code multiplies and
 // calls these only while the flags are needed (see dyn_imul_flags_call).
 // The two-operand form keeps dynrec_dimul_dword's bounds.
@@ -1743,6 +1747,7 @@ static uint32_t DRC_CALL_CONV dynrec_imul_dword_flags(int64_t res) {
 	SETFLAGBIT(OF,overflow);
 	return (uint32_t)res;
 }
+#endif
 
 #ifndef DRC_INLINE_IMUL
 static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) DRC_FC;

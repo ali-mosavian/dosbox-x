@@ -487,11 +487,12 @@ static bool dyn_incdec_inlinable(SingleOps op) {
 // does, for an inc/dec; a C call when its flags type is unknown here.
 static void dyn_incdec_load_cf(void) {
 	if (!(decode.flags_live & FLG_CF)) return;
+#ifdef DRC_USE_INLINE_FLAGS_OPS
 	const bool known=decode.flags_type!=t_UNKNOWN && decode.flags_op_start==decode.prev_op_start;
-	if (!known || !gen_load_cf(decode.flags_type)) {
-		DYN_CALLS_PURE;
-		gen_call_function_raw(dynrec_load_cf);
-	}
+	if (known && gen_load_cf(decode.flags_type)) return;
+#endif
+	DYN_CALLS_PURE;
+	gen_call_function_raw(dynrec_load_cf);
 }
 
 // 32-bit inc/dec of dst (a host register) in generated code, after
@@ -795,8 +796,8 @@ static Bitu dyn_shift_inline_type(void) {
 
 // 32-bit shift of the modrm operand in generated code, see gen_shift_flags.
 // A memory operand is in FC_OP1, its address in FC_ADDR.
-static void dyn_shift_inline(Bitu ftype,HostReg b,HostReg count_reg,uint8_t imm) {
 #if defined(DRC_PINNED_GUEST_REGS) && defined(DRC_USE_INLINE_FLAGS_OPS)
+static void dyn_shift_inline(Bitu ftype,HostReg b,HostReg count_reg,uint8_t imm) {
 	const bool mem=decode.modrm.mod<3;
 	const HostReg a=mem ? FC_OP1 : gen_pinned_guest(decode.modrm.rm,false);
 	const HostReg d=mem ? FC_RETOP : gen_pinned_guest(decode.modrm.rm,true);
@@ -815,10 +816,8 @@ static void dyn_shift_inline(Bitu ftype,HostReg b,HostReg count_reg,uint8_t imm)
 		gen_restore_addr_reg();
 		dyn_write_word(FC_ADDR,FC_RETOP,true);
 	}
-#else
-	(void)ftype; (void)b; (void)count_reg; (void)imm;
-#endif
 }
+#endif
 
 static void dyn_dshift_ev_gv(bool left,bool immediate) {
 	dyn_get_modrm();
@@ -974,10 +973,12 @@ static void dyn_grp2_ev(grp2_types type) {
 	} else {
 		const uint8_t count=(type==grp2_1) ? 1 : (uint8_t)(val&0x1f);
 		if (!count) return;
+#ifdef DRC_PINNED_GUEST_REGS
 		if (inline_type!=t_UNKNOWN) {
 			dyn_shift_inline(inline_type,HOST_zr,HOST_zr,count);
 			return;
 		}
+#endif
 		gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,count);
 	}
 	dyn_shift_word_gencall((ShiftOps)decode.modrm.reg,decode.big_op);

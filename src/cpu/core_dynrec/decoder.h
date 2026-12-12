@@ -26,6 +26,7 @@
 
 #include "dyn_fpu.h"
 
+#ifdef DRC_GUARDED_CALLS
 // Leaves the block like an exception check if dyn_call_guarded caught a fault.
 static void dyn_check_guarded_fault(void) {
 	gen_mov_byte_to_reg_low(FC_OP2,&dyn_guarded_fault);
@@ -59,6 +60,7 @@ static bool dyn_call_may_fault(const void * func) {
 	for (const void * helper : helpers) if (helper==func) return true;
 	return false;
 }
+#endif
 #include <stddef.h>
 
 static void dyn_fpu_check_irqrequest()

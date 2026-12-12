@@ -686,6 +686,7 @@ template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_mm(const T
 enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal, fpu_resume, fpu_retranslate};
 
 
+#ifdef DRC_GUARDED_CALLS
 // Helpers that touch guest memory without the _checked accessors. Under paging
 // generated code calls them through dyn_call_guarded, so a page fault leaves
 // the block at the faulting instruction instead of being handled inside them.
@@ -708,6 +709,7 @@ static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d) {
 	dosbox_allow_nonrecursive_page_fault=saved;
 	return ret;
 }
+#endif
 
 
 
