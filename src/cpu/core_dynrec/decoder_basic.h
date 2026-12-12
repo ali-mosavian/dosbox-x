@@ -103,6 +103,7 @@ static struct DynDecodeDynRec {
 	PhysPt flags_op_start;
 	bool keeps_flags;		// the instruction at op_start leaves the lazy flags alone
 	const DynIrOp* ir_op;	// the instruction at op_start in the instruction list, if there
+	DynIrOp head;			// prefixes, opcode and modrm of the instruction at op_start
 	uint8_t flags_live;		// FLG_ flags code after the instruction at op_start may read
 	const uint8_t* op_host_start;	// cache.pos when the instruction at op_start began
 	bool fpu_cr0_checked;	// an x87 op of this block checked CR0, which no later one in it can change
@@ -392,9 +393,26 @@ static bool decode_fetchd_imm(Bitu & val) {
 }
 
 
-// modrm decoding helper
+// Fetches the next byte for ir_decode_head, which fails on one that is known
+// to be modified a lot.
+class DynHeadFetch {
+public:
+	DynHeadFetch() : ok(true) {}
+	uint8_t b(void) {
+		if (decode.page.invmap && decode.page.index<4096 && decode.page.invmap[decode.page.index]>=4) {
+			ok=false;
+			return 0;
+		}
+		const uint8_t val=decode_fetchb();
+		if (decode.page.invmap && decode.page.invmap[decode.page.index-1]>=4) ok=false;
+		return val;
+	}
+	bool ok;
+};
+
+// modrm decoding helper: ir_decode_head fetched it, for opcodes it knows to have one
 static void INLINE dyn_get_modrm(void) {
-	Bitu val=decode_fetchb();
+	const Bitu val=decode.head.has_modrm ? decode.head.modrm : decode_fetchb();
 	decode.modrm.mod=(val >> 6) & 3;
 	decode.modrm.reg=(val >> 3) & 7;
 	decode.modrm.rm=(val & 7);

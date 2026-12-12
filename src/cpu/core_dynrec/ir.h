@@ -38,8 +38,9 @@ struct DynIrOp {
 	uint8_t opcode_off;		// bytes before the opcode
 	uint16_t opcode;		// 0x0fxx for two-byte opcodes
 	bool big_op,big_addr;
-	uint8_t seg;			// segment override 0-5 (ES CS SS DS FS GS), or IR_NO_SEG
+	uint8_t seg;			// segment override 0-5 (ES CS SS DS FS GS, as DRC_SEG_), or IR_NO_SEG
 	uint8_t rep;			// 0, 0xf2 or 0xf3
+	uint8_t lock_next;		// bytes up to the end of a lock prefix, or 0
 	bool has_modrm;
 	uint8_t modrm;
 	uint8_t imm_size;
@@ -172,29 +173,29 @@ static IrFlow ir_one_byte_flow(Bitu o,uint8_t modrm) {
 	return IR_NEXT;
 }
 
-// Decodes one instruction at in.pos, at EIP ip, into op. False when the
-// bytes are not a valid encoding or not all readable.
-static bool ir_decode(IrBytes &in,bool big,uint32_t ip,DynIrOp &op) {
-	const Bitu start=in.pos;
-	op.off=(uint16_t)start;
+// Decodes the prefixes, opcode and modrm byte of an instruction from in, any
+// source with b() and ok. Returns the kind of the opcode's immediate; IMM_BAD
+// for an opcode that does not exist or a byte that could not be read.
+template <typename Bytes> static IrImm ir_decode_head(Bytes &in,bool big,DynIrOp &op) {
 	op.big_op=big; op.big_addr=big;
-	op.seg=IR_NO_SEG; op.rep=0;
+	op.seg=IR_NO_SEG; op.rep=0; op.lock_next=0;
+	Bitu n=0;
 	uint8_t b;
 	for (;;) {
 		b=in.b();
-		if (!in.ok || in.pos-start>14) return false;
+		if (!in.ok || ++n>14) return IMM_BAD;
 		if (!ir_is_prefix(b)) break;
 		switch (b) {
 			case 0x66: op.big_op=!big; break;
 			case 0x67: op.big_addr=!big; break;
 			case 0xf2: case 0xf3: op.rep=b; break;
-			case 0xf0: break;
+			case 0xf0: op.lock_next=(uint8_t)n; break;
 			case 0x64: op.seg=4; break;
 			case 0x65: op.seg=5; break;
 			default: op.seg=(uint8_t)((b>>3)&3); break;
 		}
 	}
-	op.opcode_off=(uint8_t)(in.pos-1-start);
+	op.opcode_off=(uint8_t)(n-1);
 	op.opcode=b;
 	op.has_modrm=false; op.modrm=0;
 	IrImm imm;
@@ -202,14 +203,22 @@ static bool ir_decode(IrBytes &in,bool big,uint32_t ip,DynIrOp &op) {
 		const uint8_t b2=in.b();
 		op.opcode=(uint16_t)(0x0f00|b2);
 		imm=ir_two_byte(b2,op.has_modrm);
-		if (imm==IMM_BAD) return false;
 	} else {
 		op.has_modrm=ir_one_byte_modrm(b);
 		imm=ir_one_byte_imm(b);
-		if (imm==IMM_BAD) return false;
 	}
+	if (imm!=IMM_BAD && op.has_modrm) op.modrm=in.b();
+	return in.ok ? imm : IMM_BAD;
+}
+
+// Decodes one instruction at in.pos, at EIP ip, into op. False when the
+// bytes are not a valid encoding or not all readable.
+static bool ir_decode(IrBytes &in,bool big,uint32_t ip,DynIrOp &op) {
+	const Bitu start=in.pos;
+	op.off=(uint16_t)start;
+	const IrImm imm=ir_decode_head(in,big,op);
+	if (imm==IMM_BAD) return false;
 	if (op.has_modrm) {
-		op.modrm=in.b();
 		// mov to and from control, debug and test registers ignore mod
 		if (!(op.opcode>=0x0f20 && op.opcode<=0x0f26)) ir_skip_ea(in,op.modrm,op.big_addr);
 	}

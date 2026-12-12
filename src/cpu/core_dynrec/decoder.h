@@ -128,22 +128,21 @@ static INLINE uint8_t LockPrefixRead(PhysPt address) {
 	instruction is encountered.
 */
 
-// Whether the instruction opcode starts leaves the lazy flags alone, so a
-// later instruction still knows their type: moves, lea, movzx/movsx, push,
-// pop, xchg, not, nop and the x87 ops that leave EFLAGS alone.
-static bool dyn_keeps_flags(Bitu opcode) {
+// Whether op leaves the lazy flags alone, so a later instruction still knows
+// their type: moves, lea, movzx/movsx, push, pop, xchg, not, nop and the x87
+// ops that leave EFLAGS alone.
+static bool dyn_keeps_flags(const DynIrOp &op) {
+	const Bitu opcode=op.opcode;
 	if ((opcode>=0x88 && opcode<=0x8b) || opcode==0x8d || (opcode>=0x50 && opcode<=0x5f) ||
 	    (opcode>=0x90 && opcode<=0x97) || (opcode>=0xa0 && opcode<=0xa3) ||
 	    (opcode>=0xb0 && opcode<=0xbf) || opcode==0xc6 || opcode==0xc7 ||
-	    opcode==0xd8 || opcode==0xd9 || opcode==0xda || opcode==0xdc || opcode==0xdd || opcode==0xde) return true;
-	if (opcode!=0x0f && opcode!=0xdb && opcode!=0xdf && opcode!=0xf6 && opcode!=0xf7) return false;
-	if (decode.page.index>=4096) return false;
-	const uint8_t next=mem_readb(decode.code);
+	    opcode==0xd8 || opcode==0xd9 || opcode==0xda || opcode==0xdc || opcode==0xdd || opcode==0xde ||
+	    opcode==0x0fb6 || opcode==0x0fb7 || opcode==0x0fbe || opcode==0x0fbf) return true;
 	switch (opcode) {
-		case 0x0f: return next==0xb6 || next==0xb7 || next==0xbe || next==0xbf;
-		case 0xdb: case 0xdf: return next<0xe8 || next>0xf7;      // not fucomi/fcomi
-		default: return ((next>>3)&7)==2;                         // not
+		case 0xdb: case 0xdf: return op.modrm<0xe8 || op.modrm>0xf7;   // not fucomi/fcomi
+		case 0xf6: case 0xf7: return ((op.modrm>>3)&7)==2;             // not
 	}
+	return false;
 }
 
 static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,PhysPt start,Bitu max_opcodes) {
@@ -194,9 +193,6 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		// leave room for the longest instruction, the block's exits and the
 		// out-of-line code its checks branch to
 		if ((Bitu)(cache.pos-code_start)+dyn_tail_size()>CACHE_MAXSIZE-4096) break;
-		// Init prefixes
-		decode.big_addr=cpu.code.big;
-		decode.big_op=cpu.code.big;
 		decode.seg_prefix=0;
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;
@@ -210,23 +206,16 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.op_host_start=cache.pos;
 		decode.ir_op=((decode.op_start^decode.code_start)>>12) ? nullptr : ir_at(decode.op_start&4095);
 		decode.flags_live=decode.ir_op ? decode.ir_op->live_out : (uint8_t)FLG_ALL;
-restart_prefix:
-		Bitu opcode;
-		if (!decode.page.invmap) opcode=decode_fetchb();
-		else {
-			// some entries in the invalidation map, see if the next
-			// instruction is known to be modified a lot
-			if (decode.page.index<4096) {
-				if (GCC_UNLIKELY(decode.page.invmap[decode.page.index]>=4)) goto illegalopcode;
-				opcode=decode_fetchb();
-			} else {
-				// switch to the next page
-				opcode=decode_fetchb();
-				if (GCC_UNLIKELY(decode.page.invmap && 
-					(decode.page.invmap[decode.page.index-1]>=4))) goto illegalopcode;
-			}
-		}
-		decode.keeps_flags=dyn_keeps_flags(opcode);
+		DynHeadFetch fetch;
+		if (ir_decode_head(fetch,cpu.code.big,decode.head)==IMM_BAD) goto illegalopcode;
+		decode.big_op=decode.head.big_op;
+		decode.big_addr=decode.head.big_addr;
+		if (decode.head.seg!=IR_NO_SEG) dyn_segprefix(decode.head.seg);
+		if (decode.head.rep) decode.rep=decode.head.rep==0xf2 ? REP_NZ : REP_Z;
+		if (decode.head.lock_next && CPU_ArchitectureType>=CPU_ARCHTYPE_80186 &&
+			!CPU_LockPrefixValid(decode.op_start+decode.head.lock_next,LockPrefixRead)) goto illegalopcode;
+		decode.keeps_flags=dyn_keeps_flags(decode.head);
+		const Bitu opcode=decode.head.opcode>0xff ? 0x0f : decode.head.opcode;
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
 		case 0x00:dyn_dop_ebgb(DOP_ADD);break;
@@ -300,13 +289,6 @@ restart_prefix:
 		case 0x1f:dyn_pop_seg(DRC_SEG_DS);break;
 
 		// segment prefixes
-		case 0x26:dyn_segprefix(DRC_SEG_ES);goto restart_prefix;
-		case 0x2e:dyn_segprefix(DRC_SEG_CS);goto restart_prefix;
-		case 0x36:dyn_segprefix(DRC_SEG_SS);goto restart_prefix;
-		case 0x3e:dyn_segprefix(DRC_SEG_DS);goto restart_prefix;
-		case 0x64:dyn_segprefix(DRC_SEG_FS);goto restart_prefix;
-		case 0x65:dyn_segprefix(DRC_SEG_GS);goto restart_prefix;
-
 //		case 0x27: DAA missing
 //		case 0x2f: DAS missing
 //		case 0x37: AAA missing
@@ -315,7 +297,7 @@ restart_prefix:
 		// dual opcodes
 		case 0x0f:
 		{
-			Bitu dual_code=decode_fetchb();
+			const Bitu dual_code=decode.head.opcode&0xff;
 			switch (dual_code) {
 				case 0x00:
 					if ((reg_flags & FLAG_VM) || (!cpu.pmode)) goto illegalopcode;
@@ -427,14 +409,6 @@ restart_prefix:
 
 //		case 0x62: BOUND missing
 //		case 0x61: ARPL missing
-
-		case 0x66:decode.big_op=!cpu.code.big;goto restart_prefix;
-		case 0x67:decode.big_addr=!cpu.code.big;goto restart_prefix;
-		case 0xf0:	// lock
-			if (CPU_ArchitectureType >= CPU_ARCHTYPE_80186 &&
-				!CPU_LockPrefixValid(decode.code, LockPrefixRead))
-				goto illegalopcode;
-			goto restart_prefix;
 
 		// 'push imm8/16/32'
 		case 0x68:
@@ -727,13 +701,6 @@ restart_prefix:
 
 
 		// repeat prefixes
-		case 0xf2:
-			decode.rep=REP_NZ;
-			goto restart_prefix;
-		case 0xf3:
-			decode.rep=REP_Z;
-			goto restart_prefix;
-
 		case 0xf5:		//CMC
 			gen_call_function_raw(dynrec_cmc);
 			break;
