@@ -95,6 +95,7 @@ Bits CPU_Core_Dynrec_Run(void);
 void CPU_Core_Dynrec_PagingChanged(void);
 Bitu CPU_Core_Dynrec_LargestBlock(void);
 Bitu CPU_Core_Dynrec_IrMismatches(void);
+Bitu CPU_Core_Dynrec_Retranslations(void);	// blocks run that found they need translating again, for tests
 Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin);	// bytes of guest code the block takes, for tests
 Bitu CPU_Core_Dynrec_LargestTailEntry(void);	// bytes of code in the largest block, for tests
 Bits CPU_Core_Dynrec_Trap_Run(void);

@@ -324,6 +324,51 @@ TEST_F(DynrecTest, X87StackReachesMemoryBeforeHelperOp)
     EXPECT_EQ(fpu.sw.top, 0u);
 }
 
+/* A block keeping the x87 stack in host registers is translated for the TOP
+   and rounding control it was entered with; entered with others, the same
+   fistp must still store ST(0) rounded as the control word says. */
+TEST_F(DynrecTest, X87BlockFollowsTopAndRoundingAtEntry)
+{
+    struct Entry { unsigned top, rc; double v; int32_t want; };
+    const struct { Entry first, then; } cases[] = {
+        {{7, 0, 2.5, 2}, {2, 0, 6.5, 6}},    // TOP differs
+        {{2, 0, 1.5, 2}, {2, 3, 7.75, 7}},   // RC differs
+        {{2, 0, 1.5, 2}, {2, 2, 1.25, 2}},
+        {{6, 0, 1.5, 2}, {1, 1, -1.5, -2}},  // both
+    };
+    for (const auto& c : cases) {
+        CPU_Core_Dynrec_Cache_Reset();  // translated for the first entry
+        for (const Entry& e : {c.first, c.then}) {
+            FPU_FINIT();
+            fpu.cw.reg = uint16_t(0x37f | e.rc << 10);
+            fpu.sw.top = e.top;
+            fpu.regs[e.top].v = e.v;
+            fpu.use80[e.top] = false;
+            fpu.regvalid[e.top] = true;
+            Run({0xdb, 0x1e, 0x20, 0x00});  // fistp dword [0x20]
+            EXPECT_EQ(int32_t(mem_readd(DATA + 0x20)), e.want) << "TOP " << e.top << " RC " << e.rc;
+            EXPECT_EQ(fpu.sw.top, (e.top + 1) & 7u);
+        }
+    }
+}
+
+/* A block entered with TOP alternating was retranslated on every entry,
+   costing Quake 4.6% more host instructions; it is retranslated once. */
+TEST_F(DynrecTest, X87BlockEnteredWithVaryingTopRetranslatesOnce)
+{
+    const Bitu before = CPU_Core_Dynrec_Retranslations();
+    for (unsigned k = 0; k < 8; k++) {
+        FPU_FINIT();
+        fpu.sw.top = k & 1 ? 3 : 5;
+        fpu.regs[fpu.sw.top].v = 1.0;
+        fpu.use80[fpu.sw.top] = false;
+        fpu.regvalid[fpu.sw.top] = true;
+        Run({0xdb, 0x1e, 0x20, 0x00});
+        EXPECT_EQ(mem_readd(DATA + 0x20), 1u);
+    }
+    EXPECT_EQ(CPU_Core_Dynrec_Retranslations() - before, 1u);
+}
+
 /* Register-to-register x87 arithmetic is one host instruction once the
    stack is in host registers. */
 TEST_F(DynrecTest, X87StackOpsAreOneInstruction)
@@ -435,7 +480,8 @@ template <typename RunCode> static void X87SequencesMatchNormalCore(bool big, Ph
                 }
                 break;
             default:
-                switch (pick(4)) {
+                switch (pick(5)) {
+                case 4: code.insert(code.end(), {0xfc}); break;          // cld, which writes the stack back
                 case 3: code.insert(code.end(), {0x43, 0x75, 0x00}); break;  // inc bx; jnz $+2
                 case 0: code.insert(code.end(), {0x43}); break;          // inc bx
                 case 1: code.insert(code.end(), {0xeb, 0x00}); break;    // jmp $+2, a block end

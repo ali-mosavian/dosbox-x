@@ -120,6 +120,8 @@ enum BlockReturnDynRec {
 #define SMC_CURRENT_BLOCK	0xffff
 
 
+static Bitu retranslations;
+
 static void IllegalOptionDynrec(const char* msg) {
 	E_Exit("DynrecCore: illegal option in %s",msg);
 }
@@ -394,7 +396,11 @@ run_block:
 			return CPU_Core_Normal_Run();
 
 		case BR_Retranslate:
-			if (cache.block.running) cache.block.running->Clear();
+			retranslations++;
+			if (cache.block.running) {
+				dyn_fpu_stack_varies(*cache.block.running);
+				cache.block.running->Clear();
+			}
 			break;
 
 		case BR_Link1:
@@ -455,6 +461,10 @@ Bitu CPU_Core_Dynrec_LargestBlock(void) {
 	return cache_largest_block;
 }
 
+Bitu CPU_Core_Dynrec_Retranslations(void) {
+	return retranslations;
+}
+
 Bitu CPU_Core_Dynrec_IrMismatches(void) {
 	return ir.mismatches;
 }
@@ -481,5 +491,6 @@ void CPU_Core_Dynrec_Cache_Close(void) {
 
 void CPU_Core_Dynrec_Cache_Reset(void) {
 	cache_reset();
+	dyn_fpu_stack_forget_varies();
 }
 #endif

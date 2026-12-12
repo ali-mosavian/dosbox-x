@@ -278,7 +278,7 @@ static void region_x87_emit(const RegionNode &n,HostReg d) {
 		case RX_OUT: dyn_fpu_stack_out(n.g,d,n.imm!=0); break;
 		case RX_POP: dyn_fpu_popst(); break;
 		case RX_REG: dyn_fpu_stack_reg(n.g,n.scale,n.imm); break;
-		case RX_STSW: gen_fpu_status(d,decode.fpu_stack.top); break;
+		case RX_STSW: gen_fpu_status(d,decode.fpu_stack.top,decode.fpu_stack.mem_top); break;
 		default: dyn_fpu_stack_flush(); break;
 	}
 }

@@ -81,11 +81,9 @@ static bool dyn_fpu_loads_cw(const DynIrOp &op) {
 	return (op.opcode==0xd9 && (which==4 || which==5)) || (op.opcode==0xdd && (which==4 || which==6));
 }
 
-// Leaves the block where the x87 op at op_start would run, unless the
-// exception masks are those the block is translated for. A block that
-// changed them itself goes on in one translated from there; any other is
-// retranslated.
-static void dyn_fpu_check_masks(void)
+// FC_OP1 = nonzero unless the exception masks are those the block is
+// translated for.
+static void dyn_fpu_masks_differ(void)
 {
 	gen_mov_word_to_reg(FC_OP1,&fpu.cw.reg,false);
 	gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask);
@@ -95,6 +93,16 @@ static void dyn_fpu_check_masks(void)
 		gen_add_imm(FC_OP1,1);
 		gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask+1);
 	}
+}
+
+// Leaves the block where the x87 op at op_start would run, unless the
+// exception masks are those the block is translated for, and, where the
+// block keeps the x87 stack in host registers and has not loaded the control
+// word, TOP and the rounding control too. A block that changed them itself
+// goes on in one translated from there; any other is retranslated.
+static void dyn_fpu_check_masks(void)
+{
+	if (!dyn_fpu_stack_state_differs()) dyn_fpu_masks_differ();
 	const Bitu i=dyn_add_save_info(decode.fpu_masks_loaded ? fpu_resume : fpu_retranslate,
 	                               gen_create_branch_long_nonzero(FC_OP1,true));
 	save_info_dynrec[i].cycles=decode.cycles-1;
@@ -218,6 +226,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 
 	// start with the cycles check
 	dyn_fpu_stack_reset();
+	dyn_fpu_stack_unchecked();
 	gen_mov_word_to_reg(FC_RETOP,&CPU_Cycles,true);
 	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(FC_RETOP));
 
@@ -226,6 +235,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	decode.fpu_masked=(fpu.cw.reg & FPUStatusWord::exceptionMask)==FPUStatusWord::exceptionMask;
 	decode.fpu_masks_checked=false;
 	decode.fpu_masks_loaded=false;
+	decode.fpu_state_assumed=dyn_fpu_stack_may_assume(decode.page.code,decode.page.index);
 	const uint8_t* const code_start=cache.pos;
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the
@@ -652,7 +662,10 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 			                                      dyn_fpu_esc4,dyn_fpu_esc5,dyn_fpu_esc6,dyn_fpu_esc7};
 			dyn_fpu_pre_instruction();
 			if (dyn_fpu_stack_keeps(decode.head)) dyn_fpu_stack_translate();
-			else escape[opcode-0xd8]();
+			else {
+				escape[opcode-0xd8]();
+				dyn_fpu_stack_unchecked();
+			}
 			dyn_fpu_post_instruction((uint16_t)(((opcode-0xd8) << 8) | (decode.modrm.mod << 6) |
 			                                    (decode.modrm.reg << 3) | decode.modrm.rm));
 			break;

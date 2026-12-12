@@ -101,6 +101,8 @@ struct DynFpuStack {
 	uint8_t written;	// loaded slots whose value memory does not have yet
 	uint8_t freed;		// slots popped and not written since
 	uint8_t reg[8];
+	int8_t mem_top;		// TOP in memory where generated code checked it, -1 if unknown
+	int8_t rc;			// the rounding control likewise
 };
 
 // decoding information used during translation of a code block
@@ -121,6 +123,7 @@ static struct DynDecodeDynRec {
 	bool fpu_masked;		// the block is translated for all x87 exceptions masked
 	bool fpu_masks_checked;	// generated code checked the masks agree with fpu_masked since they last changed
 	bool fpu_masks_loaded;	// an x87 op of this block loaded the control word
+	bool fpu_state_assumed;	// the block may be translated for TOP and the rounding control at its entry
 	DynFpuStack fpu_stack;
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier

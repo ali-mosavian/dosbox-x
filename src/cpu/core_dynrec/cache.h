@@ -464,6 +464,7 @@ public:
     uint8_t* invalidation_map = NULL;
     CodePageHandlerDynRec* next = NULL; // page linking
     CodePageHandlerDynRec* prev = NULL; // page linking
+    Bitu GetPhysPage(void) const { return phys_page; }
 private:
     PageHandler* old_pagehandler = NULL;
 

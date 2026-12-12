@@ -1546,9 +1546,27 @@ static void gen_fpu_unmasked_pending(HostReg dst) {
 	cache_addd( UBFM(dst, dst, 0, 5) );                       // and dst, dst, #0x3f
 }
 
-// d = fpu.regs[TOP+slot].v
-static void gen_fpu_load_slot(uint32_t d,Bitu slot) {
+// dst = nonzero unless the exception masks are all set, TOP is top and the
+// rounding control rc
+static void gen_fpu_state_differs(HostReg dst,Bitu top,Bitu rc) {
+	const uint32_t cw=gen_fpu_offset(&fpu.cw.reg);
+	if (gen_fpu_offset(&fpu.sw.reg)!=cw+2) IllegalOptionDynrec("gen_fpu_state_differs");
 	gen_fpu_base();
+	cache_addd( LDR_IMM(dst, fpu_base, cw) );	// the control word, the status word above it
+	gen_mov_dword_to_reg_imm(temp3,FPUStatusWord::exceptionMask | fpu.cw.RC.mask | ((uint32_t)fpu.sw.top.mask << 16));
+	cache_addd( AND_REG_LSL_IMM(dst, dst, temp3, 0) );
+	gen_mov_dword_to_reg_imm(temp3,FPUStatusWord::exceptionMask | (uint32_t)(rc << 10) | (uint32_t)(top << 27));
+	cache_addd( EOR_REG_LSL_IMM(dst, dst, temp3, 0) );
+}
+
+// d = fpu.regs[TOP+slot].v, TOP being mem_top unless that is -1
+static void gen_fpu_load_slot(uint32_t d,Bitu slot,int mem_top) {
+	gen_fpu_base();
+	if (mem_top>=0) {
+		const uint32_t off=gen_fpu_offset(&fpu.regs[(mem_top+slot)&7]);
+		cache_addd( 0xfd400000 + d + (fpu_base << 5) + ((off/8) << 10) );   // ldr d, [fpu_base, #off]
+		return;
+	}
 	gen_fpu_top(temp3);
 	gen_fpu_index(temp3,temp3,slot);
 	cache_addd( 0xfc607800 + d + (fpu_base << 5) + (temp3 << 16) );   // ldr d, [fpu_base, temp3, lsl #3]
@@ -1556,13 +1574,31 @@ static void gen_fpu_load_slot(uint32_t d,Bitu slot) {
 
 // For each slot s of the stack at TOP: fpu.regs[TOP+s] = d-register reg[s],
 // use80 clear and regvalid set if s is in written, regvalid clear if it is
-// only in freed. Then TOP += top.
-static void gen_fpu_writeback(const uint8_t reg[8],uint8_t written,uint8_t freed,Bitu top) {
+// only in freed. Then TOP += top. TOP is mem_top unless that is -1.
+static void gen_fpu_writeback(const uint8_t reg[8],uint8_t written,uint8_t freed,Bitu top,int mem_top) {
 	gen_fpu_base();
+	if (written) cache_addd( MOVZ(HOST_x9, 1, 0) );
+	if (mem_top>=0) {
+		for (Bitu s=0;s<8;s++) {
+			if (!(((written|freed)>>s)&1)) continue;
+			const Bitu i=(mem_top+s)&7;
+			if ((written>>s)&1) {
+				cache_addd( 0xfd000000 + reg[s] + (fpu_base << 5) + ((gen_fpu_offset(&fpu.regs[i])/8) << 10) );  // str d, [fpu_base, #off]
+				cache_addd( STRB_IMM(HOST_zr, fpu_base, gen_fpu_offset(&fpu.use80[i])) );
+			}
+			cache_addd( STRB_IMM((written>>s)&1 ? HOST_x9 : HOST_zr, fpu_base, gen_fpu_offset(&fpu.regvalid[i])) );
+		}
+		if (top) {
+			cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+			cache_addd( MOVZ(HOST_x13, (mem_top+top)&7, 0) );
+			cache_addd( BFI(temp3, HOST_x13, 11, 3) );
+			cache_addd( STRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+		}
+		return;
+	}
 	gen_fpu_top(temp3);
 	gen_fpu_field(temp2,&fpu.use80[0]);
 	gen_fpu_field(HOST_x17,&fpu.regvalid[0]);
-	if (written) cache_addd( MOVZ(HOST_x9, 1, 0) );
 	for (Bitu s=0;s<8;s++) {
 		if (!(((written|freed)>>s)&1)) continue;
 		gen_fpu_index(HOST_x13,temp3,s);
@@ -1590,13 +1626,17 @@ static Bitu gen_fpu_writeback_size(uint8_t written,uint8_t freed,Bitu top) {
 	return 4*n;
 }
 
-// dst = the status word with TOP + top in place of TOP
-static void gen_fpu_status(HostReg dst,Bitu top) {
+// dst = the status word with TOP + top in place of TOP, TOP being mem_top
+// unless that is -1
+static void gen_fpu_status(HostReg dst,Bitu top,int mem_top) {
 	gen_fpu_base();
 	cache_addd( LDRH_IMM(dst, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
 	if (!top) return;
-	cache_addd( UBFM(temp3, dst, 11, 13) );
-	gen_fpu_index(temp3,temp3,top);
+	if (mem_top>=0) cache_addd( MOVZ(temp3, (mem_top+top)&7, 0) );
+	else {
+		cache_addd( UBFM(temp3, dst, 11, 13) );
+		gen_fpu_index(temp3,temp3,top);
+	}
 	cache_addd( BFI(dst, temp3, 11, 3) );
 }
 
@@ -1674,9 +1714,8 @@ static void gen_fpu_compare(uint32_t a,uint32_t b) {
 	cache_addd( STRH_IMM(HOST_w16, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
 }
 
-// dst = d rounded to a dword (or word) as the control word's RC says; NaN and
-// values out of range give the integer indefinite, as the x87 stores.
-static void gen_fpu_to_int(HostReg dst,uint32_t d,bool dword) {
+// d0 = d rounded to an integer as the control word's RC says
+static void gen_fpu_round(uint32_t d) {
 	gen_fpu_base();
 	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
 	cache_addd( UBFM(temp3, temp3, 10, 11) );                         // ubfx temp3, temp3, #10, #2
@@ -1695,10 +1734,23 @@ static void gen_fpu_to_int(HostReg dst,uint32_t d,bool dword) {
 	cache_addd( frint(0x1e64c000) );                                  // up: frintp d0, d
 	cache_addd( 0x14000000 + 2 );                                     // b done
 	cache_addd( frint(0x1e65c000) );                                  // chop: frintz d0, d
-	cache_addd( 0x9e780000 + dst + (fpu_d0 << 5) );                   // done: fcvtzs xdst, d0
+}
+
+// dst = d rounded to a dword (or word) as rounding control rc says, or the
+// control word's RC when rc is -1; NaN and values out of range give the
+// integer indefinite, as the x87 stores.
+static void gen_fpu_to_int(HostReg dst,uint32_t d,bool dword,int rc) {
+	// fcvtns, fcvtms, fcvtps and fcvtzs xdst, d: the four RCs
+	static const uint32_t fcvt[4]={0x9e600000,0x9e700000,0x9e680000,0x9e780000};
+	if (rc<0) {
+		gen_fpu_round(d);
+		d=fpu_d0;
+		rc=FPUControlWord::Chop;
+	}
+	cache_addd( fcvt[rc] + dst + (d << 5) );
 	cache_addd( 0x93400000 + temp3 + (dst << 5) + ((dword ? 31 : 15) << 10) ); // sxtw/sxth xtemp3, xdst
 	cache_addd( 0xeb00001f + (dst << 5) + (temp3 << 16) );            // cmp xdst, xtemp3
-	cache_addd( 0x1e600400 + (fpu_d0 << 16) + (fpu_d0 << 5) );        // fccmp d0, d0, #0, eq: unordered is ne
+	cache_addd( 0x1e600400 + (d << 16) + (d << 5) );                  // fccmp d, d, #0, eq: unordered is ne
 	cache_addd( MOVZ(temp3, 0x8000, dword) );
 	cache_addd( 0x1a800000 + dst + (dst << 5) + (temp3 << 16) );      // csel dst, dst, temp3, eq
 }
