@@ -1731,6 +1731,13 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 			const uint32_t back=where >> 6, len=where & 63;
 			if (len) *(uint32_t*)(pos-back*4)=0x14000000 + len;  // b over the CF code
 		}
+		// last thing emitted and no branch targets its end (shifts have one):
+		// keep the op alone instead of padding it with five nops
+		if (pos+24==cache.pos && flags_type!=t_UNKNOWN && !(flags_type>=t_SHLb && flags_type<=t_DSHRd)) {
+			*(uint32_t*)pos=*(uint32_t*)(pos+8);
+			cache.pos=pos+4;
+			return;
+		}
 		*(uint32_t*)pos=NOP;
 		*(uint32_t*)(pos+4)=NOP;
 		*(uint32_t*)(pos+12)=NOP;

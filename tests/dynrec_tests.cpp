@@ -591,6 +591,21 @@ TEST_F(DynrecTest, LongX87BlockFitsItsCacheBlock)
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(4096 * 3));  // CACHE_MAXSIZE
 }
 
+/* An ALU op whose flags the next op overwrites kept its five dead flag
+   stores as nops: 24 bytes of host code for one instruction. */
+TEST_F(DynrecTest, DeadFlagsLeaveNoPadding)
+{
+    CPU_Core_Dynrec_Cache_Reset();
+    std::vector<uint8_t> code;
+    for (int i = 0; i < 30; i++) code.insert(code.end(), {0x66, 0x01, 0xd8}); // add eax,ebx; a block holds 32
+    reg_eax = 0;
+    reg_ebx = 3;
+    Run(code);
+
+    EXPECT_EQ(reg_eax, 90u);
+    EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(30 * 8 + 256));
+}
+
 /* 32-bit imul multiplies in generated code and calls C only for flags a
    later instruction reads: jo after an overflowing imul, and the one-operand
    form's EDX, which the call's 32-bit return value must not clobber. */

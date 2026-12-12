@@ -673,6 +673,7 @@ static void cache_ensure_allocation(void) {
 }
 
 static void cache_reset(void) {
+	cache_largest_block=0;
 	if (cache_initialized) {
 		for (;;) {
 			if (cache.used_pages) {
