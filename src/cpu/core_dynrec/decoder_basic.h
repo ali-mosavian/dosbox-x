@@ -102,6 +102,7 @@ static struct DynDecodeDynRec {
 	Bitu flags_type;		// lazy flags type the instruction at flags_op_start sets
 	PhysPt flags_op_start;
 	bool keeps_flags;		// the instruction at op_start leaves the lazy flags alone
+	const DynIrOp* ir_op;	// the instruction at op_start in the instruction list, if there
 	uint8_t flags_live;		// FLG_ flags code after the instruction at op_start may read
 	const uint8_t* op_host_start;	// cache.pos when the instruction at op_start began
 	bool fpu_cr0_checked;	// an x87 op of this block checked CR0, which no later one in it can change
@@ -406,7 +407,7 @@ static void dyn_skip_ea(void) {
 		uint8_t b(void) { return decode_fetchb(); }
 		void skip(Bitu n) { while (n--) decode_fetchb(); }
 	} fetch;
-	flags_scan_skip_ea(fetch,(uint8_t)((decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm),decode.big_addr);
+	ir_skip_ea(fetch,(uint8_t)((decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm),decode.big_addr);
 }
 
 

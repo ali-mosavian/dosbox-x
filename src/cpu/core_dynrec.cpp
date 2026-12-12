@@ -449,8 +449,8 @@ Bitu CPU_Core_Dynrec_LargestBlock(void) {
 	return cache_largest_block;
 }
 
-Bitu CPU_Core_Dynrec_FlagsScanMismatches(void) {
-	return flags_scan.mismatches;
+Bitu CPU_Core_Dynrec_IrMismatches(void) {
+	return ir.mismatches;
 }
 
 void CPU_Core_Dynrec_TranslateAt(PhysPt lin) {

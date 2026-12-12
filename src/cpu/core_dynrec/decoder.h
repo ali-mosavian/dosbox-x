@@ -18,7 +18,8 @@
 
 
 
-#include "flags_scan.h"
+#include "ir.h"
+#include "ir_flags.h"
 #include "decoder_basic.h"
 #include "operators.h"
 #include "decoder_opcodes.h"
@@ -161,8 +162,11 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	decode.block->page.start=(uint16_t)decode.page.index;
 	codepage->AddCacheBlock(decode.block);
 
-	if (GETFLAG(TF)) flags_scan_clear(start&4095);	// a #DB after each instruction shows all flags
-	else flags_scan_run(start,(uint32_t)(start-SegPhys(cs)),codepage->invalidation_map,cpu.code.big);
+	if (GETFLAG(TF)) ir_clear(start&4095);	// a #DB after each instruction shows all flags
+	else {
+		ir_build(start,(uint32_t)(start-SegPhys(cs)),codepage->invalidation_map,cpu.code.big);
+		ir_flags_analyse();
+	}
 
 	InitFlagsOptimization();
 	decode.block->link[0].site=nullptr;
@@ -204,7 +208,8 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.prev_op_start=decode.op_start;
 		decode.op_start=decode.code;
 		decode.op_host_start=cache.pos;
-		decode.flags_live=((decode.op_start^decode.code_start)>>12) ? (uint8_t)FLG_ALL : flags_live_after(decode.op_start&4095);
+		decode.ir_op=((decode.op_start^decode.code_start)>>12) ? nullptr : ir_at(decode.op_start&4095);
+		decode.flags_live=decode.ir_op ? decode.ir_op->live_out : (uint8_t)FLG_ALL;
 restart_prefix:
 		Bitu opcode;
 		if (!decode.page.invmap) opcode=decode_fetchb();
@@ -796,7 +801,7 @@ core_close_block:
 	dyn_closeblock();
 	goto finish_block;
 illegalopcode:
-	flags_scan.expect=4096;	// it may have stopped inside the instruction
+	ir.expect=4096;	// it may have stopped inside the instruction
 	// some unhandled opcode has been encountered
 	dyn_set_eip_last();
 	dyn_reduce_cycles();
@@ -804,15 +809,15 @@ illegalopcode:
 	dyn_closeblock();
 	goto finish_block;
 finish_block:
-	if (!((decode.code^decode.code_start)>>12)) flags_scan_check(decode.code&4095);
+	if (!((decode.code^decode.code_start)>>12)) ir_check(decode.code&4095);
 
 	// setup the correct end-address
 	decode.page.index--;
 	decode.active_block->page.end=(uint16_t)decode.page.index;
-	// the bytes the flags scan read past the block, so that a store to them retranslates it
+	// the bytes the instruction list read past the block, so that a store to them retranslates it
 	if (decode.active_block==decode.block) {
-		for (Bitu i=decode.page.index+1;i<flags_scan.end;i++) decode.page.wmap[i]++;
-		if (flags_scan.end>decode.page.index+1) decode.block->page.end=(uint16_t)(flags_scan.end-1);
+		for (Bitu i=decode.page.index+1;i<ir.end;i++) decode.page.wmap[i]++;
+		if (ir.end>decode.page.index+1) decode.block->page.end=(uint16_t)(ir.end-1);
 	}
 //	LOG_MSG("Created block size %d start %d end %d",decode.block->cache.size,decode.block->page.start,decode.block->page.end);
 

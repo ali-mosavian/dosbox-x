@@ -624,7 +624,7 @@ TEST_F(DynrecTest, LoopCounterFlagsLeftDead)
     EXPECT_EQ(reg_ecx, 0u);
     EXPECT_EQ(reg_edi, 240u);
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(10 * 4 * 8 + 256));
-    EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches(), 0u);
+    EXPECT_EQ(CPU_Core_Dynrec_IrMismatches(), 0u);
 }
 
 /* A block drops dec's carry because the code after it clears the flags; when
@@ -650,19 +650,19 @@ TEST_F(DynrecTest, StoreAfterBlockRetranslatesItsFlags)
     }
 
     EXPECT_EQ(reg_dx, 0xffff);
-    EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches(), 0u);
+    EXPECT_EQ(CPU_Core_Dynrec_IrMismatches(), 0u);
 }
 
-/* The flags scan splits random code into the instructions the translator
-   decodes, in 16- and 32-bit code: a scan that splits it otherwise gives
-   liveness to the wrong instructions. */
-TEST_F(DynrecTest, ScanSplitsCodeAsTranslatorDoes)
+/* The instruction list splits random code into the instructions the
+   translator decodes, in 16- and 32-bit code: a list that splits it otherwise
+   gives liveness to the wrong instructions. */
+TEST_F(DynrecTest, InstructionListSplitsCodeAsTranslatorDoes)
 {
     const PhysPt base = (CODE_SEG << 4) + CODE_OFF;
     const bool saved_big = cpu.code.big;
     std::mt19937 rng(1);
     SegSet16(cs, CODE_SEG);
-    const Bitu before = CPU_Core_Dynrec_FlagsScanMismatches();
+    const Bitu before = CPU_Core_Dynrec_IrMismatches();
     for (int i = 0; i < 4000; i++) {
         cpu.code.big = i & 1;
         CPU_Core_Dynrec_Cache_Reset();
@@ -677,7 +677,7 @@ TEST_F(DynrecTest, ScanSplitsCodeAsTranslatorDoes)
     }
     cpu.code.big = saved_big;
     CPU_Core_Dynrec_Cache_Reset();
-    EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches() - before, 0u);
+    EXPECT_EQ(CPU_Core_Dynrec_IrMismatches() - before, 0u);
 }
 
 /* F6 /1 and F7 /1, undocumented aliases of test, take an immediate. The
