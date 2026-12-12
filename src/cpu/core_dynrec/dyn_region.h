@@ -30,7 +30,7 @@
 enum RegionKind : uint8_t {
 	RK_CONST,		// imm
 	RK_GUEST,		// guest register g as it is in its host register
-	RK_SEGBASE,		// Segs.phys[g]
+	RK_SEGBASE,		// Segs.phys[g], or for g REGION_STACK_MASK and _NOTMASK cpu.stack.mask and notmask
 	RK_ALU,			// a alu b
 	RK_ALUI,		// a alu imm
 	RK_SHIFTI,		// a shifted by imm (1-31)
@@ -64,6 +64,7 @@ struct RegionInsn {
 };
 
 enum { REGION_MAX_NODES=256, REGION_MAX_INSNS=32, REGION_NONE=-1 };
+enum { REGION_STACK_MASK=6, REGION_STACK_NOTMASK=7 };
 
 static struct {
 	RegionNode node[REGION_MAX_NODES];
@@ -225,6 +226,28 @@ static int16_t region_moffs(void) {
 	                  region_const(decode_fetchd()));
 }
 
+// ESP moved by delta within the stack's size, and the linear address of the
+// stack top: the moved one for a push, the old one for a pop.
+struct RegionStack {
+	int16_t esp;
+	int16_t addr;
+};
+
+static RegionStack region_stack_move(int32_t delta) {
+	const int16_t esp=region_guest(DRC_REG_ESP), mask=region_segbase(REGION_STACK_MASK);
+	const int16_t moved=region_alu(RA_AND,region_alu(RA_ADD,esp,region_const((uint32_t)delta)),mask);
+	RegionStack s;
+	s.esp=region_alu(RA_OR,region_alu(RA_AND,esp,region_segbase(REGION_STACK_NOTMASK)),moved);
+	s.addr=region_alu(RA_ADD,region_segbase(DRC_SEG_SS),delta<0 ? moved : region_alu(RA_AND,esp,mask));
+	return s;
+}
+
+static void region_push(int16_t v) {
+	const RegionStack s=region_stack_move(-4);
+	region_store(s.addr,v,4);
+	region_put(DRC_REG_ESP,s.esp);
+}
+
 static void region_rm_write(const RegionRm &rm,int16_t v) {
 	if (rm.addr==REGION_NONE) region_put(decode.modrm.rm,v);
 	else region_store(rm.addr,v,4);
@@ -250,6 +273,7 @@ static bool region_can_lift(void) {
 	switch (o) {
 		case 0x81: case 0x83: return which!=2 && which!=3;
 		case 0x85: case 0x89: case 0x8b: case 0x90: case 0xa1: case 0xa3: case 0xa9: return true;
+		case 0x68: case 0x6a: return true;
 		case 0x8d: return mod!=3;
 		case 0xc7: return which==0;
 		case 0xc1:
@@ -258,6 +282,7 @@ static bool region_can_lift(void) {
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: return true;
 	}
 	if (o>=0xb8 && o<=0xbf) return true;
+	if (o>=0x50 && o<=0x5f) return true;	// push, pop
 	if (o>=0x40 && o<=0x4f) return !(decode.flags_live & (FLG_ALL & ~FLG_CF));	// inc, dec
 	return false;
 }
@@ -304,6 +329,17 @@ static void region_lift(void) {
 		region_put_byte(o&7,region_const(decode_fetchb()));
 		return;
 	}
+	if (o>=0x50 && o<=0x57) {
+		region_push(region_guest(o&7));
+		return;
+	}
+	if (o>=0x58 && o<=0x5f) {
+		const RegionStack s=region_stack_move(4);
+		const int16_t v=region_load(s.addr,4);
+		region_put(DRC_REG_ESP,s.esp);
+		region_put(o&7,v);	// pop esp keeps the value popped
+		return;
+	}
 	switch (o) {
 		case 0x81: case 0x83: {
 			const RegionRm rm=region_rm();
@@ -330,6 +366,12 @@ static void region_lift(void) {
 		}
 		case 0x8b:
 			region_put(reg,region_rm().value);
+			return;
+		case 0x68:
+			region_push(region_const(decode_fetchd()));
+			return;
+		case 0x6a:
+			region_push(region_const((uint32_t)(int32_t)(int8_t)decode_fetchb()));
 			return;
 		case 0x88:
 			if (decode.modrm.mod==3) region_put_byte(decode.modrm.rm,region_byte_reg(reg));

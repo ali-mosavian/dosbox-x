@@ -112,7 +112,9 @@ static void region_coalesce(void) {
 		for (Bitu m=0;m<(Bitu)v && ok;m++)		// the old value, read past v
 			if (region.node[m].kind==RK_GUEST && region.node[m].g==put.g && region_alloc.live[m] &&
 			    region_alloc.last_use[m]>v) ok=false;
-		for (Bitu m=v+1;m<p && ok;m++) if (region_writes_guest(m,put.g)) ok=false;
+		// nor across an access that may fault, which must see the guest register unwritten
+		for (Bitu m=v+1;m<p && ok;m++)
+			if (region_writes_guest(m,put.g) || region.node[m].kind==RK_LOAD || region.node[m].kind==RK_STORE) ok=false;
 		if (ok) region_alloc.home[v]=pinned_guest_reg[put.g];
 	}
 	// guest register reads use the register itself unless it is written before their last use
@@ -301,7 +303,8 @@ static void region_emit(void) {
 			if (d!=pinned_guest_reg[n.g]) cache_addd( MOV_REG_LSL_IMM(d, pinned_guest_reg[n.g], 0) );
 			break;
 		case RK_SEGBASE:
-			gen_mov_word_to_reg(d,&Segs.phys[n.g],true);
+			gen_mov_word_to_reg(d,n.g==REGION_STACK_MASK ? (void*)&cpu.stack.mask :
+			                      n.g==REGION_STACK_NOTMASK ? (void*)&cpu.stack.notmask : (void*)&Segs.phys[n.g],true);
 			break;
 		case RK_ALU:
 			if (region_is_const(n.b) && (n.op==RA_ADD || n.op==RA_SUB))

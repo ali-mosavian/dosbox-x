@@ -1418,7 +1418,7 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
         const auto rand32 = [&]() { return pick(2) ? uint32_t(rng()) : uint32_t(pick(5)) - 2; };
         for (int n = 0; n < 30; n++) {
             const uint8_t d = dst[pick(5)];
-            switch (pick(18)) {
+            switch (pick(19)) {
             case 0: case 1: { // alu r/m,r and r,r/m: add or adc sbb and sub xor cmp
                 const uint8_t op = uint8_t(pick(8) << 3), mem = uint8_t(pick(2));
                 if (pick(2)) { code.push_back(uint8_t(op | 1)); rm(src(), mem, d); }
@@ -1471,6 +1471,14 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
                 default: code.insert(code.end(), {uint8_t(0xb0 + pick(8)), uint8_t(rng())}); break;
                 }
                 break;
+            case 17: // push, pop
+                switch (pick(4)) {
+                case 0: code.push_back(uint8_t(0x50 + src())); break;
+                case 1: code.push_back(0x68); imm32(rand32()); break;
+                case 2: code.insert(code.end(), {0x6a, uint8_t(rng())}); break;
+                default: code.push_back(uint8_t(0x58 + d)); break;
+                }
+                break;
             case 16: // mov al/eax,[moffs] and back
                 code.push_back(uint8_t(0xa0 + pick(4)));
                 imm32(data + 4 * pick(12) + (pick(8) ? 0 : 1));
@@ -1493,7 +1501,13 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
             Write(Code, code);
             for (unsigned k = 0; k < 16; k++) mem_writed(data + 4 * k, mem[k]);
             for (unsigned k = 0; k < 8; k++) cpu_regs.regs[k].dword[DW_INDEX] = regs[k];
-            reg_esp = Stack;
+            const bool small_stack = (round & 3) == 3;
+            cpu.stack.mask = small_stack ? 0xffff : 0xffffffff;
+            cpu.stack.notmask = ~cpu.stack.mask;
+            reg_esp = small_stack ? 0x12348010 : Stack; // a 16-bit stack at 8010h
+            // the final pushfd writes where a pop reads, so each run starts from the same stack
+            const PhysPt top = small_stack ? 0x8010 : Stack;
+            for (PhysPt k = top - 0x100; k < top + 0x100; k += 4) mem_writed(k, k * 0x9e3779b9u);
             reg_esi = regs[6] & 3;
             reg_edi = data;
             CPU_SetFlags(regs[0], FMASK_TEST);
@@ -1543,6 +1557,40 @@ TEST_F(PagedDynrecTest, FaultInRegionKeepsEarlierInstructions)
         EXPECT_EQ(reg_ebx, 0x77u);
         EXPECT_EQ(reg_ecx, 0x10u);
     }
+}
+
+/* A push whose write faults leaves ESP as it was. The region moved ESP
+   before the write, so the fault frame held ESP 4 low and Quake quit at
+   start. Runs at ring 3, so the frame goes to the ring 0 stack. */
+TEST_F(PagedDynrecTest, FaultingPushInRegionKeepsEsp)
+{
+    const PhysPt tss = 0x14000;
+    const uint32_t user[] = {0x0000ffff, 0x00cffa00, 0x0000ffff, 0x00cff200, // ring 3 code and data
+                             (tss << 16) | 0x67, 0x00008900 | (tss >> 16)};    // 32-bit tss
+    for (unsigned i = 0; i < 6; i++) phys_writed(Gdt + 24 + i * 4, user[i]);
+    cpu.gdt.SetLimit(47);
+    phys_writed(tss + 4, Stack); // esp0
+    phys_writed(tss + 8, 0x10);  // ss0
+    ASSERT_FALSE(CPU_LTR(0x28));
+    phys_writed(PageDir, PageTable | 7);
+    for (PhysPt page = 0; page < 0x400000; page += 4096) Map(page, page == Missing ? 0 : page);
+    for (PhysPt page = 0; page < 0x400000; page += 4096)
+        if (page != Missing) phys_writed(PageTable + (page >> 12) * 4, page | 7);
+    PAGING_ClearTLB();
+    cpu.cpl = 3;
+    Segs.val[cs] = 0x1b;
+    ASSERT_FALSE(CPU_SetSegGeneral(ss, 0x23));
+    ASSERT_FALSE(CPU_SetSegGeneral(ds, 0x23));
+    Write(Code, {0xb8, 0x01, 0x00, 0x00, 0x00, 0x53, 0xeb, 0xfe}); // mov eax,1; push ebx; jmp $
+    Write(Handler, {0x8b, 0x54, 0x24, 0x10, 0xeb, 0xfe});         // mov edx,[esp+16]: the esp pushed
+    reg_esp = Missing + 4;
+
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_eip, Handler + 4);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(reg_eax, 1u);
+    EXPECT_EQ(reg_edx, Missing + 4);
 }
 
 /* A guarded helper that faulted part way through (pushad here) left ESP
