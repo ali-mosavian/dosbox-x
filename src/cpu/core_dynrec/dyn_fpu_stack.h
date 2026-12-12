@@ -160,19 +160,46 @@ static bool dyn_fpu_stack_handles(const DynIrOp &op) {
 	return false;
 }
 
+// Whether escape esc's memory form reg reads its operand: arithmetic,
+// compares and loads.
+static bool dyn_fpu_mem_reads(Bitu esc,Bitu reg) {
+	return !(esc&1) || reg==0;
+}
+
+// The memory form of escape esc that dyn_fpu_mem_reads, with its operand raw
+// in src (all 64 bits of it for F64).
+static void dyn_fpu_stack_in(Bitu esc,Bitu reg,HostReg src) {
+	const FpuMemType type=dyn_fpu_mem_type(esc);
+	if (esc&1) {
+		gen_fpu_from_raw(type,dyn_fpu_push(),src);
+		return;
+	}
+	gen_fpu_from_raw(type,fpu_d1,src);
+	if (reg==2 || reg==3) {
+		gen_fpu_compare(dyn_fpu_st(0),fpu_d1);
+		if (reg==3) dyn_fpu_popst();
+		return;
+	}
+	gen_fpu_arith(dyn_fpu_st0_op[reg],dyn_fpu_st(0),fpu_d1);
+	dyn_fpu_set(0);
+}
+
+// dst = what the store form of escape esc writes of ST(0): its dword, word or
+// float, or the low or high dword of its double.
+static void dyn_fpu_stack_out(Bitu esc,HostReg dst,bool high) {
+	const FpuMemType type=dyn_fpu_mem_type(esc);
+	const uint32_t st0=dyn_fpu_st(0);
+	if (type==FPU_MEM_I16 || type==FPU_MEM_I32) gen_fpu_to_int(dst,st0,type==FPU_MEM_I32);
+	else gen_fpu_to_raw(type,dst,st0,high);
+}
+
 static void dyn_fpu_stack_mem(Bitu esc,Bitu reg) {
 	const FpuMemType type=dyn_fpu_mem_type(esc);
 	const Bitu size=dyn_fpu_mem_size(type);
-	if (!(esc&1)) {
+	if (dyn_fpu_mem_reads(esc,reg)) {
 		dyn_fpu_read(size);
-		gen_fpu_from_raw(type,fpu_d1);
-		if (reg==2 || reg==3) {
-			gen_fpu_compare(dyn_fpu_st(0),fpu_d1);
-			if (reg==3) dyn_fpu_popst();
-			return;
-		}
-		gen_fpu_arith(dyn_fpu_st0_op[reg],dyn_fpu_st(0),fpu_d1);
-		dyn_fpu_set(0);
+		if (size==8) gen_fpu_raw64(FC_OP1,FC_OP1,FC_OP2);
+		dyn_fpu_stack_in(esc,reg,FC_OP1);
 		return;
 	}
 	if (reg==5) {  // fldcw
@@ -181,26 +208,14 @@ static void dyn_fpu_stack_mem(Bitu esc,Bitu reg) {
 		gen_mov_word_from_reg(FC_OP1,&fpu.cw.reg,false);
 		return;
 	}
-	if (reg==0) {
-		dyn_fpu_read(size);
-		gen_fpu_from_raw(type,dyn_fpu_push());
-		return;
-	}
 	dyn_fill_ea(FC_ADDR);
-	const uint32_t st0=dyn_fpu_st(0);
-	if (type==FPU_MEM_I16 || type==FPU_MEM_I32) {
-		gen_fpu_to_int(FC_OP2,st0,size==4);
-		dyn_write_word(FC_ADDR,FC_OP2,size==4);
-	} else if (type==FPU_MEM_F32) {
-		gen_fpu_to_raw(type,FC_OP2,st0);
-		dyn_write_word(FC_ADDR,FC_OP2,true);
-	} else {
-		gen_protect_addr_reg();
-		gen_fpu_to_raw(type,FC_OP2,st0);
-		dyn_write_word(FC_ADDR,FC_OP2,true);
+	if (size==8) gen_protect_addr_reg();
+	dyn_fpu_stack_out(esc,FC_OP2,false);
+	dyn_write_word(FC_ADDR,FC_OP2,size==4 || size==8);
+	if (size==8) {
 		gen_restore_addr_reg();
 		gen_add_imm(FC_ADDR,4);
-		gen_fpu_to_raw(type,FC_OP2,st0,true);
+		dyn_fpu_stack_out(esc,FC_OP2,true);
 		dyn_write_word(FC_ADDR,FC_OP2,true);
 	}
 	if (reg==3) dyn_fpu_popst();

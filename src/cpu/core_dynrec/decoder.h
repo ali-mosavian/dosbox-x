@@ -259,7 +259,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 			!CPU_LockPrefixValid(decode.op_start+decode.head.lock_next,LockPrefixRead)) goto illegalopcode;
 		decode.keeps_flags=dyn_keeps_flags(decode.head);
 		if (region_take()) continue;
-		if (!dyn_fpu_stack_keeps(decode.head)) dyn_fpu_stack_flush();
+		if (!dyn_fpu_stack_keeps(decode.head)) region_fpu_flush();
 		const Bitu opcode=decode.head.opcode>0xff ? 0x0f : decode.head.opcode;
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'

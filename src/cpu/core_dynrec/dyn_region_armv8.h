@@ -40,7 +40,13 @@ template <typename F> static void region_operands(const RegionNode &n,F f) {
 }
 
 static bool region_has_effect(RegionKind k) {
-	return k==RK_STORE || k==RK_PUT || k==RK_SETVAR || k==RK_FLAGS || k==RK_BRANCH || k==RK_LOAD;	// a load may fault
+	return k==RK_STORE || k==RK_PUT || k==RK_SETVAR || k==RK_FLAGS || k==RK_BRANCH || k==RK_X87 ||
+	       k==RK_LOAD;	// a load may fault
+}
+
+// Whether node n, which has an effect, has a value too.
+static bool region_effect_has_value(const RegionNode &n) {
+	return n.kind==RK_LOAD || (n.kind==RK_X87 && (n.op==RX_OUT || n.op==RX_STSW));
 }
 
 static void* region_var(Bitu g) {
@@ -159,7 +165,7 @@ static bool region_allocate(void) {
 			const HostReg r=region_alloc.home[x];
 			if (region_alloc.last_use[x]==(int16_t)i && r!=REGION_NO_REG && used[r]) used[r]=false;
 		});
-		if (region_alloc.home[i]!=REGION_NO_REG || n.kind==RK_CONST || (region_has_effect(n.kind) && n.kind!=RK_LOAD)) continue;
+		if (region_alloc.home[i]!=REGION_NO_REG || n.kind==RK_CONST || (region_has_effect(n.kind) && !region_effect_has_value(n))) continue;
 		HostReg r=REGION_NO_REG;
 		for (HostReg c : region_pool) if (!used[c]) { r=c; break; }
 		if (r==REGION_NO_REG) return false;
@@ -235,6 +241,7 @@ static Bitu region_stub_size(uint32_t regs) {
 }
 
 static const Bitu REGION_STUB_MAX=(16+2*sizeof(region_pool)/sizeof(region_pool[0]))*4;
+static const Bitu REGION_X87_MAX=64*4;	// bytes an x87 step emits at most, a write-back included
 
 static struct {
 	RegionStub stub[128];
@@ -249,8 +256,31 @@ static bool region_tail_full(void) {
 
 // Bytes the open region and the block's slow paths may still emit.
 static Bitu region_size_bound(void) {
-	return region.nodes*40+region_tail.reserved+
-	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(decode.fpu_stack));
+	// an x87 step changes the stack a slow path writes back
+	const Bitu writeback=region.x87 ? gen_fpu_writeback_size(0xff,0,1) : dyn_fpu_stack_writeback_size(decode.fpu_stack);
+	return region.nodes*40+region.x87*REGION_X87_MAX+region_tail.reserved+
+	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
+}
+
+// x87 steps call the emitters of dyn_fpu_stack.h, which use only scratch
+// registers outside region_pool.
+static void region_x87_emit(const RegionNode &n,HostReg d) {
+	switch (n.op) {
+		case RX_IN: {
+			HostReg src=region_alloc.home[n.a];
+			if (n.b!=REGION_NONE) {
+				gen_fpu_raw64(HOST_x13,src,region_alloc.home[n.b]);
+				src=HOST_x13;
+			}
+			dyn_fpu_stack_in(n.g,n.scale,src);
+			break;
+		}
+		case RX_OUT: dyn_fpu_stack_out(n.g,d,n.imm!=0); break;
+		case RX_POP: dyn_fpu_popst(); break;
+		case RX_REG: dyn_fpu_stack_reg(n.g,n.scale,n.imm); break;
+		case RX_STSW: gen_fpu_status(d,decode.fpu_stack.top); break;
+		default: dyn_fpu_stack_flush(); break;
+	}
 }
 
 static void region_load_code(HostReg d,HostReg addr,Bitu size,bool sign) {
@@ -417,6 +447,9 @@ static void region_emit(void) {
 			s.resume=cache.pos;
 			break;
 		}
+		case RK_X87:
+			region_x87_emit(n,d);
+			break;
 		case RK_PUT: {
 			const HostReg to=gen_pinned_guest(n.g,true);
 			if (n.size<4) cache_addd( BFI(to, region_reg(n.a,temp2), n.scale, n.size*8) );

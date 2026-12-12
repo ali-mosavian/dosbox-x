@@ -45,11 +45,16 @@ enum RegionKind : uint8_t {
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
 	RK_BRANCH,		// compares a with b, or with 0 without b, then reduces the cycles and
 					// branches on host condition imm; only the fall-through's flags follow
+	RK_X87,			// step op of the x87 instruction of escape g, modrm reg scale and rm imm:
+					// raw memory operand a (high dword b), or the high dword out when imm is 1
 	RK_NOP			// a node taken out
 };
 
 enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR, RA_BELOW };	// below: a < b unsigned, 0 or 1
 enum RegionShift : uint8_t { RS_SHL, RS_SHR, RS_SAR };
+// x87 steps: an operand in, a value out to store, a pop after the stores, a
+// register form, the status word out, the stack written back to memory
+enum RegionX87 : uint8_t { RX_IN, RX_OUT, RX_POP, RX_REG, RX_STSW, RX_FLUSH };
 
 struct RegionNode {
 	RegionKind kind;
@@ -77,6 +82,7 @@ static struct {
 	RegionInsn insn[REGION_MAX_INSNS];
 	Bitu insns;
 	Bitu accesses;		// loads and stores, each with a slow path
+	Bitu x87;			// RK_X87 nodes
 	struct {
 		int16_t a,b,res;	// operands and result of the last op that set the flags
 		Bitu type;
@@ -136,11 +142,16 @@ static int16_t region_byte_reg(Bitu r) {
 	return n;
 }
 
-static void region_put_byte(Bitu r,int16_t v) {
+// size bytes of guest register g, from bit at, = v.
+static void region_put_part(Bitu g,int16_t v,Bitu size,Bitu at) {
 	const int16_t n=region_add(RK_PUT,v);
-	region.node[n].g=(uint8_t)(r&3);
-	region.node[n].size=1;
-	region.node[n].scale=(uint8_t)(r&4 ? 8 : 0);
+	region.node[n].g=(uint8_t)g;
+	region.node[n].size=(uint8_t)size;
+	region.node[n].scale=(uint8_t)at;
+}
+
+static void region_put_byte(Bitu r,int16_t v) {
+	region_put_part(r&3,v,1,r&4 ? 8 : 0);
 }
 
 static int16_t region_alu(RegionAlu alu,int16_t a,int16_t b) {
@@ -331,6 +342,14 @@ static void region_rm_write(const RegionRm &rm,int16_t v) {
 	else region_store(rm.addr,v,4);
 }
 
+static bool dyn_fpu_loads_cw(const DynIrOp &op);
+
+// x87 ops once the block has checked CR0 and the exception masks for them,
+// see dyn_fpu_pre_instruction, but not those loading the control word.
+static bool region_x87_lifts(const DynIrOp &h) {
+	return decode.fpu_cr0_checked && decode.fpu_masks_checked && !dyn_fpu_loads_cw(h);
+}
+
 // Whether the instruction in decode.head can be lifted: 32-bit operands and
 // addresses, no rep or lock, and flags code after it does not need from an
 // instruction lifted without them.
@@ -346,6 +365,7 @@ static bool region_can_lift(void) {
 		case 0xc6: return which==0;
 	}
 	if (o>=0xb0 && o<=0xb7) return true;
+	if (o>=0xd8 && o<=0xdf) return region_x87_lifts(h);
 	if (!h.big_op) return false;
 	if (o<0x40 && (o&7)<6) return (o&1) && (((o>>3)!=2 && (o>>3)!=3) || region_adc_lifts());	// 32-bit forms
 	switch (o) {
@@ -374,11 +394,46 @@ static void region_begin_insn(void) {
 	region.insns++;
 }
 
+static int16_t region_x87_step(RegionX87 op,int16_t a=REGION_NONE,int16_t b=REGION_NONE,uint32_t imm=0) {
+	region.x87++;
+	const int16_t n=region_add(RK_X87,a,b,imm);
+	region.node[n].op=op;
+	region.node[n].g=(uint8_t)(decode.head.opcode-0xd8);
+	region.node[n].scale=(uint8_t)decode.modrm.reg;
+	return n;
+}
+
+// The x87 instruction in decode.head as steps on the stack of host registers
+// dyn_fpu_stack.h keeps, its memory operand through the region's accesses.
+static void region_x87(void) {
+	const Bitu esc=decode.head.opcode-0xd8, reg=decode.modrm.reg;
+	if (decode.modrm.mod==3) {
+		if (esc==7) region_put_part(DRC_REG_EAX,region_x87_step(RX_STSW),2,0);	// fnstsw ax
+		else region_x87_step(RX_REG,REGION_NONE,REGION_NONE,decode.modrm.rm);
+		return;
+	}
+	const Bitu size=dyn_fpu_mem_size(dyn_fpu_mem_type(esc));
+	const int16_t addr=region_ea();
+	const auto high=[&]() { return region_alu(RA_ADD,addr,region_const(4)); };
+	if (dyn_fpu_mem_reads(esc,reg)) {
+		const int16_t lo=region_load(addr,size==8 ? 4 : size);
+		region_x87_step(RX_IN,lo,size==8 ? region_load(high(),4) : REGION_NONE);
+		return;
+	}
+	region_store(addr,region_x87_step(RX_OUT),size==8 ? 4 : size);
+	if (size==8) region_store(high(),region_x87_step(RX_OUT,REGION_NONE,REGION_NONE,1),4);
+	if (reg==3) region_x87_step(RX_POP);
+}
+
 // Lifts the instruction region_can_lift accepted.
 static void region_lift(void) {
 	region_begin_insn();
 	const Bitu o=decode.head.opcode;
 	if (decode.head.has_modrm) dyn_get_modrm();
+	if (o>=0xd8 && o<=0xdf) {
+		region_x87();
+		return;
+	}
 	const Bitu reg=decode.modrm.reg;
 	if (o<0x40) {
 		const Bitu which=o>>3;
@@ -558,6 +613,7 @@ static void region_flush(void) {
 	region.nodes=0;
 	region.insns=0;
 	region.accesses=0;
+	region.x87=0;
 	region.code_ptrs=0;
 	region.flags.after=0;
 }
@@ -621,8 +677,14 @@ static bool region_has_room(void) {
 	return region.nodes+16<=REGION_MAX_NODES && region.insns<REGION_MAX_INSNS && !region_tail_full();
 }
 
+// Writes the x87 stack back to memory where the region has reached.
+static void region_fpu_flush(void) {
+	if (region.nodes) region_x87_step(RX_FLUSH);
+	else dyn_fpu_stack_flush();
+}
+
 // Whether a near call or ret in decode.head can end the region, see
-// region_call_near. Like a jcc's, its x87 stack flush goes ahead of the region.
+// region_call_near.
 static bool region_takes_call(void) {
 	const DynIrOp &h=decode.head;
 	return (h.opcode==0xe8 || h.opcode==0xc2 || h.opcode==0xc3) && h.big_op && cpu.code.big && region_has_room();
@@ -662,7 +724,6 @@ static bool region_ret_near(Bitu bytes) {
 // the region so the instruction's template code can follow it.
 static bool region_take(void) {
 	const DynIrOp &h=decode.head;
-	// the x87 stack flush before the jcc goes ahead of the region's code, which leaves it be
 	if (region_is_jcc(h) && region.nodes+2<REGION_MAX_NODES &&
 	    region_branch_compare((BranchTypes)(h.opcode&0xf))!=RC_NONE) return false;	// see region_branch
 	if (region_takes_call()) return false;
@@ -679,6 +740,7 @@ static bool region_take(void) {
 #else
 
 static void region_flush(void) {}
+static void region_fpu_flush(void) { dyn_fpu_stack_flush(); }
 static void region_emit_stubs(void) {}
 static bool region_branch(BranchTypes,DRC_PTR_SIZE_IM &) { return false; }
 static bool region_call_near(uint32_t,uint32_t) { return false; }
