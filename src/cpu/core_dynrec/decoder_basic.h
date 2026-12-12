@@ -908,8 +908,7 @@ static void dyn_fill_link_stubs(void) {
 }
 
 static void region_emit_stubs(void);
-static int region_branch(BranchTypes btype);
-static DRC_PTR_SIZE_IM region_create_branch(uint32_t cond);
+static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site);
 
 static void dyn_closeblock(void) {
 	dyn_fill_link_stubs();

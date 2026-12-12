@@ -40,7 +40,9 @@ enum RegionKind : uint8_t {
 	RK_STORE,		// size bytes of b to linear address a
 	RK_PUT,			// guest register g = a, or its size bytes from bit scale
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
-	RK_BRANCH		// host flags of a compared with b, or with 0 without b; the region's last node
+	RK_BRANCH,		// compares a with b, or with 0 without b, then reduces the cycles and
+					// branches on host condition imm; only the fall-through's flags follow
+	RK_NOP			// a node taken out
 };
 
 enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR };
@@ -76,7 +78,9 @@ static struct {
 		int16_t a,b,res;	// operands and result of the last op that set the flags
 		Bitu type;
 		Bitu after;			// region.insns right after it, 0 for none
+		int16_t before,behind;	// its flags nodes, ahead of and behind its ALU node
 	} flags;
+	DRC_PTR_SIZE_IM branch_site;	// the branch RK_BRANCH emitted
 } region;
 
 static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION_NONE,uint32_t imm=0) {
@@ -180,10 +184,12 @@ static int16_t region_ea(bool addseg=true) {
 static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b) {
 	InvalidateFlags();
 	const bool live=(decode.flags_live & FLG_ALL)!=0;
-	if (live) region_add(RK_FLAGS,a,b,(uint32_t)flags_type);
+	const int16_t before=live ? region_add(RK_FLAGS,a,b,(uint32_t)flags_type) : REGION_NONE;
 	const int16_t res=region_alu(alu,a,b);
 	if (live) {
-		region.node[region_add(RK_FLAGS)].c=res;
+		region.flags.before=before;
+		region.flags.behind=region_add(RK_FLAGS);
+		region.node[region.flags.behind].c=res;
 		RecordFlagsType(flags_type);
 		region.flags.a=a; region.flags.b=b; region.flags.res=res;
 		region.flags.type=flags_type;
@@ -485,19 +491,34 @@ static bool region_is_jcc(const DynIrOp &h) {
 
 static uint32_t region_host_cond(BranchTypes btype);
 
-// Emits the open region ending in the compare the jcc of btype branches on,
-// and returns the host condition it is taken on; or emits it as it is and
-// returns -1.
-static int region_branch(BranchTypes btype) {
+// Whether code at page offset off may read the flags.
+static bool region_flags_read_at(Bitu off) {
+	return (ir_flags_live_in(off) & FLG_ALL)!=0;
+}
+
+// Emits the open region, and when it ends in a compare the jcc of btype can
+// branch on, the cycles and that branch too, returning it in site.
+static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site) {
 	const RegionCompare how=region_branch_compare(btype);
 	if (how==RC_NONE) {
 		region_flush();
-		return -1;
+		return false;
 	}
-	if (how==RC_OPERANDS) region_add(RK_BRANCH,region.flags.a,region.flags.b);
-	else region_add(RK_BRANCH,region.flags.res);
+	// the flags record moves behind the branch when only the fall-through may read it
+	const DynIrOp* jcc=decode.ir_op;
+	const bool taken_reads=!jcc || jcc->target==IR_OFF_PAGE || region_flags_read_at((Bitu)jcc->target);
+	RegionNode record=region.node[region.flags.before];
+	if (!taken_reads) {
+		record.c=region.node[region.flags.behind].c;
+		region.node[region.flags.before].kind=region.node[region.flags.behind].kind=RK_NOP;
+	}
+	const uint32_t cond=region_host_cond(btype);
+	if (how==RC_OPERANDS) region_add(RK_BRANCH,region.flags.a,region.flags.b,cond);
+	else region_add(RK_BRANCH,region.flags.res,REGION_NONE,cond);
+	if (!taken_reads && region_flags_read_at(jcc->off+jcc->len)) region.node[region.nodes++]=record;
 	region_flush();
-	return (int)region_host_cond(btype);
+	site=region.branch_site;
+	return true;
 }
 
 // Lifts the instruction in decode.head into the open region, or else emits
@@ -505,7 +526,7 @@ static int region_branch(BranchTypes btype) {
 static bool region_take(void) {
 	const DynIrOp &h=decode.head;
 	// the x87 stack flush before the jcc goes ahead of the region's code, which leaves it be
-	if (region_is_jcc(h) && region.nodes+1<REGION_MAX_NODES &&
+	if (region_is_jcc(h) && region.nodes+2<REGION_MAX_NODES &&
 	    region_branch_compare((BranchTypes)(h.opcode&0xf))!=RC_NONE) return false;	// see region_branch
 	if (region.nodes+16>REGION_MAX_NODES || region.insns==REGION_MAX_INSNS || region_tail_full() ||
 	    !region_can_lift()) {
@@ -522,8 +543,7 @@ static bool region_take(void) {
 
 static void region_flush(void) {}
 static void region_emit_stubs(void) {}
-static int region_branch(BranchTypes) { return -1; }
-static DRC_PTR_SIZE_IM region_create_branch(uint32_t) { return 0; }
+static bool region_branch(BranchTypes,DRC_PTR_SIZE_IM &) { return false; }
 static bool region_take(void) { return false; }
 static Bitu region_size_bound(void) { return 0; }
 

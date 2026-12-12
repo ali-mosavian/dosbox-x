@@ -49,12 +49,6 @@ static uint32_t region_host_cond(BranchTypes btype) {
 	return cond[btype];
 }
 
-// A branch on the host flags, which gen_fill_branch points at its target.
-static DRC_PTR_SIZE_IM region_create_branch(uint32_t cond) {
-	const DRC_PTR_SIZE_IM at=(DRC_PTR_SIZE_IM)cache.pos;
-	cache_addd( 0x54000000 + cond );      // b.cond
-	return at;
-}
 
 // Merges each segment base, and each guest register read no write separates,
 // into its first instance.
@@ -377,8 +371,13 @@ static void region_emit(void) {
 			else if (region_is_const(n.b) && (uint32_t)-imm<4096)
 				cache_addd( 0x3100001f + (a << 5) + (((uint32_t)-imm) << 10) );	// cmn a, #-imm
 			else cache_addd( 0x6b00001f + (region_reg(n.b,temp3) << 16) + (a << 5) );	// cmp a, b
+			dyn_reduce_cycles();	// leaves the host flags
+			region.branch_site=(DRC_PTR_SIZE_IM)cache.pos;
+			cache_addd( 0x54000000 + n.imm );	// b.cond, which gen_fill_branch points at its target
 			break;
 		}
+		case RK_NOP:
+			break;
 		case RK_FLAGS: {
 			uint32_t var1,var2,res,type;
 			if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.var2,4,var2) ||

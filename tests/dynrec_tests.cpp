@@ -1481,10 +1481,13 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
                 rm(d, pick(2), uint8_t(pick(8)));
                 break;
             }
-            case 13: // readers of the flags: setcc, jcc over an inc, pushfd and pop
-                switch (pick(3)) {
+            case 13: // readers of the flags: setcc, jcc over an inc or a setcc, pushfd and pop
+                switch (pick(4)) {
                 case 0: code.insert(code.end(), {0x0f, uint8_t(0x90 + pick(16)), uint8_t(0xc0 + pick(4))}); break;
                 case 1: code.insert(code.end(), {uint8_t(0x70 + pick(16)), 0x01, uint8_t(0x40 + d)}); break;
+                case 2: // only the path that does not branch reads the flags
+                    code.insert(code.end(), {uint8_t(0x70 + pick(16)), 0x03, 0x0f, uint8_t(0x90 + pick(16)), uint8_t(0xc0 + pick(4))});
+                    break;
                 default: code.insert(code.end(), {0x9c, uint8_t(0x58 + d)}); break;
                 }
                 break;
