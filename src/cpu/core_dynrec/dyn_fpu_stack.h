@@ -47,43 +47,13 @@ static void dyn_fpu_stack_flush(void) {
 	dyn_fpu_stack_reset();
 }
 
-// Blocks, by the physical address they start at, retranslated because the
-// x87 state they assumed did not hold: physical address + 1, a collision
-// forgetting the older.
-static uint32_t dyn_fpu_varies[1024];
-
-static uint32_t &dyn_fpu_varies_at(uint32_t phys) {
-	return dyn_fpu_varies[(phys^(phys>>10))&1023];
-}
-
-static uint32_t dyn_fpu_block_phys(const CodePageHandlerDynRec *page,Bitu index) {
-	return (uint32_t)((page->GetPhysPage()<<12)|index);
-}
-
-// Translations of the block from now on assume nothing of the x87 state at
-// its entry: it varies.
-static void dyn_fpu_stack_varies(const CacheBlockDynRec &block) {
-	const uint32_t phys=dyn_fpu_block_phys(block.page.handler,block.page.start);
-	dyn_fpu_varies_at(phys)=phys+1;
-}
-
-static void dyn_fpu_stack_forget_varies(void) {
-	std::fill(std::begin(dyn_fpu_varies),std::end(dyn_fpu_varies),0);
-}
-
-// Whether the block starting at index of page may assume the x87 state.
-static bool dyn_fpu_stack_may_assume(const CodePageHandlerDynRec *page,Bitu index) {
-	const uint32_t phys=dyn_fpu_block_phys(page,index);
-	return dyn_fpu_varies_at(phys)!=phys+1;
-}
-
 // FC_OP1 = nonzero unless the exception masks are all set and TOP and the
 // rounding control are as they are while translating, at block entry, which
 // the code after is then translated for. False, emitting nothing, where the
 // block has loaded the control word, may not keep the stack or may not
-// assume its state.
+// assume its state at entry.
 static bool dyn_fpu_stack_state_differs(void) {
-	if (!decode.fpu_masked || decode.fpu_masks_loaded || !decode.fpu_state_assumed) return false;
+	if (!decode.fpu_masked || decode.fpu_masks_loaded || !decode.entry_assumed) return false;
 	gen_fpu_state_differs(FC_OP1,TOP,fpu.cw.RC);
 	decode.fpu_stack.mem_top=(int8_t)TOP;
 	decode.fpu_stack.rc=(int8_t)fpu.cw.RC;
@@ -336,9 +306,6 @@ static void dyn_fpu_stack_translate(void) {
 
 static void dyn_fpu_stack_reset(void) {}
 static bool dyn_fpu_stack_state_differs(void) { return false; }
-static void dyn_fpu_stack_varies(const CacheBlockDynRec &) {}
-static void dyn_fpu_stack_forget_varies(void) {}
-static bool dyn_fpu_stack_may_assume(const CodePageHandlerDynRec *,Bitu) { return false; }
 static void dyn_fpu_stack_unchecked(void) {}
 static Bitu dyn_fpu_stack_writeback_size(const DynFpuStack &) { return 0; }
 static void dyn_fpu_stack_writeback(const DynFpuStack &) {}

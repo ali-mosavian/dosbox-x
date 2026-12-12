@@ -45,6 +45,7 @@ enum RegionKind : uint8_t {
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
 	RK_BRANCH,		// compares a with b, or with 0 without b, then reduces the cycles and
 					// branches on host condition imm; only the fall-through's flags follow
+	RK_GUARD,		// retranslates the block where the instruction would run unless a is imm
 	RK_X87,			// step op of the x87 instruction of escape g, modrm reg scale and rm imm:
 					// raw memory operand a (high dword b), or the high dword out when imm is 1
 	RK_NOP			// a node taken out
@@ -322,10 +323,27 @@ struct RegionStack {
 	int16_t addr;
 };
 
+// Translation from here on assumes value node a is imm, where the
+// instruction starts.
+static void region_guard(int16_t a,uint32_t imm) {
+	region.accesses++;	// an exit in the block's tail
+	region_add(RK_GUARD,a,REGION_NONE,imm);
+}
+
 static RegionStack region_stack_move(int32_t delta) {
+	RegionStack s;
+	if (decode.stack_flat) {
+		if (!decode.stack_checked) {
+			region_guard(region_segbase(REGION_STACK_MASK),0xffffffff);
+			decode.stack_checked=true;
+		}
+		const int16_t esp=region_guest(DRC_REG_ESP);
+		s.esp=region_alu(RA_ADD,esp,region_const((uint32_t)delta));
+		s.addr=region_alu(RA_ADD,region_segbase(DRC_SEG_SS),delta<0 ? s.esp : esp);
+		return s;
+	}
 	const int16_t esp=region_guest(DRC_REG_ESP), mask=region_segbase(REGION_STACK_MASK);
 	const int16_t moved=region_alu(RA_AND,region_alu(RA_ADD,esp,region_const((uint32_t)delta)),mask);
-	RegionStack s;
 	s.esp=region_alu(RA_OR,region_alu(RA_AND,esp,region_segbase(REGION_STACK_NOTMASK)),moved);
 	s.addr=region_alu(RA_ADD,region_segbase(DRC_SEG_SS),delta<0 ? moved : region_alu(RA_AND,esp,mask));
 	return s;

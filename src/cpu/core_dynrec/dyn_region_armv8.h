@@ -40,7 +40,7 @@ template <typename F> static void region_operands(const RegionNode &n,F f) {
 }
 
 static bool region_has_effect(RegionKind k) {
-	return k==RK_STORE || k==RK_PUT || k==RK_SETVAR || k==RK_FLAGS || k==RK_BRANCH || k==RK_X87 ||
+	return k==RK_STORE || k==RK_PUT || k==RK_SETVAR || k==RK_FLAGS || k==RK_BRANCH || k==RK_X87 || k==RK_GUARD ||
 	       k==RK_LOAD;	// a load may fault
 }
 
@@ -232,8 +232,7 @@ struct RegionStub {
 	bool store, sign;
 };
 
-// Bytes a stub takes, its exception exit included.
-// bytes of a slow path that saves regs around its call
+// Bytes of a slow path that saves regs around its call.
 static Bitu region_stub_size(uint32_t regs) {
 	Bitu n=16;
 	for (;regs;regs&=regs-1) n+=2;
@@ -450,6 +449,19 @@ static void region_emit(void) {
 		case RK_X87:
 			region_x87_emit(n,d);
 			break;
+		case RK_GUARD: {
+			const HostReg a=region_reg(n.a,temp2);
+			if (n.imm==0xffffffff) cache_addd( ORN_REG_LSL_IMM(temp3, HOST_zr, a, 0) );	// mvn temp3, a
+			else {
+				gen_mov_dword_to_reg_imm(temp3,n.imm);
+				cache_addd( EOR_REG_LSL_IMM(temp3, temp3, a, 0) );
+			}
+			const RegionInsn &insn=region.insn[n.insn];
+			const Bitu e=dyn_add_save_info(retranslate,gen_create_branch_long_nonzero(temp3,true));
+			save_info_dynrec[e].cycles=insn.cycles-1;
+			save_info_dynrec[e].eip_change=dyn_eip_change(insn.op_start);
+			break;
+		}
 		case RK_PUT: {
 			const HostReg to=gen_pinned_guest(n.g,true);
 			if (n.size<4) cache_addd( BFI(to, region_reg(n.a,temp2), n.scale, n.size*8) );

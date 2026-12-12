@@ -1422,6 +1422,26 @@ TEST_F(PagedDynrecTest, IndirectBranchFollowsRemappedPage)
 
 /* With ESP in a host register, a push that missed the TLB went through the C
    helper, which moved ESP in cpu_regs only; the next push reused the old ESP. */
+/* A block translated while the stack was 32-bit moves ESP and addresses the
+   stack without the stack masks; entered with a 16-bit stack, it must still
+   wrap SP and keep ESP's high word. */
+TEST_F(PagedDynrecTest, BlockForFlatStackFollows16BitStack)
+{
+    Write(Code, {0x50, 0xeb, 0xfe});  // push eax; jmp $
+    reg_eax = 0x11111111;
+    RunFrom(Code);
+    EXPECT_EQ(reg_esp, Stack - 4);
+
+    cpu.stack.big = false;
+    cpu.stack.mask = 0xffff;
+    cpu.stack.notmask = 0xffff0000;
+    reg_esp = 0x00030000;
+    reg_eax = 0x22222222;
+    RunFrom(Code);
+    EXPECT_EQ(reg_esp, 0x0003fffcu);
+    EXPECT_EQ(mem_readd(0xfffc), 0x22222222u);
+}
+
 TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
 {
     PAGING_ClearTLB(); // the first push misses the TLB

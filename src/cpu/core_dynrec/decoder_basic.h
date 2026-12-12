@@ -123,7 +123,9 @@ static struct DynDecodeDynRec {
 	bool fpu_masked;		// the block is translated for all x87 exceptions masked
 	bool fpu_masks_checked;	// generated code checked the masks agree with fpu_masked since they last changed
 	bool fpu_masks_loaded;	// an x87 op of this block loaded the control word
-	bool fpu_state_assumed;	// the block may be translated for TOP and the rounding control at its entry
+	bool entry_assumed;		// the block may be translated for state at its entry that code checks
+	bool stack_flat;		// translated for a 32-bit stack, once a guard has checked it
+	bool stack_checked;		// a region guard of this block checked the stack is 32-bit
 	DynFpuStack fpu_stack;
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
@@ -698,7 +700,7 @@ template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_mm(const T
 
 
 
-enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal, fpu_resume, fpu_retranslate};
+enum save_info_type_dynrec {db_exception, cycle_check, string_break, trap, normal, fpu_resume, retranslate};
 
 
 #ifdef DRC_GUARDED_CALLS
@@ -750,6 +752,35 @@ static struct {
 } save_info_dynrec[512];
 
 Bitu used_save_info_dynrec=0;
+
+// Blocks, by the physical address they start at, retranslated because state
+// they were translated for at entry did not hold: physical address + 1, a
+// collision forgetting the older. They are translated for none from then.
+static uint32_t dyn_block_varies[1024];
+
+static uint32_t &dyn_block_varies_at(uint32_t phys) {
+	return dyn_block_varies[(phys^(phys>>10))&1023];
+}
+
+static uint32_t dyn_block_phys(const CodePageHandlerDynRec *page,Bitu index) {
+	return (uint32_t)((page->GetPhysPage()<<12)|index);
+}
+
+static void dyn_block_mark_varies(const CacheBlockDynRec &block) {
+	const uint32_t phys=dyn_block_phys(block.page.handler,block.page.start);
+	dyn_block_varies_at(phys)=phys+1;
+}
+
+static void dyn_block_forget_varies(void) {
+	std::fill(std::begin(dyn_block_varies),std::end(dyn_block_varies),0);
+}
+
+// Whether the block starting at index of page may be translated for state
+// at its entry.
+static bool dyn_block_may_assume(const CodePageHandlerDynRec *page,Bitu index) {
+	const uint32_t phys=dyn_block_phys(page,index);
+	return dyn_block_varies_at(phys)!=phys+1;
+}
 
 // Bytes one entry of save_info_dynrec may emit at the block's end besides
 // writing back its x87 stack; the decoder keeps room for them (see dyn_tail_size).
@@ -875,15 +906,15 @@ static void dyn_fill_blocks(void) {
 				break;
 			case normal:
 			case fpu_resume:
-			case fpu_retranslate:
+			case retranslate:
 #ifdef DRC_USE_PATCHED_LINKS
-				if (save_info_dynrec[sct].type==fpu_retranslate)	// the core clears it
+				if (save_info_dynrec[sct].type==retranslate)	// the core clears it
 					gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
 #endif
 				decode.cycles=save_info_dynrec[sct].cycles;
 				dyn_reduce_cycles();
 				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
-				dyn_return(save_info_dynrec[sct].type==fpu_retranslate ? BR_Retranslate :
+				dyn_return(save_info_dynrec[sct].type==retranslate ? BR_Retranslate :
 				           save_info_dynrec[sct].type==fpu_resume ? BR_Normal : BR_Cycles);
 				break;
 		}

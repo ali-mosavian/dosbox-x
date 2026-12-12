@@ -276,6 +276,8 @@ static const HostReg pinned_guest_reg[8] = {
 #define ORR_REG_LSL_IMM(dst, src1, src2, imm) (0x2a000000 + (dst) + ((src1) << 5) + ((src2) << 16) + ((imm) << 10) )
 // eor dst, src1, src2, lsl #imm		@	0 <= imm <= 31
 #define EOR_REG_LSL_IMM(dst, src1, src2, imm) (0x4a000000 + (dst) + ((src1) << 5) + ((src2) << 16) + ((imm) << 10) )
+// orn dst, src1, src2, lsl #imm		@	0 <= imm <= 31
+#define ORN_REG_LSL_IMM(dst, src1, src2, imm) (0x2a200000 + (dst) + ((src1) << 5) + ((src2) << 16) + ((imm) << 10) )
 // bic dst, src1, src2, lsl #imm		@	0 <= imm <= 31
 #define BIC_REG_LSL_IMM(dst, src1, src2, imm) (0x0a200000 + (dst) + ((src1) << 5) + ((src2) << 16) + ((imm) << 10) )
 // and dst, src1, src2, lsl #imm		@	0 <= imm <= 63

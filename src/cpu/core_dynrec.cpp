@@ -398,7 +398,7 @@ run_block:
 		case BR_Retranslate:
 			retranslations++;
 			if (cache.block.running) {
-				dyn_fpu_stack_varies(*cache.block.running);
+				dyn_block_mark_varies(*cache.block.running);
 				cache.block.running->Clear();
 			}
 			break;
@@ -491,6 +491,6 @@ void CPU_Core_Dynrec_Cache_Close(void) {
 
 void CPU_Core_Dynrec_Cache_Reset(void) {
 	cache_reset();
-	dyn_fpu_stack_forget_varies();
+	dyn_block_forget_varies();
 }
 #endif

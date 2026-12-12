@@ -103,7 +103,7 @@ static void dyn_fpu_masks_differ(void)
 static void dyn_fpu_check_masks(void)
 {
 	if (!dyn_fpu_stack_state_differs()) dyn_fpu_masks_differ();
-	const Bitu i=dyn_add_save_info(decode.fpu_masks_loaded ? fpu_resume : fpu_retranslate,
+	const Bitu i=dyn_add_save_info(decode.fpu_masks_loaded ? fpu_resume : retranslate,
 	                               gen_create_branch_long_nonzero(FC_OP1,true));
 	save_info_dynrec[i].cycles=decode.cycles-1;
 	save_info_dynrec[i].eip_change=dyn_eip_change(decode.op_start);
@@ -235,7 +235,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	decode.fpu_masked=(fpu.cw.reg & FPUStatusWord::exceptionMask)==FPUStatusWord::exceptionMask;
 	decode.fpu_masks_checked=false;
 	decode.fpu_masks_loaded=false;
-	decode.fpu_state_assumed=dyn_fpu_stack_may_assume(decode.page.code,decode.page.index);
+	decode.entry_assumed=dyn_block_may_assume(decode.page.code,decode.page.index);
+	decode.stack_flat=decode.entry_assumed && cpu.stack.big;
+	decode.stack_checked=false;
 	const uint8_t* const code_start=cache.pos;
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the
