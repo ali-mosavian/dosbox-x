@@ -776,7 +776,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	dyn_fpu_stack_flush();
 	dyn_set_eip_end();
 	dyn_reduce_cycles();
-	dyn_jmp_link(0);
+	dyn_jmp_link(0,(uint32_t)(decode.code-decode.code_start));
 	dyn_closeblock();
     goto finish_block;
 core_close_block:

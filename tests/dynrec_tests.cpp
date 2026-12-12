@@ -1420,6 +1420,73 @@ TEST_F(PagedDynrecTest, IndirectBranchFollowsRemappedPage)
 }
 
 
+/* A patched call still incremented EBX after the new page replaced INC with DEC. */
+TEST_F(PagedDynrecTest, DirectCallFollowsRemappedCodePage)
+{
+    Write(Code, {0xe8, 0xfb, 0xff, 2, 0, 0xeb, 0xfe}); // call 50000h
+    Write(0x50000, {0x43, 0xc3}); // inc ebx; ret
+    Write(0x60000, {0x4b, 0xc3}); // dec ebx; ret
+    reg_ebx = 0;
+    RunFrom(Code);
+    RunFrom(Code);
+    ASSERT_EQ(reg_ebx, 2u);
+    Map(0x50000, 0x60000);
+    PAGING_ClearTLB();
+    RunFrom(Code);
+    EXPECT_EQ(reg_ebx, 1u);
+    EXPECT_EQ(reg_esp, Stack);
+
+    PAGING_LinkPage(0x50, 0x50);
+    RunFrom(Code);
+    EXPECT_EQ(reg_ebx, 2u);
+}
+
+TEST_F(PagedDynrecTest, ReturnReadsChangedStackAndInvalidatedCode)
+{
+    const PhysPt callee = Code + 32, other = 0x50000;
+    Write(Code, {
+        0xe8, 27, 0, 0, 0, // call callee
+        0x43, 0xeb, 0xfe,  // inc ebx
+    });
+    Write(callee, {0xc3});
+    Write(other, {0x83, 0xc3, 5, 0xeb, 0xfe}); // add ebx,5
+    reg_ebx = 0;
+    RunFrom(Code);
+    RunFrom(Code);
+    ASSERT_EQ(reg_ebx, 2u);
+    reg_eip = Code;
+    CPU_Cycles = 1;
+    CPU_Core_Dynrec_Run();
+    ASSERT_EQ(reg_eip, callee);
+    ASSERT_EQ(reg_esp, Stack - 4);
+    EXPECT_EQ(mem_readd(reg_esp), Code + 5);
+    mem_writed(reg_esp, other);
+    RunFrom(callee);
+    EXPECT_EQ(reg_ebx, 7u);
+    EXPECT_EQ(reg_esp, Stack);
+    RunFrom(Code);
+    Write(Code + 5, {0x4b}); // dec ebx
+    RunFrom(Code);
+    EXPECT_EQ(reg_ebx, 7u);
+}
+
+/* The first alias still ran INC after the second replaced it with DEC. */
+TEST_F(PagedDynrecTest, ReturnDropsAliasedTranslationAfterCodeWrite)
+{
+    const PhysPt target = 0x50000, alias = 0x60000;
+    Map(alias, target);
+    PAGING_ClearTLB();
+    Write(Code, {0x68, 0, 0, 5, 0, 0xc3}); // push 50000h; ret
+    Write(target, {0x43, 0xeb, 0xfe}); // inc ebx
+    reg_ebx = 0;
+    RunFrom(Code);
+    RunFrom(alias);
+    ASSERT_EQ(reg_ebx, 2u);
+    Write(alias, {0x4b}); // dec ebx
+    RunFrom(Code);
+    EXPECT_EQ(reg_ebx, 1u);
+}
+
 TEST_F(PagedDynrecTest, LoopReloadsReadAndWriteMappingsAfterCycleExit)
 {
     Write(Code, {
@@ -1472,6 +1539,121 @@ TEST_F(PagedDynrecTest, RepeatedReadFollowsRemapByInterveningWriteHandler)
     PAGING_ClearTLB();
     EXPECT_EQ(reg_eax, 17u);
     EXPECT_EQ(reg_ecx, 23u);
+}
+
+/* The VGA handler received all of EAX as a byte index and read past its table. */
+TEST_F(PagedDynrecTest, CheckedStoresNarrowGuestRegistersBeforeCallingHandlers)
+{
+    struct Capture : PageHandler {
+        uint32_t byte_value = 0, word_value = 0;
+        bool writeb_checked(PhysPt, uint8_t value) override
+        {
+            byte_value = value;
+            return false;
+        }
+        bool writew_checked(PhysPt, uint16_t value) override
+        {
+            word_value = value;
+            return false;
+        }
+    } handler;
+    Write(Code, {
+        0x88, 0x03,       // mov [ebx],al
+        0x66, 0x89, 0x03, // mov [ebx],ax
+        0xeb, 0xfe,
+    });
+    reg_ebx = 0x70000;
+    reg_eax = 0x428905;
+    auto *old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    RunFrom(Code);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+    EXPECT_EQ(handler.byte_value, 0x05u);
+    EXPECT_EQ(handler.word_value, 0x8905u);
+}
+
+TEST_F(PagedDynrecTest, DescendingByteLoadsAcrossRemappedPages)
+{
+    Write(Code, {
+        0x0f, 0xb6, 0x43, 3, // movzx eax,byte [ebx+3]
+        0x0f, 0xbe, 0x4b, 2, // movsx ecx,byte [ebx+2]
+        0x0f, 0xb6, 0x53, 1, // movzx edx,byte [ebx+1]
+        0x0f, 0xb6, 0x33,    // movzx esi,byte [ebx]
+        0xeb, 0xfe,
+    });
+    Map(0x51000, 0x60000);
+    PAGING_ClearTLB();
+    for (uint32_t base : {0x50000u, 0x50ffcu, 0x50ffeu}) {
+        reg_ebx = base;
+        for (unsigned i = 0; i < 4; i++) mem_writeb(base + i, 0x80 + i);
+        RunFrom(Code);
+        EXPECT_EQ(reg_eax, 0x83u);
+        EXPECT_EQ(reg_ecx, 0xffffff82u);
+        EXPECT_EQ(reg_edx, 0x81u);
+        EXPECT_EQ(reg_esi, 0x80u);
+    }
+}
+
+TEST_F(PagedDynrecTest, AdjacentStoresStopAtFirstMissingPage)
+{
+    Write(Code, {
+        0x89, 0x03,       // mov [ebx],eax
+        0x89, 0x4b, 4,    // mov [ebx+4],ecx
+        0x89, 0x53, 8,    // mov [ebx+8],edx
+        0xeb, 0xfe,
+    });
+    Write(Handler, {0xeb, 0xfe});
+    reg_eax = 17;
+    reg_ecx = 23;
+    reg_edx = 31;
+    for (uint32_t base : {Missing - 12, Missing - 8}) {
+        reg_ebx = base;
+        mem_writed(base, 0);
+        RunFrom(Code);
+        EXPECT_EQ(mem_readd(base), 17u);
+        EXPECT_EQ(mem_readd(base + 4), 23u);
+        if (base + 8 == Missing) {
+            EXPECT_EQ(reg_eip, Handler);
+            EXPECT_EQ(paging.cr2, Missing);
+            EXPECT_EQ(mem_readd(reg_esp + 4), Code + 5);
+        } else {
+            EXPECT_EQ(mem_readd(base + 8), 31u);
+        }
+    }
+}
+
+/* An interrupt at cycle exhaustion saw a clear carry after CMP 1,2. */
+TEST_F(PagedDynrecTest, PollingCompareExitsWithExactCyclesAndFlags)
+{
+    Write(Code, {
+        0x3b, 0x03, // cmp eax,[ebx]
+        0x75, 0xfc, // jne Code
+        0xeb, 0xfe,
+    });
+    Write(Handler, {0x19, 0xd2, 0xeb, 0xfe}); // sbb edx,edx
+    reg_ebx = 0x50000;
+    reg_eax = 1;
+    mem_writed(reg_ebx, 2);
+    reg_eip = Code;
+    CPU_Cycles = 15;
+    CPU_Core_Dynrec_Run();
+    EXPECT_EQ(reg_eip, Code);
+    EXPECT_EQ(CPU_Cycles, -1);
+    RunFrom(Handler);
+    EXPECT_EQ(reg_edx, 0xffffffffu);
+
+    Map(reg_ebx, 0x60000);
+    PAGING_ClearTLB();
+    phys_writed(0x60000, 1);
+    reg_eip = Code;
+    CPU_Cycles = 2;
+    CPU_Core_Dynrec_Run();
+    EXPECT_EQ(reg_eip, Code + 4);
+    EXPECT_EQ(CPU_Cycles, 0);
+    RunFrom(Handler);
+    EXPECT_EQ(reg_edx, 0u);
 }
 
 TEST_F(PagedDynrecTest, WiderReadAtSameAddressFaultsOnSecondPage)
@@ -1540,8 +1722,20 @@ TEST_F(PagedDynrecTest, SegmentBasesAndScaledOffsetsFollowPageRemapping)
     }
 }
 
-/* With ESP in a host register, a push that missed the TLB went through the C
-   helper, which moved ESP in cpu_regs only; the next push reused the old ESP. */
+TEST_F(PagedDynrecTest, ReusedPushFollowsChangedStackBase)
+{
+    Write(Code, {0x50, 0xeb, 0xfe});
+    reg_eax = 11;
+    RunFrom(Code);
+    reg_esp = Stack;
+    Segs.phys[ss] = 0x20000;
+    reg_eax = 22;
+    RunFrom(Code);
+    EXPECT_EQ(reg_esp, Stack - 4);
+    EXPECT_EQ(mem_readd(Stack - 4), 11u);
+    EXPECT_EQ(mem_readd(0x20000 + Stack - 4), 22u);
+}
+
 /* A block translated while the stack was 32-bit moves ESP and addresses the
    stack without the stack masks; entered with a 16-bit stack, it must still
    wrap SP and keep ESP's high word. */
@@ -1562,6 +1756,8 @@ TEST_F(PagedDynrecTest, BlockForFlatStackFollows16BitStack)
     EXPECT_EQ(mem_readd(0xfffc), 0x22222222u);
 }
 
+/* With ESP in a host register, a push that missed the TLB went through the C
+   helper, which moved ESP in cpu_regs only; the next push reused the old ESP. */
 TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
 {
     PAGING_ClearTLB(); // the first push misses the TLB

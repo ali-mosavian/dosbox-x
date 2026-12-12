@@ -1040,6 +1040,15 @@ void PAGING_MapPage(PageNum lin_page,PageNum phys_page) {
 	}
 }
 
+#if C_DYNREC
+static void invalidate_replaced_mapping(PageNum page, PageHandler *handler) {
+	// A direct relink can replace a translated page without clearing the TLB.
+	const auto *old = paging.tlb.readhandler[page];
+	if (old != &init_page_handler && old != handler)
+		CPU_Core_Dynrec_PagingChanged();
+}
+#endif
+
 static void PAGING_LinkPageNew(PageNum lin_page, PageNum phys_page, const uint8_t linkmode, bool dirty) {
 	const uint8_t xlat_index = linkmode | (paging.wp? 8:0) | ((cpu.cpl==3)? 4:0);
 	const uint8_t outcome = xlat_mapping[xlat_index];
@@ -1059,6 +1068,9 @@ static void PAGING_LinkPageNew(PageNum lin_page, PageNum phys_page, const uint8_
 		LOG(LOG_PAGING,LOG_NORMAL)("Not enough paging links, resetting cache");
 		PAGING_ClearTLB();
 	}
+#if C_DYNREC
+	invalidate_replaced_mapping(lin_page, outcome == ACMAP_EE ? &exception_handler : handler);
+#endif
 	// re-use some of the unused bits in the phys_page variable
 	// needed in the exception handler and foiler so they can replace themselves appropriately
 	// bit31-30 ACMAP_
@@ -1137,6 +1149,9 @@ void PAGING_LinkPage(PageNum lin_page,PageNum phys_page) {
 		PAGING_ClearTLB();
 	}
 
+#if C_DYNREC
+	invalidate_replaced_mapping(lin_page, handler);
+#endif
 	paging.tlb.phys_page[lin_page]= (uint32_t)phys_page;
 	if (handler->getFlags() & PFLAG_READABLE) paging.tlb.read[lin_page]=handler->GetHostReadPt(phys_page)-lin_base;
 	else paging.tlb.read[lin_page]=nullptr;
@@ -1150,6 +1165,11 @@ void PAGING_LinkPage(PageNum lin_page,PageNum phys_page) {
 
 // parameter is the new cpl mode
 void PAGING_SwitchCPL(bool isUser) {
+#if C_DYNREC
+	// Supervisor translations can lose execute access without a CR3 change.
+	if (paging.krw_links.used || paging.kr_links.used)
+		CPU_Core_Dynrec_PagingChanged();
+#endif
 //	LOG_MSG("SWCPL u%d kr%d, krw%d, ur%d",
 //		isUser, paging.kro_links.used, paging.krw_links.used, paging.ure_links.used);
 	

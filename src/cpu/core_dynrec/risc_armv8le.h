@@ -1012,28 +1012,20 @@ static void INLINE gen_fill_branch(DRC_PTR_SIZE_IM data) {
 // for isdword==true the 32bit of the register are tested
 // for isdword==false the lowest 8bit of the register are tested
 static DRC_PTR_SIZE_IM gen_create_branch_long_nonzero(HostReg reg,bool isdword) {
-	if (isdword) {
-		cache_addd( CBZ_FWD(reg, 8) );      // cbz reg, pc+8    // skip next instruction
-	} else {
-		cache_addd( UXTB(temp1, reg) );     // uxtb temp1, reg
-		cache_addd( CBZ_FWD(temp1, 8) );    // cbz temp1, pc+8  // skip next instruction
-	}
-	cache_addd( B_FWD(0) );         // b j
-	return ((DRC_PTR_SIZE_IM)cache.pos-4);
+	if (!isdword) cache_addd( UXTB(temp1,reg) );
+	return gen_create_branch_on_nonzero(isdword ? reg : temp1,true);
 }
 
-// compare 32bit-register against zero and jump if value less/equal than zero
 static DRC_PTR_SIZE_IM gen_create_branch_long_leqzero(HostReg reg) {
-	cache_addd( CMP_IMM(reg, 0, 0) );       // cmp reg, #0
-	cache_addd( BGT_FWD(8) );               // bgt pc+8 // skip next instruction
-	cache_addd( B_FWD(0) );                 // b j
-	return ((DRC_PTR_SIZE_IM)cache.pos-4);
+	cache_addd( CMP_IMM(reg,0,0) );
+	cache_addd( 0x5400000d ); // b.le
+	return (DRC_PTR_SIZE_IM)cache.pos-4;
 }
 
-// calculate long relative offset and fill it into the location pointed to by data
+// Exception and cycle exits are always in the same cache block.
 static void INLINE gen_fill_branch_long(DRC_PTR_SIZE_IM data) {
-	// optimize for shorter branches ?
-	*(uint32_t*)data=( (*(uint32_t*)data) & 0xfc000000 ) | ( ( ((uint64_t)cache.pos - data) >> 2 ) & 0x03ffffff );
+	static_assert(CACHE_MAXSIZE < (1u<<20), "conditional branch range");
+	gen_fill_branch(data);
 }
 
 // unconditional jump, the destination is set by gen_fill_jump() later
@@ -1043,7 +1035,7 @@ static DRC_PTR_SIZE_IM gen_create_jump(void) {
 }
 
 static void INLINE gen_fill_jump(DRC_PTR_SIZE_IM data) {
-	gen_fill_branch_long(data);
+	*(uint32_t*)data=B_FWD((uint64_t)cache.pos-data);
 }
 
 // A zero entry routes a miss or an unaligned access to its memory handler.
@@ -1227,25 +1219,34 @@ static void gen_patch_jmp(uint8_t * site, const uint8_t * target) {
 }
 
 // Jumps to the block dyn_block_lookup holds for CS:EIP, if any.
-static void gen_block_lookup(void) {
-	const HostReg ip=HOST_r9, slot=temp2, entry=temp3, entry_ip=HOST_r13;
+static void gen_block_lookup(uint32_t source) {
+	const HostReg ip=HOST_r9, slot=temp2, target=temp3, key=HOST_r13, state=HOST_ip0;
+	const Bitu count=sizeof(dyn_lookup.hint)/sizeof(dyn_lookup.hint[0]);
+	const Bitu hint=offsetof(DynLookupState,hint)+DynBlockLookupSlot(source)%count*sizeof(void *);
 	gen_sync_pinned_regs(true);
 	gen_mov_word_to_reg(ip, &Segs.phys[cs], true);
 	gen_mov_word_to_reg(slot, &reg_eip, true);
-	cache_addd( ADD_REG_LSL_IMM(ip, ip, slot, 0) );                     // add ip, ip, slot
-	cache_addd( UBFM(slot, ip, DYN_LOOKUP_BITS, 31) );                  // lsr slot, ip, #bits
-	cache_addd( EOR_REG_LSL_IMM(slot, slot, ip, 0) );                   // eor slot, slot, ip
-	cache_addd( UBFM(slot, slot, 0, DYN_LOOKUP_BITS - 1) );             // ubfx slot, slot, #0, #bits
-	gen_mov_qword_to_reg_imm(entry, (uint64_t)dyn_block_lookup);
-	static_assert(sizeof(DynBlockLookup) == 16, "slot << 4 indexes dyn_block_lookup");
-	cache_addd( 0x8b000000 + entry + (entry << 5) + (slot << 16) + (4 << 10) ); // add entry, entry, slot, lsl #4
-	gen_mov_word_to_reg(temp1, &dyn_block_lookup_gen, true);
+	cache_addd( ADD_REG_LSL_IMM(ip, ip, slot, 0) );
+	gen_mov_qword_to_reg_imm(state, (uint64_t)&dyn_lookup);
+	cache_addd( LDR_IMM(temp1, state, offsetof(DynLookupState,generation)) );
+	cache_addd( LDR64_IMM(slot, state, hint) );
 	cache_addd( 0xaa000000 + ip + (ip << 5) + (temp1 << 16) + (32 << 10) ); // orr ip, ip, temp1, lsl #32
-	cache_addd( LDR64_IMM(entry_ip, entry, 0) );                        // ldr entry_ip, [entry, #key]
-	cache_addd( LDR64_IMM(temp1, entry, 8) );                           // ldr temp1, [entry, #xstart]
-	cache_addd( 0xeb00001f + (ip << 16) + (entry_ip << 5) );            // cmp entry_ip, ip
-	cache_addd( 0x54000001 + (8 << 3) );                                // b.ne +8
-	cache_addd( BR(temp1) );                                            // br temp1
+	const auto probe=[&]() {
+		cache_addd( LDP64_IMM(key, target, slot, 0) );
+		cache_addd( 0xeb00001f + (ip << 16) + (key << 5) ); // cmp key, ip
+		cache_addd( 0x54000001 + (8 << 3) );                // b.ne +8
+		cache_addd( BR(target) );
+	};
+	probe();
+
+	// A changed return address or a prediction collision uses the normal hash.
+	cache_addd( 0x4a400000 + slot + (ip << 5) + (DYN_LOOKUP_BITS << 10) + (ip << 16) ); // eor wslot, wip, wip, lsr #bits
+	cache_addd( UBFM(slot, slot, 0, DYN_LOOKUP_BITS - 1) );
+	gen_mov_qword_to_reg_imm(target, (uint64_t)dyn_block_lookup);
+	static_assert(sizeof(DynBlockLookup)==16 && offsetof(DynBlockLookup,xstart)==8, "lookup pair layout");
+	cache_addd( 0x8b000000 + slot + (target << 5) + (slot << 16) + (4 << 10) ); // add slot, target, slot, lsl #4
+	cache_addd( STR64_IMM(slot, state, hint) );
+	probe();
 }
 
 // return from a function after a call to C that may have changed cpu_regs

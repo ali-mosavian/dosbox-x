@@ -36,6 +36,7 @@ public:
 		PatchLink(index);
 	}
 	void PatchLink(Bitu index);
+	void ForgetLookup();
 	struct {
 		uint16_t start,end;		// where in the page is the original code
 		CodePageHandlerDynRec * handler;			// page containing this code
@@ -105,14 +106,20 @@ static const Bitu DYN_LOOKUP_BITS=12;
 static DynBlockLookup dyn_block_lookup[1<<DYN_LOOKUP_BITS];
 static CacheBlockDynRec * dyn_block_lookup_block[1<<DYN_LOOKUP_BITS];
 static uint8_t * dyn_block_lookup_miss=nullptr;
-static uint32_t dyn_block_lookup_gen=0;
+// A hint identifies a slot, never a translation. Even on a prediction
+// hit the slot must still match both the linear IP and the generation.
+struct DynLookupState {
+	uint32_t generation;
+	DynBlockLookup *hint[512];
+};
+static DynLookupState dyn_lookup;
 
 static Bitu DynBlockLookupSlot(uint32_t ip) {
 	return (ip ^ (ip >> DYN_LOOKUP_BITS)) & ((1 << DYN_LOOKUP_BITS) - 1);
 }
 
 static uint64_t DynBlockLookupKey(uint32_t ip) {
-	return ((uint64_t)dyn_block_lookup_gen << 32) | ip;
+	return ((uint64_t)dyn_lookup.generation << 32) | ip;
 }
 
 static void DynBlockLookupClear(Bitu slot) {
@@ -123,11 +130,12 @@ static void DynBlockLookupClear(Bitu slot) {
 
 static void DynBlockLookupReset(void) {
 	for (Bitu slot=0;slot<(1<<DYN_LOOKUP_BITS);slot++) DynBlockLookupClear(slot);
-	dyn_block_lookup_gen=0;
+	for (auto &hint:dyn_lookup.hint) hint=&dyn_block_lookup[0];
+	dyn_lookup.generation=0;
 }
 
 static void DynBlockLookupNewGeneration(void) {
-	if (++dyn_block_lookup_gen==0xffffffff) DynBlockLookupReset();
+	if (++dyn_lookup.generation==0xffffffff) DynBlockLookupReset();
 }
 
 static CacheBlockDynRec * cache_blocks=NULL;
@@ -496,9 +504,13 @@ static CacheBlockDynRec * cache_getblock(void) {
 	return ret;
 }
 
-void CacheBlockDynRec::Clear(void) {
+void CacheBlockDynRec::ForgetLookup() {
 	if (lookup_slot && dyn_block_lookup_block[lookup_slot-1]==this) DynBlockLookupClear(lookup_slot-1);
 	lookup_slot=0;
+}
+
+void CacheBlockDynRec::Clear(void) {
+	ForgetLookup();
 	// check if this is not a cross page block
 	if (hash.index) for (Bitu ind=0;ind<2;ind++) {
 		CacheBlockDynRec * fromlink=link[ind].from;

@@ -315,6 +315,9 @@ Bits CPU_Core_Dynrec_Run(void) {
 
 		{
 			const Bitu slot=DynBlockLookupSlot(ip_point);
+			// A physical block reached through a second linear alias must
+			// still have just one lookup slot to invalidate on a code write.
+			if (block->lookup_slot!=slot+1) block->ForgetLookup();
 			dyn_block_lookup[slot].key=DynBlockLookupKey(ip_point);
 			dyn_block_lookup[slot].xstart=block->cache.xstart;
 			dyn_block_lookup_block[slot]=block;

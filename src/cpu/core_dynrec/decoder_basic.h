@@ -125,7 +125,7 @@ static struct DynDecodeDynRec {
 	bool fpu_masks_loaded;	// an x87 op of this block loaded the control word
 	bool entry_assumed;		// the block may be translated for state at its entry that code checks
 	bool stack_flat;		// translated for a 32-bit stack, once a guard has checked it
-	bool stack_checked;		// a region guard of this block checked the stack is 32-bit
+	bool stack_checked;		// stack assumptions checked in this region
 	DynFpuStack fpu_stack;
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
@@ -844,8 +844,19 @@ void CacheBlockDynRec::PatchLink(Bitu index) {
 // Bytes the code an unlinked jump goes to takes, see dyn_fill_link_stubs.
 static const Bitu DYN_LINK_STUB_MAX=32;
 
-// Ends the block with a jump along link index, which returns BR_Link1/2 until linked.
-static void dyn_jmp_link(Bitu index) {
+static void dyn_return_via_lookup(void);
+
+// A relative jump within a page follows the source mapping. A different
+// page can be remapped independently, and a 16-bit IP can wrap within a page.
+static void dyn_jmp_link(Bitu index,uint32_t delta) {
+#ifdef DRC_USE_BLOCK_LOOKUP
+	if (delta && (!cpu.code.big || !decode.big_op || (decode.code_start>>12)!=((uint32_t)(decode.code_start+delta)>>12))) {
+		dyn_return_via_lookup();
+		return;
+	}
+#else
+	(void)delta;
+#endif
 #ifdef DRC_USE_PATCHED_LINKS
 	decode.block->link[index].site=gen_jmp_patchable(link_blocks[index].cache.xstart);
 	dyn_tail_reserved+=DYN_LINK_STUB_MAX;
@@ -857,7 +868,7 @@ static void dyn_jmp_link(Bitu index) {
 // Returns BR_Normal to the dispatcher unless generated code finds the next block itself.
 static void dyn_return_via_lookup(void) {
 #ifdef DRC_USE_BLOCK_LOOKUP
-	gen_block_lookup();
+	gen_block_lookup(decode.op_start);
 #endif
 	dyn_return(BR_Normal);
 }
@@ -990,8 +1001,11 @@ bool DRC_CALL_CONV mem_readb_checked_drc(PhysPt address) {
 	}
 }
 
-bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint8_t val) DRC_FC;
-bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint8_t val) {
+// Generated code passes a full register. Some ABIs assume callers have
+// already cleared the high bits of narrow arguments.
+bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint32_t reg) DRC_FC;
+bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint32_t reg) {
+	const uint8_t val=(uint8_t)reg;
 	HostPt tlb_addr=get_tlb_write(address);
 	if (tlb_addr) {
 		host_writeb(tlb_addr+address,val);
@@ -1021,8 +1035,9 @@ bool DRC_CALL_CONV mem_readd_checked_drc(PhysPt address) {
 	} else return mem_unalignedreadd_checked(address, ((uint32_t*)(&core_dynrec.readdata)));
 }
 
-bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) DRC_FC;
-bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) {
+bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint32_t reg) DRC_FC;
+bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint32_t reg) {
+	const uint16_t val=(uint16_t)reg;
 	if ((address & 0xfff)<0xfff) {
 		HostPt tlb_addr=get_tlb_write(address);
 		if (tlb_addr) {

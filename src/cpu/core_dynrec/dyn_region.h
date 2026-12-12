@@ -45,7 +45,7 @@ enum RegionKind : uint8_t {
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
 	RK_BRANCH,		// compares a with b, or with 0 without b, then reduces the cycles and
 					// branches on host condition imm; only the fall-through's flags follow
-	RK_GUARD,		// retranslates the block where the instruction would run unless a is imm
+	RK_GUARD,		// require a 32-bit stack mask and, when present, a zero SS base
 	RK_X87,			// step op of the x87 instruction of escape g, modrm reg scale and rm imm:
 					// raw memory operand a (high dword b), or the high dword out when imm is 1
 	RK_NOP			// a node taken out
@@ -90,6 +90,7 @@ static struct {
 		Bitu after;			// region.insns right after it, 0 for none
 		int16_t before,behind;	// its flags nodes, ahead of and behind its ALU node
 	} flags;
+	Bitu exit_flags;		// deferred flags node at a cycle exit, zero if none
 	bool self;			// this region is the entire body of a self-loop
 	DRC_PTR_SIZE_IM branch_site;	// the branch RK_BRANCH emitted
 	Bitu code_ptr[REGION_MAX_INSNS];	// see RK_CODE
@@ -339,23 +340,20 @@ struct RegionStack {
 	int16_t addr;
 };
 
-// Translation from here on assumes value node a is imm, where the
-// instruction starts.
-static void region_guard(int16_t a,uint32_t imm) {
-	region.accesses++;	// an exit in the block's tail
-	region_add(RK_GUARD,a,REGION_NONE,imm);
-}
-
 static RegionStack region_stack_move(int32_t delta) {
 	RegionStack s;
 	if (decode.stack_flat) {
+		const int16_t ss_base=region_segbase(DRC_SEG_SS);
+		const bool zero_base=SegPhys(ss)==0;
 		if (!decode.stack_checked) {
-			region_guard(region_segbase(REGION_STACK_MASK),0xffffffff);
+			region.accesses++;
+			region_add(RK_GUARD,region_segbase(REGION_STACK_MASK),zero_base ? ss_base : REGION_NONE);
 			decode.stack_checked=true;
 		}
 		const int16_t esp=region_guest(DRC_REG_ESP);
 		s.esp=region_alu(RA_ADD,esp,region_const((uint32_t)delta));
-		s.addr=region_alu(RA_ADD,region_segbase(DRC_SEG_SS),delta<0 ? s.esp : esp);
+		s.addr=delta<0 ? s.esp : esp;
+		if (!zero_base) s.addr=region_alu(RA_ADD,ss_base,s.addr);
 		return s;
 	}
 	const int16_t esp=region_guest(DRC_REG_ESP), mask=region_segbase(REGION_STACK_MASK);
@@ -644,6 +642,7 @@ static bool region_tail_full(void);
 // Emits the open region, if any, and starts a new one.
 static void region_flush(void) {
 	if (region.nodes) region_emit();
+	decode.stack_checked=false;
 	region.nodes=0;
 	region.insns=0;
 	region.accesses=0;
@@ -701,7 +700,10 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	const uint32_t cond=region_host_cond(btype);
 	if (how==RC_OPERANDS) region_add(RK_BRANCH,region.flags.a,region.flags.b,cond);
 	else region_add(RK_BRANCH,region.flags.res,REGION_NONE,cond);
-	if (!taken_reads && region_flags_read_at(jcc->off+jcc->len)) region.node[region.nodes++]=record;
+	// A cycle exit on a backedge may deliver an interrupt before the
+	// next iteration overwrites the flags.
+	region.exit_flags=self && !taken_reads ? region.nodes : 0;
+	if (!taken_reads && (self || region_flags_read_at(jcc->off+jcc->len))) region.node[region.nodes++]=record;
 	region.self=self && cpu.code.big && decode.big_op && region.insn[0].op_start==decode.code_start;
 	region_flush();
 	region.self=false;
