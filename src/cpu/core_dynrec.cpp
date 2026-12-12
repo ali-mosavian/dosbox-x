@@ -453,6 +453,12 @@ Bitu CPU_Core_Dynrec_FlagsScanMismatches(void) {
 	return flags_scan.mismatches;
 }
 
+void CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
+	CodePageHandlerDynRec * chandler=nullptr;
+	if (MakeCodePage(lin,chandler) || !chandler) return;
+	CreateCacheBlock(chandler,lin,32);
+}
+
 void CPU_Core_Dynrec_PagingChanged(void) {
 	DynBlockLookupNewGeneration();
 }

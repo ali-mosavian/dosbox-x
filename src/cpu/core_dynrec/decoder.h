@@ -794,6 +794,7 @@ core_close_block:
 	dyn_closeblock();
 	goto finish_block;
 illegalopcode:
+	flags_scan.expect=4096;	// it may have stopped inside the instruction
 	// some unhandled opcode has been encountered
 	dyn_set_eip_last();
 	dyn_reduce_cycles();
@@ -801,6 +802,7 @@ illegalopcode:
 	dyn_closeblock();
 	goto finish_block;
 finish_block:
+	if (!((decode.code^decode.code_start)>>12)) flags_scan_check(decode.code&4095);
 
 	// setup the correct end-address
 	decode.page.index--;

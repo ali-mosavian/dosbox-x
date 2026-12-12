@@ -228,6 +228,10 @@ static bool flags_scan_decode(FlagsScanBytes &in,bool big,uint32_t ip,FlagsScanO
 		in.skip(3); op.reads=0;
 	} else if (opc>=0xd8 && opc<=0xdf) {
 		rm();
+		// reserved memory forms, which the translator decodes without their displacement
+		const Bitu which=(modrm>>3)&7;
+		if (modrm<0xc0 && ((which==1 && opc!=0xd8 && opc!=0xda && opc!=0xdc && opc!=0xde) ||
+		                   (opc==0xdb && (which==4 || which==6)) || (opc==0xdd && which==5))) return false;
 		// fcmov and fcomi read or set EFLAGS; the rest leave them
 		const bool flags=(modrm>=0xc0) && (opc==0xda || opc==0xdb || opc==0xdf);
 		op.reads=flags ? FLG_ALL : 0;
@@ -250,7 +254,8 @@ static bool flags_scan_decode(FlagsScanBytes &in,bool big,uint32_t ip,FlagsScanO
 	} else if (opc==0xf6 || opc==0xf7) {
 		rm();
 		const Bitu which=(modrm>>3)&7;
-		if (which<=1) { in.skip(opc==0xf6 ? 1 : osz); op.reads=0; op.kills=FLG_ALL; }
+		if (which==1) return false;   // the TEST alias, which the translator decodes without its immediate
+		if (which==0) { in.skip(opc==0xf6 ? 1 : osz); op.reads=0; op.kills=FLG_ALL; }
 		else if (which==2) op.reads=0;
 		else if (which==3) { op.reads=0; op.kills=FLG_ALL; }
 	} else if (opc==0xfe || opc==0xff) {
@@ -303,10 +308,16 @@ static void flags_scan_run(PhysPt lin_start,uint32_t ip,const uint8_t* invmap,bo
 	}
 }
 
-// The flags code after the instruction at page offset off may read.
-static uint8_t flags_live_after(Bitu off) {
+// Counts a mismatch when the translator's next instruction does not start at
+// page offset off, where the scan put it.
+static void flags_scan_check(Bitu off) {
 	if (off!=flags_scan.expect && flags_scan.expect<flags_scan.end) flags_scan.mismatches++;
 	flags_scan.expect=4096;
+}
+
+// The flags code after the instruction at page offset off may read.
+static uint8_t flags_live_after(Bitu off) {
+	flags_scan_check(off);
 	for (Bitu i=flags_scan.next;i<flags_scan.count;i++) {
 		const FlagsScanOp &op=flags_scan.op[i];
 		if (op.off==off) {

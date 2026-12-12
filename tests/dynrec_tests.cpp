@@ -23,6 +23,7 @@
 #if C_DYNREC
 
 #include <cstring>
+#include <random>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -650,6 +651,33 @@ TEST_F(DynrecTest, StoreAfterBlockRetranslatesItsFlags)
 
     EXPECT_EQ(reg_dx, 0xffff);
     EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches(), 0u);
+}
+
+/* The flags scan splits random code into the instructions the translator
+   decodes, in 16- and 32-bit code: a scan that splits it otherwise gives
+   liveness to the wrong instructions. */
+TEST_F(DynrecTest, ScanSplitsCodeAsTranslatorDoes)
+{
+    const PhysPt base = (CODE_SEG << 4) + CODE_OFF;
+    const bool saved_big = cpu.code.big;
+    std::mt19937 rng(1);
+    SegSet16(cs, CODE_SEG);
+    const Bitu before = CPU_Core_Dynrec_FlagsScanMismatches();
+    for (int i = 0; i < 4000; i++) {
+        cpu.code.big = i & 1;
+        CPU_Core_Dynrec_Cache_Reset();
+        uint8_t prev = 0;
+        for (PhysPt a = 0; a < 48; a++) {
+            uint8_t v = uint8_t(rng());
+            // the translator exits the emulator on grp4 /2-7, mov cs, grp6/7 and db e6/e7
+            if (v == 0xfe || v == 0x8e || (prev == 0x0f && v <= 0x01) || (prev == 0xdb && v >= 0xe6 && v <= 0xe7)) v = 0x90;
+            mem_writeb(base + a, prev = v);
+        }
+        CPU_Core_Dynrec_TranslateAt(base);
+    }
+    cpu.code.big = saved_big;
+    CPU_Core_Dynrec_Cache_Reset();
+    EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches() - before, 0u);
 }
 
 /* 32-bit imul multiplies in generated code and calls C only for flags a
