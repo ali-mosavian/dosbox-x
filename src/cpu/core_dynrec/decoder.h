@@ -330,6 +330,8 @@ restart_prefix:
 
 				// hinting NOPs
 				case 0x19:case 0x1a:case 0x1b:case 0x1c:case 0x1d:case 0x1e:case 0x1f:
+					dyn_get_modrm();
+					dyn_skip_ea();
 					break;
 
 				case 0x20:dyn_mov_from_crx();break;

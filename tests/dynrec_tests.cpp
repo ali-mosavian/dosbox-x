@@ -75,7 +75,7 @@ protected:
     }
 
     /* Runs code at CODE_SEG:CODE_OFF, followed by a "jmp $", until it reaches a "jmp $". */
-    void Run(std::vector<uint8_t> code)
+    void Run(std::vector<uint8_t> code, Bits (*core)(void) = CPU_Core_Dynrec_Run)
     {
         code.push_back(0xeb); // jmp $
         code.push_back(0xfe);
@@ -87,7 +87,7 @@ protected:
         reg_eip = CODE_OFF;
         for (int i = 0; i < 1000 && !AtJumpToSelf(); i++) {
             CPU_Cycles = 10;
-            CPU_Core_Dynrec_Run();
+            core();
         }
         ASSERT_TRUE(AtJumpToSelf());
     }
@@ -709,6 +709,27 @@ TEST_F(DynrecTest, ReservedX87MemoryFormsSkipTheirAddress)
 
     EXPECT_EQ(reg_al, 0);
     EXPECT_EQ(reg_ah, 7);
+}
+
+/* The hinting nops 0F 19-1F have a modrm operand, which both cores skipped:
+   they ran "06 34 12" as push es and xor al,12h. */
+TEST_F(DynrecTest, HintNopsSkipTheirOperand)
+{
+    const unsigned char saved_arch = CPU_ArchitectureType;
+    CPU_ArchitectureType = CPU_ARCHTYPE_PPROSLOW;
+    for (auto core : {CPU_Core_Dynrec_Run, CPU_Core_Normal_Run}) {
+        reg_al = 0;
+        reg_esp = 0x1000;
+        Run({
+            0x0f, 0x1f, 0x06, 0x34, 0x12, // nop word [1234h]
+            0xb4, 0x07,                   // mov ah,7
+        }, core);
+
+        EXPECT_EQ(reg_al, 0);
+        EXPECT_EQ(reg_esp, 0x1000u);
+        EXPECT_EQ(reg_ah, 7);
+    }
+    CPU_ArchitectureType = saved_arch;
 }
 
 /* 32-bit imul multiplies in generated code and calls C only for flags a
