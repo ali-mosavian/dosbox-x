@@ -54,6 +54,7 @@ enum { IR_NO_SEG=0xff, IR_OFF_PAGE=-1, IR_MAX_OPS=64 };
 
 static struct {
 	DynIrOp op[IR_MAX_OPS];
+	uint16_t index[4096];	// instruction index by offset in the code page
 	Bitu count;
 	Bitu end;				// page offset one past the last decoded byte
 	Bitu next;				// index the next lookup starts at
@@ -274,7 +275,7 @@ static void ir_build(PhysPt lin_start,uint32_t ip,const uint8_t* invmap,bool big
 	while (ir.count<IR_MAX_OPS) {
 		DynIrOp &op=ir.op[ir.count];
 		if (!ir_decode(in,big,ip,op)) break;
-		ir.count++;
+		ir.index[op.off]=(uint16_t)ir.count++;
 		ir.end=op.off+op.len;
 		ip+=op.len;
 		if (op.flow==IR_JUMP || op.flow==IR_LEAVE || (!big && ip>0xffff)) break;
@@ -282,8 +283,10 @@ static void ir_build(PhysPt lin_start,uint32_t ip,const uint8_t* invmap,bool big
 }
 
 static const DynIrOp* ir_find(Bitu off) {
-	for (Bitu i=0;i<ir.count;i++) if (ir.op[i].off==off) return &ir.op[i];
-	return nullptr;
+	// Validate against this list so stale entries need no page-wide clear.
+	if (off>=4096) return nullptr;
+	const Bitu i=ir.index[off];
+	return i<ir.count && ir.op[i].off==off ? &ir.op[i] : nullptr;
 }
 
 // Counts a mismatch when the translator's next instruction does not start at
@@ -296,13 +299,9 @@ static void ir_check(Bitu off) {
 // The list's instruction at page offset off, the translator's next one.
 static const DynIrOp* ir_at(Bitu off) {
 	ir_check(off);
-	for (Bitu i=ir.next;i<ir.count;i++) {
-		const DynIrOp &op=ir.op[i];
-		if (op.off==off) {
-			ir.next=i;
-			ir.expect=op.off+op.len;
-			return &op;
-		}
-	}
-	return nullptr;
+	const DynIrOp *op=ir_find(off);
+	if (!op || ir.index[off]<ir.next) return nullptr;
+	ir.next=ir.index[off];
+	ir.expect=op->off+op->len;
+	return op;
 }

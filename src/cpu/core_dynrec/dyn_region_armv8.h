@@ -28,6 +28,7 @@ static struct {
 	HostReg home[REGION_MAX_NODES];		// register a node's value lives in
 	int16_t last_use[REGION_MAX_NODES];
 	bool live[REGION_MAX_NODES];
+	uint32_t across[REGION_MAX_NODES];	// pool registers a memory helper must preserve
 } region_alloc;
 
 static bool region_is_const(int16_t n) { return n!=REGION_NONE && region.node[n].kind==RK_CONST; }
@@ -69,17 +70,38 @@ static bool region_is_pure(RegionKind k) {
 	return k==RK_LEA || k==RK_ALU || k==RK_ALUI || k==RK_SHIFTI || k==RK_EXT || k==RK_EXTR;
 }
 
-static bool region_same_value(const RegionNode &x,const RegionNode &y) {
-	return x.kind==y.kind && x.op==y.op && x.size==y.size && x.g==y.g && x.scale==y.scale &&
-	       x.a==y.a && x.b==y.b && x.c==y.c && x.imm==y.imm;
-}
+// A digital search tree per bucket. Each collision consumes one more
+// key bit, so even a single bucket needs at most 128 steps per lookup.
+// Links are node indices plus one, zero for an empty subtree.
+struct RegionValues {
+	struct Entry {
+		uint64_t lo,hi;
+		int16_t child[2];
+	} entries[REGION_MAX_NODES];
+	int16_t root[64]={};
+
+	int16_t intern(int16_t i) {
+		const RegionNode &n=region.node[i];
+		const uint64_t lo=(uint16_t)n.a | ((uint64_t)(uint16_t)n.b<<16) | ((uint64_t)n.imm<<32);
+		const uint64_t hi=n.kind | ((uint64_t)n.op<<8) | ((uint64_t)n.size<<16) |
+		                  ((uint64_t)n.g<<24) | ((uint64_t)n.scale<<32) | ((uint64_t)(uint16_t)n.c<<40);
+		int16_t *link=&root[((lo^hi)*0x9e3779b97f4a7c15ULL)>>58];
+		for (unsigned bit=0;*link;bit++) {
+			Entry &e=entries[*link-1];
+			if (e.lo==lo && e.hi==hi) return *link-1;
+			link=&e.child[((bit<64 ? lo : hi)>>(bit&63))&1];
+		}
+		entries[i]={lo,hi,{0,0}};
+		*link=i+1;
+		return i;
+	}
+};
 
 // Merges each segment base, and each guest register read no write separates,
 // into its first instance; with values, each pure computation as well.
 static void region_cse(bool values) {
 	int16_t seg[REGION_VARS], guest[8];
-	int16_t pure[REGION_MAX_NODES];
-	Bitu pures=0;
+	RegionValues pure;
 	for (Bitu i=0;i<REGION_VARS;i++) seg[i]=REGION_NONE;
 	for (Bitu i=0;i<8;i++) guest[i]=REGION_NONE;
 	int16_t map[REGION_MAX_NODES];
@@ -95,12 +117,7 @@ static void region_cse(bool values) {
 			if (guest[n.g]!=REGION_NONE) map[i]=guest[n.g];
 			else guest[n.g]=(int16_t)i;
 		} else if (n.kind==RK_PUT) guest[n.g]=REGION_NONE;
-		else if (values && region_is_pure(n.kind)) {
-			Bitu k=0;
-			while (k<pures && !region_same_value(region.node[pure[k]],n)) k++;
-			if (k<pures) map[i]=pure[k];
-			else pure[pures++]=(int16_t)i;
-		}
+		else if (values && region_is_pure(n.kind)) map[i]=pure.intern((int16_t)i);
 	}
 }
 
@@ -118,60 +135,70 @@ static void region_liveness(void) {
 	}
 }
 
-// Whether node i writes the host register of guest register g.
-static bool region_writes_guest(Bitu i,Bitu g) {
-	const RegionNode &n=region.node[i];
-	if (n.kind==RK_PUT && n.g==g) return n.size<4 || region_alloc.home[n.a]!=pinned_guest_reg[g];
-	return region_alloc.home[i]==pinned_guest_reg[g] && n.kind!=RK_GUEST;
-}
-
-// Computes values straight into the guest register a put stores them to, when
-// the old value of that register is not needed after.
+// A value can be computed in a guest register only if its final use
+// is a full put and the old register value is dead at the definition.
 static void region_coalesce(void) {
-	for (Bitu p=0;p<region.nodes;p++) {
-		const RegionNode &put=region.node[p];
-		if (put.kind!=RK_PUT || put.size<4) continue;
-		const int16_t v=put.a;
-		const RegionKind k=region.node[v].kind;
-		if (k==RK_CONST || k==RK_GUEST || k==RK_SEGBASE || region_alloc.home[v]!=REGION_NO_REG) continue;
-		if (region_alloc.last_use[v]>(int16_t)p) continue;
-		bool ok=true;
-		for (Bitu m=0;m<(Bitu)v && ok;m++)		// the old value, read past v
-			if (region.node[m].kind==RK_GUEST && region.node[m].g==put.g && region_alloc.live[m] &&
-			    region_alloc.last_use[m]>v) ok=false;
-		// nor across an access that may fault, which must see the guest register unwritten
-		for (Bitu m=v+1;m<p && ok;m++)
-			if (region_writes_guest(m,put.g) || region.node[m].kind==RK_LOAD || region.node[m].kind==RK_STORE) ok=false;
-		if (ok) region_alloc.home[v]=pinned_guest_reg[put.g];
+	int16_t read_until[8]={};
+	int16_t last_write[8];
+	std::fill_n(last_write,8,REGION_NONE);
+	int16_t fault=REGION_NONE;
+	bool candidate[REGION_MAX_NODES];
+	int8_t writes[REGION_MAX_NODES];
+	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
+		const RegionNode &n=region.node[i];
+		writes[i]=-1;
+		const int16_t end=region_alloc.last_use[i];
+		candidate[i]=end<(int16_t)region.nodes && region.node[end].kind==RK_PUT &&
+		             n.kind!=RK_CONST && n.kind!=RK_GUEST && n.kind!=RK_SEGBASE &&
+		             read_until[region.node[end].g]<=i;
+		if (n.kind==RK_GUEST && region_alloc.live[i])
+			read_until[n.g]=std::max(read_until[n.g],end);
+		if (n.kind==RK_LOAD || n.kind==RK_STORE) fault=i;
+		if (n.kind!=RK_PUT) continue;
+
+		// Moving a write past a fault would expose the wrong register
+		// on restart. A fault at the defining load itself is safe.
+		const int16_t v=n.a;
+		int16_t at=i;
+		if (n.size==4 && region_alloc.last_use[v]==i && candidate[v] &&
+		    last_write[n.g]<=v && fault<=v) {
+			region_alloc.home[v]=pinned_guest_reg[n.g];
+			at=v;
+		}
+		last_write[n.g]=at;
+		writes[at]=(int8_t)n.g;
 	}
-	// guest register reads use the register itself unless it is written before their last use
-	for (Bitu m=0;m<region.nodes;m++) {
-		const RegionNode &n=region.node[m];
-		if (n.kind!=RK_GUEST || !region_alloc.live[m]) continue;
-		bool ok=true;
-		for (Bitu w=m+1;w<(Bitu)region_alloc.last_use[m] && ok;w++) if (region_writes_guest(w,n.g)) ok=false;
-		if (ok) region_alloc.home[m]=pinned_guest_reg[n.g];
+
+	// Reads can stay pinned unless the next write precedes their final use.
+	int16_t next_write[8];
+	std::fill_n(next_write,8,(int16_t)region.nodes);
+	for (Bitu i=region.nodes;i-->0;) {
+		const RegionNode &n=region.node[i];
+		if (writes[i]>=0) next_write[writes[i]]=(int16_t)i;
+		if (n.kind==RK_GUEST && region_alloc.live[i] && next_write[n.g]>=region_alloc.last_use[i])
+			region_alloc.home[i]=pinned_guest_reg[n.g];
 	}
 }
 
 static bool region_allocate(void) {
 	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
 	region_coalesce();
-	bool used[32]={};
+	uint32_t used=0;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
 		if (!region_alloc.live[i]) continue;
 		region_operands(n,[&](int16_t x) {
 			const HostReg r=region_alloc.home[x];
-			if (region_alloc.last_use[x]==(int16_t)i && r!=REGION_NO_REG && used[r]) used[r]=false;
+			if (region_alloc.last_use[x]==(int16_t)i && r!=REGION_NO_REG) used&=~(1u<<r);
 		});
+		// The inputs dying here have been released, the result is not live yet.
+		region_alloc.across[i]=used;
 		if (region_alloc.home[i]!=REGION_NO_REG || n.kind==RK_CONST || (region_has_effect(n.kind) && !region_effect_has_value(n))) continue;
 		HostReg r=REGION_NO_REG;
-		for (HostReg c : region_pool) if (!used[c]) { r=c; break; }
+		for (HostReg c : region_pool) if (!(used & (1u<<c))) { r=c; break; }
 		if (r==REGION_NO_REG) return false;
-		used[r]=true;
 		region_alloc.home[i]=r;
-		if (region_alloc.last_use[i]==(int16_t)i) used[r]=false;	// a load nothing reads
+		if (region_alloc.last_use[i]>(int16_t)i) used|=1u<<r;
 	}
 	return true;
 }
@@ -206,17 +233,6 @@ static uint32_t region_alu_code(uint8_t alu,HostReg d,HostReg a,HostReg b,Bitu s
 		case RA_OR: return ORR_REG_LSL_IMM(d, a, b, shift);
 		default: return EOR_REG_LSL_IMM(d, a, b, shift);
 	}
-}
-
-// Host registers holding values across node i, which its slow path saves.
-static uint32_t region_live_across(Bitu i) {
-	uint32_t regs=0;
-	for (Bitu v=0;v<i;v++) {
-		const HostReg r=region_alloc.home[v];
-		if (!region_alloc.live[v] || region_alloc.last_use[v]<=(int16_t)i || r==REGION_NO_REG) continue;
-		for (HostReg c : region_pool) if (c==r) regs|=1u<<r;
-	}
-	return regs;
 }
 
 // x13 and x9 are scratch for x87 and calls. Between them they can keep
@@ -597,7 +613,7 @@ static void region_emit(void) {
 		case RK_STORE: {
 			const HostReg addr=region_alloc.home[n.a];
 			RegionStub &s=region_tail.stub[region_tail.stubs++];
-			s.saved=region_live_across(i);
+			s.saved=region_alloc.across[i];
 			s.insn=region.insn[n.insn];
 			s.fpu=decode.fpu_stack;
 			s.addr=addr;

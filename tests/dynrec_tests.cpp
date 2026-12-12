@@ -1587,6 +1587,24 @@ TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
 /* The registers, flags and memory a random sequence of 32-bit integer ops
    leaves, liftable ones mixed with ops that read their flags or end a
    region, are the normal core's. */
+TEST_F(PagedDynrecTest, CarryIsLiveOnlyOnTheLoopBackedge)
+{
+    Write(Code, {
+        0x31, 0xdb,             // xor ebx,ebx
+        0x83, 0xd3, 0x00,       // adc ebx,0
+        0xb8, 0, 0, 0, 0,       // mov eax,0
+        0x83, 0xe8, 0x01,       // sub eax,1
+        0x49,                   // dec ecx
+        0x75, 0xf2,             // jnz back to adc
+        0x31, 0xc0,             // xor eax,eax
+        0xeb, 0xfe,
+    });
+    reg_ecx = 4;
+    RunFrom(Code);
+    EXPECT_EQ(reg_ebx, 3u);
+    EXPECT_EQ(reg_ecx, 0u);
+}
+
 /* inc keeps the CF of the sbb before it, which the dynrec loaded with code
    that overwrote it with the old CF: 0 here instead of 1. */
 TEST_F(PagedDynrecTest, IncKeepsCarryOfSbb)

@@ -94,7 +94,7 @@ static void ir_flags_effect(const DynIrOp &op,uint8_t &reads,uint8_t &kills) {
 	}
 }
 
-static uint8_t ir_flags_live_in(Bitu off) {
+static inline uint8_t ir_flags_live_in(Bitu off) {
 	const DynIrOp* s=ir_find(off);
 	if (!s) return FLG_ALL;
 	uint8_t reads,kills;
@@ -102,20 +102,56 @@ static uint8_t ir_flags_live_in(Bitu off) {
 	return (uint8_t)(reads | (s->live_out & ~kills));
 }
 
-// Sets live_out of every instruction in the list, iterating for loops.
+// Each instruction has at most two successors. Propagate live flags only
+// to predecessors, visiting each edge at most once per newly live flag.
 static void ir_flags_analyse(void) {
-	for (Bitu i=0;i<ir.count;i++) ir.op[i].live_out=0;
-	for (bool changed=true;changed;) {
-		changed=false;
-		for (Bitu i=ir.count;i-->0;) {
-			DynIrOp &op=ir.op[i];
-			uint8_t out=0;
-			if (op.flow==IR_LEAVE) out=FLG_ALL;
-			else {
-				if (op.flow!=IR_JUMP) out|=ir_flags_live_in(op.off+op.len);
-				if (op.flow!=IR_NEXT) out|=op.target==IR_OFF_PAGE ? (uint8_t)FLG_ALL : ir_flags_live_in((Bitu)op.target);
+	struct State {
+		int16_t head;
+		uint8_t in,pass;
+		bool queued;
+	} state[IR_MAX_OPS];
+	struct Edge { int16_t from,next; } edge[2*IR_MAX_OPS];
+	int16_t work[IR_MAX_OPS];
+	Bitu pending=0,edges=0;
+	for (Bitu i=0;i<ir.count;i++) state[i].head=-1;
+	for (Bitu i=0;i<ir.count;i++) {
+		DynIrOp &op=ir.op[i];
+		op.live_out=0;
+		const auto link=[&](Bitu off) {
+			const DynIrOp *to=ir_find(off);
+			if (!to) {
+				op.live_out=FLG_ALL;
+				return;
 			}
-			if (out!=op.live_out) { op.live_out=out; changed=true; }
+			int16_t &head=state[to-ir.op].head;
+			edge[edges]={(int16_t)i,head};
+			head=(int16_t)edges++;
+		};
+		if (op.flow==IR_LEAVE) op.live_out=FLG_ALL;
+		else {
+			if (op.flow!=IR_JUMP) link(op.off+op.len);
+			if (op.flow!=IR_NEXT) link((Bitu)op.target);
+		}
+		State &s=state[i];
+		uint8_t reads,kills;
+		ir_flags_effect(op,reads,kills);
+		s.pass=(uint8_t)(FLG_ALL & ~kills);
+		s.in=reads | (op.live_out & s.pass);
+		s.queued=s.in!=0;
+		if (s.queued) work[pending++]=(int16_t)i;
+	}
+	while (pending) {
+		State &s=state[work[--pending]];
+		s.queued=false;
+		for (int16_t e=s.head;e>=0;e=edge[e].next) {
+			const int16_t i=edge[e].from;
+			ir.op[i].live_out|=s.in;
+			State &pred=state[i];
+			const uint8_t added=s.in & pred.pass & ~pred.in;
+			if (!added) continue;
+			pred.in|=added;
+			if (!pred.queued) work[pending++]=i;
+			pred.queued=true;
 		}
 	}
 }
