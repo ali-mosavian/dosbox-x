@@ -1371,6 +1371,24 @@ TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
 }
 
 
+/* inc keeps the CF of the sbb before it, which the dynrec loaded with code
+   that overwrote it with the old CF: 0 here instead of 1. */
+TEST_F(PagedDynrecTest, IncKeepsCarryOfSbb)
+{
+    Write(Code, {
+        0xf8,                         // clc
+        0xb8, 0x78, 0x56, 0x34, 0x12, // mov eax,12345678h
+        0x1d, 0x7b, 0xed, 0x9d, 0xc1, // sbb eax,0c19ded7bh: borrows
+        0x41,                         // inc ecx
+        0x9c, 0x5b,                   // pushfd; pop ebx
+        0xeb, 0xfe,
+    });
+    RunFrom(Code);
+
+    EXPECT_EQ(reg_eax, 0x509668fdu);
+    EXPECT_EQ(reg_ebx & FLAG_CF, FLAG_CF);
+}
+
 /* A guarded helper that faulted part way through (pushad here) left ESP
    where its last push stopped, so the fault frame and every later pop were
    off: Explorer and PCMark died with "illegal operation" under Windows 98. */

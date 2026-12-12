@@ -1402,9 +1402,9 @@ static bool gen_cf_to_reg(Bitu prev_type,HostReg reg) {
 				cache_addd( gen_flags_load(temp3, var2, 4) );
 				cache_addd( 0x3100001f + (1 << 10) + (temp3 << 5) );            // cmn temp3, #1
 			}
-			cache_addd( LDRB_IMM(temp2, FC_REGS_ADDR, oldcf) );
-			cache_addd( 0x1a800000 + (HOST_zr << 16) + (0 << 12) + (temp2 << 5) + temp2 );  // csel temp2, temp2, wzr, eq
-			cache_addd( ORR_REG_LSL_IMM(reg, reg, temp2, 0) );
+			cache_addd( LDRB_IMM(temp3, FC_REGS_ADDR, oldcf) );
+			cache_addd( 0x1a800000 + (HOST_zr << 16) + (0 << 12) + (temp3 << 5) + temp3 );  // csel temp3, temp3, wzr, eq
+			cache_addd( ORR_REG_LSL_IMM(reg, reg, temp3, 0) );
 			break;
 		}
 		case CF_ZERO:
