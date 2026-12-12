@@ -94,7 +94,7 @@ static void region_liveness(void) {
 // Whether node i writes the host register of guest register g.
 static bool region_writes_guest(Bitu i,Bitu g) {
 	const RegionNode &n=region.node[i];
-	if (n.kind==RK_PUT && n.g==g) return region_alloc.home[n.a]!=pinned_guest_reg[g];
+	if (n.kind==RK_PUT && n.g==g) return n.size<4 || region_alloc.home[n.a]!=pinned_guest_reg[g];
 	return region_alloc.home[i]==pinned_guest_reg[g] && n.kind!=RK_GUEST;
 }
 
@@ -103,7 +103,7 @@ static bool region_writes_guest(Bitu i,Bitu g) {
 static void region_coalesce(void) {
 	for (Bitu p=0;p<region.nodes;p++) {
 		const RegionNode &put=region.node[p];
-		if (put.kind!=RK_PUT) continue;
+		if (put.kind!=RK_PUT || put.size<4) continue;
 		const int16_t v=put.a;
 		const RegionKind k=region.node[v].kind;
 		if (k==RK_CONST || k==RK_GUEST || k==RK_SEGBASE || region_alloc.home[v]!=REGION_NO_REG) continue;
@@ -362,7 +362,8 @@ static void region_emit(void) {
 		}
 		case RK_PUT: {
 			const HostReg to=gen_pinned_guest(n.g,true);
-			if (region_is_const(n.a)) gen_mov_dword_to_reg_imm(to,region.node[n.a].imm);
+			if (n.size<4) cache_addd( BFI(to, region_reg(n.a,temp2), n.scale, n.size*8) );
+			else if (region_is_const(n.a)) gen_mov_dword_to_reg_imm(to,region.node[n.a].imm);
 			else if (region_alloc.home[n.a]!=to) cache_addd( MOV_REG_LSL_IMM(to, region_alloc.home[n.a], 0) );
 			break;
 		}

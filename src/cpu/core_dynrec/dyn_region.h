@@ -38,7 +38,7 @@ enum RegionKind : uint8_t {
 	RK_EXT,			// size bytes of a from bit scale, zero- or sign-extended
 	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended
 	RK_STORE,		// size bytes of b to linear address a
-	RK_PUT,			// guest register g = a
+	RK_PUT,			// guest register g = a, or its size bytes from bit scale
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
 	RK_BRANCH		// host flags of a compared with b, or with 0 without b; the region's last node
 };
@@ -97,6 +97,22 @@ static int16_t region_guest(Bitu g) {
 static void region_put(Bitu g,int16_t v) {
 	const int16_t n=region_add(RK_PUT,v);
 	region.node[n].g=(uint8_t)g;
+}
+
+// Byte register r (al..bh): its value in the low byte, and writing it.
+static int16_t region_byte_reg(Bitu r) {
+	if (r<4) return region_guest(r);
+	const int16_t n=region_add(RK_EXT,region_guest(r&3));
+	region.node[n].size=1;
+	region.node[n].scale=8;
+	return n;
+}
+
+static void region_put_byte(Bitu r,int16_t v) {
+	const int16_t n=region_add(RK_PUT,v);
+	region.node[n].g=(uint8_t)(r&3);
+	region.node[n].size=1;
+	region.node[n].scale=(uint8_t)(r&4 ? 8 : 0);
 }
 
 static int16_t region_alu(RegionAlu alu,int16_t a,int16_t b) {
@@ -203,6 +219,12 @@ static RegionRm region_rm(Bitu size=4,bool sign=false) {
 	return rm;
 }
 
+// The linear address of a moffs operand.
+static int16_t region_moffs(void) {
+	return region_alu(RA_ADD,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS),
+	                  region_const(decode_fetchd()));
+}
+
 static void region_rm_write(const RegionRm &rm,int16_t v) {
 	if (rm.addr==REGION_NONE) region_put(decode.modrm.rm,v);
 	else region_store(rm.addr,v,4);
@@ -214,13 +236,20 @@ static void region_rm_write(const RegionRm &rm,int16_t v) {
 static bool region_can_lift(void) {
 	const DynIrOp &h=decode.head;
 	if (!decode.ir_op) return false;	// liveness unknown: trap flag, or off the page
-	if (!h.big_op || !h.big_addr || h.rep || h.lock_next) return false;
+	if (!h.big_addr || h.rep || h.lock_next) return false;
 	if (!dyn_fpu_stack_keeps(h)) return false;
 	const Bitu o=h.opcode, mod=h.modrm>>6, which=(h.modrm>>3)&7;
+	// byte moves, whatever the operand size
+	switch (o) {
+		case 0x88: case 0x8a: case 0xa0: case 0xa2: return true;
+		case 0xc6: return which==0;
+	}
+	if (o>=0xb0 && o<=0xb7) return true;
+	if (!h.big_op) return false;
 	if (o<0x40 && (o&7)<6) return (o&1) && (o>>3)!=2 && (o>>3)!=3;	// 32-bit forms, not adc or sbb
 	switch (o) {
 		case 0x81: case 0x83: return which!=2 && which!=3;
-		case 0x85: case 0x89: case 0x8b: case 0x90: case 0xa9: return true;
+		case 0x85: case 0x89: case 0x8b: case 0x90: case 0xa1: case 0xa3: case 0xa9: return true;
 		case 0x8d: return mod!=3;
 		case 0xc7: return which==0;
 		case 0xc1:
@@ -271,6 +300,10 @@ static void region_lift(void) {
 		region_put(o&7,region_const(decode_fetchd()));
 		return;
 	}
+	if (o>=0xb0 && o<=0xb7) {
+		region_put_byte(o&7,region_const(decode_fetchb()));
+		return;
+	}
 	switch (o) {
 		case 0x81: case 0x83: {
 			const RegionRm rm=region_rm();
@@ -298,6 +331,39 @@ static void region_lift(void) {
 		case 0x8b:
 			region_put(reg,region_rm().value);
 			return;
+		case 0x88:
+			if (decode.modrm.mod==3) region_put_byte(decode.modrm.rm,region_byte_reg(reg));
+			else {
+				const int16_t addr=region_ea();
+				region_store(addr,region_byte_reg(reg),1);
+			}
+			return;
+		case 0x8a:
+			region_put_byte(reg,decode.modrm.mod==3 ? region_byte_reg(decode.modrm.rm) : region_load(region_ea(),1));
+			return;
+		case 0xc6:
+			if (decode.modrm.mod==3) region_put_byte(decode.modrm.rm,region_const(decode_fetchb()));
+			else {
+				const int16_t addr=region_ea();
+				region_store(addr,region_const(decode_fetchb()),1);
+			}
+			return;
+		case 0xa0:
+			region_put_byte(0,region_load(region_moffs(),1));
+			return;
+		case 0xa1:
+			region_put(DRC_REG_EAX,region_load(region_moffs(),4));
+			return;
+		case 0xa2: {
+			const int16_t addr=region_moffs();
+			region_store(addr,region_guest(DRC_REG_EAX),1);
+			return;
+		}
+		case 0xa3: {
+			const int16_t addr=region_moffs();
+			region_store(addr,region_guest(DRC_REG_EAX),4);
+			return;
+		}
 		case 0x8d:
 			region_put(reg,region_ea(false));
 			return;

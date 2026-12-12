@@ -1418,7 +1418,7 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
         const auto rand32 = [&]() { return pick(2) ? uint32_t(rng()) : uint32_t(pick(5)) - 2; };
         for (int n = 0; n < 30; n++) {
             const uint8_t d = dst[pick(5)];
-            switch (pick(16)) {
+            switch (pick(18)) {
             case 0: case 1: { // alu r/m,r and r,r/m: add or adc sbb and sub xor cmp
                 const uint8_t op = uint8_t(pick(8) << 3), mem = uint8_t(pick(2));
                 if (pick(2)) { code.push_back(uint8_t(op | 1)); rm(src(), mem, d); }
@@ -1463,6 +1463,18 @@ TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
                 }
                 break;
             case 14: code.insert(code.end(), {0x66, 0x01, uint8_t(0xc0 | src() << 3 | d)}); break; // 16-bit, ends a region
+            case 15: // byte moves, al..bh
+                switch (pick(4)) {
+                case 0: code.push_back(0x88); rm(uint8_t(pick(8)), pick(2), uint8_t(pick(8))); break;
+                case 1: code.push_back(0x8a); rm(uint8_t(pick(8)), pick(2), uint8_t(pick(8))); break;
+                case 2: code.push_back(0xc6); rm(0, pick(2), uint8_t(pick(8))); code.push_back(uint8_t(rng())); break;
+                default: code.insert(code.end(), {uint8_t(0xb0 + pick(8)), uint8_t(rng())}); break;
+                }
+                break;
+            case 16: // mov al/eax,[moffs] and back
+                code.push_back(uint8_t(0xa0 + pick(4)));
+                imm32(data + 4 * pick(12) + (pick(8) ? 0 : 1));
+                break;
             default: code.push_back(pick(4) ? 0x90 : 0x41); break; // nop, or inc ecx
             }
         }
