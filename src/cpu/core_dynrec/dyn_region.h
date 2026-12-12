@@ -728,6 +728,8 @@ static bool region_takes_call(void) {
 	return (h.opcode==0xe8 || h.opcode==0xc2 || h.opcode==0xc3) && h.big_op && cpu.code.big && region_has_room();
 }
 
+static void dyn_trace_call(uint32_t end,uint32_t imm);
+
 // Emits the open region ending in a near call to eip end+imm, end being the
 // offset of the next instruction, or else emits it as it is and returns false.
 static bool region_call_near(uint32_t end,uint32_t imm) {
@@ -735,6 +737,7 @@ static bool region_call_near(uint32_t end,uint32_t imm) {
 		region_flush();
 		return false;
 	}
+	dyn_trace_call(end,imm);
 	region_begin_insn();
 	const int16_t eip=region_segbase(REGION_EIP);
 	region_push(region_alu(RA_ADD,eip,region_const(end)));
@@ -774,6 +777,7 @@ static bool region_take(void) {
 }
 
 #include "dyn_region_armv8.h"
+#include "dyn_call_trace_armv8.h"
 
 #else
 

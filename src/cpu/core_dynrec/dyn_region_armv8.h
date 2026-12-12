@@ -512,14 +512,16 @@ struct RegionProfile {
 	uint64_t entries=0;
 	PhysPt start=0;
 	uint32_t guest=0, tlb=0;
+	bool trace=false;
 	uint32_t words[RK_NOP+1]={};
 };
 
-static RegionProfile& region_profile_start(void) {
+static RegionProfile& region_profile_start(bool trace=false) {
 	struct Profiles {
 		std::deque<RegionProfile> records;
 		~Profiles() {
 			uint64_t guest=0, tlb=0, hottest=0, words[RK_NOP+1]={};
+			uint64_t iterations=0,trace_guest=0,trace_host=0;
 			PhysPt start=0;
 			for (const auto &r:records) {
 				guest+=r.entries*r.guest;
@@ -528,6 +530,11 @@ static RegionProfile& region_profile_start(void) {
 				for (int k=0;k<=RK_NOP;k++) {
 					words[k]+=r.entries*r.words[k];
 					cost+=r.entries*r.words[k];
+				}
+				if (r.trace) {
+					if (r.guest) iterations+=r.entries;
+					trace_guest+=r.entries*r.guest;
+					trace_host+=cost;
 				}
 				if (cost>hottest) {
 					hottest=cost;
@@ -539,6 +546,8 @@ static RegionProfile& region_profile_start(void) {
 				"load","store","put","setvar","flags","branch","guard","x87","nop"
 			};
 			static_assert(sizeof(names)/sizeof(*names)==RK_NOP+1,"region profile labels");
+			fprintf(stderr,"Call traces %llu iterations, %llu guest instructions, %llu fast-path instructions\n",
+			        (unsigned long long)iterations,(unsigned long long)trace_guest,(unsigned long long)trace_host);
 			fprintf(stderr,"Hottest region at %08x, %llu fast-path instructions\n",
 			        (unsigned)start,(unsigned long long)hottest);
 			fprintf(stderr,"TLB instructions within loads and stores %llu\n",(unsigned long long)tlb);
@@ -550,7 +559,8 @@ static RegionProfile& region_profile_start(void) {
 	static Profiles profiles;
 	profiles.records.emplace_back();
 	auto &r=profiles.records.back();
-	r.start=region.insn[0].op_start;
+	r.trace=trace;
+	r.start=trace ? decode.op_start : region.insn[0].op_start;
 	gen_mov_qword_to_reg_imm(temp1,(uint64_t)&r.entries);
 	cache_addd( LDR64_IMM(temp2,temp1,0) );
 	cache_addd( 0x91000400 + temp2 + (temp2 << 5) ); // add x11, x11, #1

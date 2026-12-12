@@ -1487,6 +1487,190 @@ TEST_F(PagedDynrecTest, ReturnDropsAliasedTranslationAfterCodeWrite)
     EXPECT_EQ(reg_ebx, 1u);
 }
 
+class CallLoopTest : public PagedDynrecTest {
+protected:
+    enum : PhysPt { Leaf = 0x50000, Data = 0x60000, Stop = Code + 0x100 };
+
+    void SetUp() override
+    {
+        PagedDynrecTest::SetUp();
+        Write(Code, {
+            0xe8, 0xfb, 0xff, 2, 0, // call Leaf
+            0x89, 0xc2,             // mov edx,eax
+            0x29, 0xf2,             // sub edx,esi
+            0x72, 0xf5,             // jb Code
+            0xeb, 0xfe,
+        });
+        Write(Leaf, {0xa1, 0, 0, 6, 0, 0xc3}); // mov eax,[Data]; ret
+        Write(Stop, {0xeb, 0xfe});
+        Write(Handler, {0x19, 0xdb, 0xeb, 0xfe}); // sbb ebx,ebx
+        mem_writed(Data, 4);
+        reg_esi = 5;
+        RunFrom(Stop);
+        WarmLeaf();
+    }
+
+    static void WarmLeaf()
+    {
+        reg_esp = Stack - 4;
+        mem_writed(reg_esp, Stop);
+        RunFrom(Leaf);
+        ASSERT_EQ(reg_esp, Stack);
+        ASSERT_EQ(reg_eip, Stop);
+    }
+
+    static void RunCycles(Bits budget)
+    {
+        reg_eip = Code;
+        CPU_Cycles = budget;
+        CPU_Core_Dynrec_Run();
+    }
+};
+
+TEST_F(CallLoopTest, InterruptCanStopAtEveryOriginalBlockBoundary)
+{
+    for (Bits budget = 1; budget <= 24; budget++) {
+        reg_eax = 111;
+        reg_edx = 222;
+        reg_esp = Stack;
+        RunCycles(budget);
+        const auto phase = (budget - 1) % 6 + 1;
+        EXPECT_EQ(reg_eip, phase == 1 ? Leaf : phase <= 3 ? Code + 5 : Code);
+        EXPECT_EQ(CPU_Cycles, phase - (phase == 1 ? 1 : phase <= 3 ? 3 : 6));
+        EXPECT_EQ(reg_esp, phase == 1 ? Stack - 4 : Stack);
+        EXPECT_EQ(mem_readd(Stack - 4), Code + 5);
+        EXPECT_EQ(reg_eax, budget == 1 ? 111u : 4u);
+        EXPECT_EQ(reg_edx, budget <= 3 ? 222u : 0xffffffffu);
+    }
+    RunFrom(Handler);
+    EXPECT_EQ(reg_ebx, 0xffffffffu);
+}
+
+TEST_F(CallLoopTest, ExitPublishesFlagsAndReloadsChangedData)
+{
+    RunCycles(60);
+    ASSERT_EQ(reg_eip, Code);
+    mem_writed(Data, 9);
+    RunCycles(6);
+    EXPECT_EQ(reg_eip, Code + 11);
+    EXPECT_EQ(CPU_Cycles, 0);
+    EXPECT_EQ(reg_eax, 9u);
+    EXPECT_EQ(reg_edx, 4u);
+    RunFrom(Handler);
+    EXPECT_EQ(reg_ebx, 0u);
+}
+
+TEST_F(CallLoopTest, RecompiledLeafAndRewrittenContinuationTakeEffect)
+{
+    RunCycles(12);
+    ASSERT_EQ(reg_eip, Code);
+    mem_writed(Data + 4, 17);
+    Write(Leaf + 1, {4}); // mov eax,[Data+4]
+    WarmLeaf();
+    RunCycles(6);
+    EXPECT_EQ(reg_eip, Code + 11);
+    EXPECT_EQ(reg_edx, 12u);
+    Write(Leaf + 1, {0});
+    WarmLeaf();
+    Write(Code + 9, {0x73}); // jae Code
+    RunCycles(6);
+    EXPECT_EQ(reg_eip, Code + 11);
+    EXPECT_EQ(reg_edx, 0xffffffffu);
+}
+
+TEST_F(CallLoopTest, RemappedLeafAndMissingDataUseOrdinaryFaultPath)
+{
+    RunCycles(18);
+    ASSERT_EQ(reg_eip, Code);
+    Write(0x70000, {0xa1, 0, 0, 4, 0, 0xc3}); // mov eax,[Missing]; ret
+    Write(Handler, {0xeb, 0xfe});
+    Map(Leaf, 0x70000);
+    PAGING_ClearTLB();
+    reg_eax = 13;
+    RunFrom(Code);
+    EXPECT_EQ(reg_eip, Handler);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Leaf);
+    EXPECT_EQ(mem_readd(Stack - 4), Code + 5);
+    EXPECT_EQ(reg_eax, 13u);
+}
+
+TEST_F(CallLoopTest, StackWritePrecedesAliasedLeafRead)
+{
+    reg_esp = Data + 4;
+    RunCycles(6);
+    EXPECT_EQ(reg_eip, Code + 11);
+    EXPECT_EQ(reg_esp, Data + 4);
+    EXPECT_EQ(reg_eax, Code + 5);
+    EXPECT_EQ(mem_readd(Data), Code + 5);
+}
+
+TEST_F(CallLoopTest, NewStackAndDataSegmentsAreReadAtEntry)
+{
+    RunCycles(12);
+    Segs.phys[ss] = 0x20000;
+    Segs.phys[ds] = 0x10000;
+    mem_writed(0x70000, 25);
+    mem_writed(0x50000 - 4, 0);
+    RunCycles(6);
+    EXPECT_EQ(reg_eip, Code + 11);
+    EXPECT_EQ(reg_edx, 20u);
+    EXPECT_EQ(mem_readd(0x50000 - 4), Code + 5);
+}
+
+TEST_F(CallLoopTest, ChangingComparisonOperandsRemainLoopCarried)
+{
+    Write(Code + 5, {
+        0x29, 0xc6, // sub esi,eax
+        0x75, 0xf7, // jne Code
+        0xeb, 0xfe,
+    });
+    reg_esi = 20;
+    RunCycles(25);
+    EXPECT_EQ(CPU_Cycles, 0);
+    EXPECT_EQ(reg_esi, 0u);
+    EXPECT_EQ(reg_eip, Code + 9);
+}
+
+TEST_F(CallLoopTest, SignedAndUnsignedBackedgesStopOnBudgetExhaustion)
+{
+    // CMP 4,5 sets CF and SF and clears ZF and OF.
+    const bool taken[] = {false,true,true,false,false,true,true,false,
+                          true,false,true,false,true,false,true,false};
+    for (unsigned cc = 0; cc < 16; cc++) {
+        SCOPED_TRACE(cc);
+        const PhysPt at = Code + 0x200 + cc * 16;
+        const uint32_t rel = Leaf - (at + 5);
+        Write(at, {
+            0xe8, uint8_t(rel), uint8_t(rel >> 8), uint8_t(rel >> 16), uint8_t(rel >> 24),
+            0x39, 0xf0,                // cmp eax,esi
+            uint8_t(0x70 + cc), 0xf7,  // jcc at
+            0xeb, 0xfe,
+        });
+        reg_eip = at;
+        CPU_Cycles = 10;
+        CPU_Core_Dynrec_Run();
+        EXPECT_EQ(reg_eip, taken[cc] ? at : at + 9);
+        EXPECT_EQ(reg_esp, Stack);
+        EXPECT_EQ(mem_readd(Stack - 4), at + 5);
+    }
+}
+
+TEST_F(CallLoopTest, RegisterBasedLeafUsesCurrentBaseAndSignedDisplacement)
+{
+    Write(Leaf, {0x8b, 0x43, 0xfc, 0xc3}); // mov eax,[ebx-4]; ret
+    reg_ebx = Data + 4;
+    WarmLeaf();
+    RunCycles(12);
+    EXPECT_EQ(reg_eip, Code);
+    mem_writed(Data + 8, 77);
+    reg_ebx += 8;
+    RunCycles(6);
+    EXPECT_EQ(reg_eip, Code + 11);
+    EXPECT_EQ(reg_eax, 77u);
+    EXPECT_EQ(reg_edx, 72u);
+}
+
 TEST_F(PagedDynrecTest, LoopReloadsReadAndWriteMappingsAfterCycleExit)
 {
     Write(Code, {
