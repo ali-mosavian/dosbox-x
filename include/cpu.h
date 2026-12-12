@@ -94,6 +94,7 @@ Bits CPU_Core_Dyn_X86_Trap_Run(void);
 Bits CPU_Core_Dynrec_Run(void);
 void CPU_Core_Dynrec_PagingChanged(void);
 Bitu CPU_Core_Dynrec_LargestBlock(void);
+Bitu CPU_Core_Dynrec_FlagsScanMismatches(void);
 Bitu CPU_Core_Dynrec_LargestTailEntry(void);	// bytes of code in the largest block, for tests
 Bits CPU_Core_Dynrec_Trap_Run(void);
 Bits CPU_Core_Prefetch_Run(void);

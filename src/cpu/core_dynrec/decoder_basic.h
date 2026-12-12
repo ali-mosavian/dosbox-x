@@ -102,6 +102,8 @@ static struct DynDecodeDynRec {
 	Bitu flags_type;		// lazy flags type the instruction at flags_op_start sets
 	PhysPt flags_op_start;
 	bool keeps_flags;		// the instruction at op_start leaves the lazy flags alone
+	uint8_t flags_live;		// FLG_ flags code after the instruction at op_start may read
+	const uint8_t* op_host_start;	// cache.pos when the instruction at op_start began
 	bool fpu_cr0_checked;	// an x87 op of this block checked CR0, which no later one in it can change
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
@@ -1385,6 +1387,7 @@ static void InitFlagsOptimization(void) {
 	mf_functions_num=0;
 	decode.flags_type=t_UNKNOWN;
 	decode.keeps_flags=false;
+	decode.flags_live=FLG_ALL;
 }
 
 static void RecordFlagsType(Bitu flags_type) {
@@ -1444,6 +1447,25 @@ template <typename T> static void InvalidateFlagsPartially(const T current_simpl
 	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
 	mf_functions[mf_functions_num].ftype=flags_type;
 	mf_functions_num++;
+#endif
+}
+
+// Drops the lazy flags records the instruction at op_start queued when code
+// after it reads none of the flags they set.
+static void RetireDeadFlags(void) {
+#ifdef DRC_FLAGS_INVALIDATION
+	if (decode.flags_live==FLG_ALL) return;
+	Bitu kept=mf_functions_num;
+	while (kept>0 && mf_functions[kept-1].pos>=decode.op_host_start) kept--;
+	Bitu n=kept;
+	for (Bitu ct=kept;ct<mf_functions_num;ct++) {
+		const Bitu t=mf_functions[ct].ftype;
+		const uint8_t sets=(t>=t_INCb && t<=t_DECd) ? (uint8_t)(FLG_ALL & ~FLG_CF) : (uint8_t)FLG_ALL;
+		if (decode.flags_live & sets) mf_functions[n++]=mf_functions[ct];
+		else gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,t);
+	}
+	if (n!=mf_functions_num && decode.flags_op_start==decode.op_start) decode.flags_type=t_UNKNOWN;
+	mf_functions_num=n;
 #endif
 }
 

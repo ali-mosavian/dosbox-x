@@ -606,6 +606,52 @@ TEST_F(DynrecTest, DeadFlagsLeaveNoPadding)
     EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(30 * 8 + 256));
 }
 
+/* A loop's add whose flags the following dec and jnz never read compiles to
+   the add alone: before the flags scan it stored the add's lazy flags and dec
+   rebuilt the add's carry from them, every pass. */
+TEST_F(DynrecTest, LoopCounterFlagsLeftDead)
+{
+    CPU_Core_Dynrec_Cache_Reset();
+    std::vector<uint8_t> code;
+    for (int i = 0; i < 10; i++) code.insert(code.end(), {0x66, 0x83, 0xc7, 0x08, 0x66, 0x49}); // add edi,8; dec ecx
+    code.insert(code.end(), {0x75, uint8_t(-int(code.size()) - 2)});                        // jnz back
+    code.insert(code.end(), {0x66, 0x31, 0xc0});                                             // xor eax,eax
+    reg_ecx = 30;
+    reg_edi = 0;
+    Run(code);
+
+    EXPECT_EQ(reg_ecx, 0u);
+    EXPECT_EQ(reg_edi, 240u);
+    EXPECT_LE(CPU_Core_Dynrec_LargestBlock(), Bitu(10 * 4 * 8 + 256));
+    EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches(), 0u);
+}
+
+/* A block drops dec's carry because the code after it clears the flags; when
+   that code changes to read the carry, the block must be retranslated. Stale,
+   sbb read a carry of 0 and left DX 0. */
+TEST_F(DynrecTest, StoreAfterBlockRetranslatesItsFlags)
+{
+    CPU_Core_Dynrec_Cache_Reset(); // earlier tests' stores mark these bytes modified, which stops the scan
+    std::vector<uint8_t> code = {
+        0x66, 0x01, 0xd8, // add eax,ebx (CF=1)
+        0x66, 0x49,       // dec ecx -> 0
+        0x75, 0xf9,       // jnz back, not taken: ends the block
+        0x31, 0xd2,       // xor dx,dx, later sbb dx,dx
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) code[7] = 0x19; // sbb dx,dx
+        reg_eax = 0xffffffff;
+        reg_ebx = 1;
+        reg_ecx = 1;
+        reg_edx = 0x1234;
+        reg_flags &= ~FLAG_CF;
+        Run(code);
+    }
+
+    EXPECT_EQ(reg_dx, 0xffff);
+    EXPECT_EQ(CPU_Core_Dynrec_FlagsScanMismatches(), 0u);
+}
+
 /* 32-bit imul multiplies in generated code and calls C only for flags a
    later instruction reads: jo after an overflowing imul, and the one-operand
    form's EDX, which the call's 32-bit return value must not clobber. */

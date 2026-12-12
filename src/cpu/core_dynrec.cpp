@@ -449,6 +449,10 @@ Bitu CPU_Core_Dynrec_LargestBlock(void) {
 	return cache_largest_block;
 }
 
+Bitu CPU_Core_Dynrec_FlagsScanMismatches(void) {
+	return flags_scan.mismatches;
+}
+
 void CPU_Core_Dynrec_PagingChanged(void) {
 	DynBlockLookupNewGeneration();
 }

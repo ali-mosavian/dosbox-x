@@ -18,6 +18,7 @@
 
 
 
+#include "flags_scan.h"
 #include "decoder_basic.h"
 #include "operators.h"
 #include "decoder_opcodes.h"
@@ -160,6 +161,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	decode.block->page.start=(uint16_t)decode.page.index;
 	codepage->AddCacheBlock(decode.block);
 
+	if (GETFLAG(TF)) flags_scan_clear(start&4095);	// a #DB after each instruction shows all flags
+	else flags_scan_run(start,(uint32_t)(start-SegPhys(cs)),codepage->invalidation_map,cpu.code.big);
+
 	InitFlagsOptimization();
 	decode.block->link[0].site=nullptr;
 	decode.block->link[1].site=nullptr;
@@ -196,8 +200,11 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		if (decode.keeps_flags && decode.flags_op_start==decode.prev_op_start)
 			decode.flags_op_start=decode.op_start;
 		decode.keeps_flags=false;
+		RetireDeadFlags();
 		decode.prev_op_start=decode.op_start;
 		decode.op_start=decode.code;
+		decode.op_host_start=cache.pos;
+		decode.flags_live=((decode.op_start^decode.code_start)>>12) ? (uint8_t)FLG_ALL : flags_live_after(decode.op_start&4095);
 restart_prefix:
 		Bitu opcode;
 		if (!decode.page.invmap) opcode=decode_fetchb();
@@ -775,6 +782,7 @@ restart_prefix:
 		}
 	}
 	// link to next block because the maximum number of opcodes has been reached
+	RetireDeadFlags();
 	dyn_set_eip_end();
 	dyn_reduce_cycles();
 	dyn_jmp_link(0);
@@ -797,6 +805,11 @@ finish_block:
 	// setup the correct end-address
 	decode.page.index--;
 	decode.active_block->page.end=(uint16_t)decode.page.index;
+	// the bytes the flags scan read past the block, so that a store to them retranslates it
+	if (decode.active_block==decode.block) {
+		for (Bitu i=decode.page.index+1;i<flags_scan.end;i++) decode.page.wmap[i]++;
+		if (flags_scan.end>decode.page.index+1) decode.block->page.end=(uint16_t)(flags_scan.end-1);
+	}
 //	LOG_MSG("Created block size %d start %d end %d",decode.block->cache.size,decode.block->page.start,decode.block->page.end);
 
 	cache_remap_rx();

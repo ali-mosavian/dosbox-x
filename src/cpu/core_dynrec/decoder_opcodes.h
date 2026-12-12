@@ -486,6 +486,7 @@ static bool dyn_incdec_inlinable(SingleOps op) {
 // Writes the previous instruction's CF to reg_flags, as the C helpers' LoadCF
 // does, for an inc/dec; a C call when its flags type is unknown here.
 static void dyn_incdec_load_cf(void) {
+	if (!(decode.flags_live & FLG_CF)) return;
 	const bool known=decode.flags_type!=t_UNKNOWN && decode.flags_op_start==decode.prev_op_start;
 	if (!known || !gen_load_cf(decode.flags_type)) {
 		DYN_CALLS_PURE;
