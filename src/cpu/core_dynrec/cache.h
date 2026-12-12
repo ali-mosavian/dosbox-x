@@ -60,6 +60,7 @@ public:
 		CacheBlockDynRec * next;
 		CacheBlockDynRec * from;	// the from-block can transfer control to this block
 		uint8_t * site;			// jump to patch with the to-block's code, or nullptr
+		uint8_t * unlinked;		// where site jumps while not linked
 	} link[2];	// maximum two links (conditional jumps)
 	CacheBlockDynRec * crossblock;
 	Bitu lookup_slot;	// dyn_block_lookup slot plus one, or 0

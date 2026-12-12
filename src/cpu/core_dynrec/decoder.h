@@ -202,15 +202,19 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	InitFlagsOptimization();
 	decode.block->link[0].site=nullptr;
 	decode.block->link[1].site=nullptr;
+	decode.block->link[0].unlinked=nullptr;
+	decode.block->link[1].unlinked=nullptr;
 #ifdef DRC_PINNED_GUEST_REGS
 	gen_pinned_dirty=0;
 	gen_pinned_unsaved=0;
 	gen_pinned_out_of_line=false;
 #endif
 
+#ifndef DRC_USE_PATCHED_LINKS
 	// every codeblock that is run sets cache.block.running to itself
 	// so the block linking knows the last executed block
 	gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+#endif
 
 	// start with the cycles check
 	dyn_fpu_stack_reset();

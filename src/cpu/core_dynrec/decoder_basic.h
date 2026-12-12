@@ -799,17 +799,22 @@ void CacheBlockDynRec::PatchLink(Bitu index) {
 	if (!link[index].site) return;
 	const bool was_rx=!cache_rw_mapped;
 	if (was_rx) cache_remap_rw();
-	gen_patch_jmp(link[index].site,link[index].to->cache.xstart);
+	const bool linked=link[index].to!=&link_blocks[index];
+	gen_patch_jmp(link[index].site,linked || !link[index].unlinked ? link[index].to->cache.xstart : link[index].unlinked);
 	if (was_rx) cache_remap_rx();
 #else
 	(void)index;
 #endif
 }
 
+// Bytes the code an unlinked jump goes to takes, see dyn_fill_link_stubs.
+static const Bitu DYN_LINK_STUB_MAX=32;
+
 // Ends the block with a jump along link index, which returns BR_Link1/2 until linked.
 static void dyn_jmp_link(Bitu index) {
 #ifdef DRC_USE_PATCHED_LINKS
 	decode.block->link[index].site=gen_jmp_patchable(link_blocks[index].cache.xstart);
+	dyn_tail_reserved+=DYN_LINK_STUB_MAX;
 #else
 	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
 #endif
@@ -868,6 +873,10 @@ static void dyn_fill_blocks(void) {
 			case normal:
 			case fpu_resume:
 			case fpu_retranslate:
+#ifdef DRC_USE_PATCHED_LINKS
+				if (save_info_dynrec[sct].type==fpu_retranslate)	// the core clears it
+					gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+#endif
 				decode.cycles=save_info_dynrec[sct].cycles;
 				dyn_reduce_cycles();
 				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
@@ -883,9 +892,25 @@ static void dyn_fill_blocks(void) {
 }
 
 
+// Code an unlinked jump of the block goes to: it tells the dispatcher's link
+// code which block it came from, which blocks only store on their way out.
+static void dyn_fill_link_stubs(void) {
+#ifdef DRC_USE_PATCHED_LINKS
+	for (Bitu index=0;index<2;index++) {
+		auto &link=decode.block->link[index];
+		if (!link.site) continue;
+		link.unlinked=(uint8_t*)cache_rwtox(cache.pos);
+		gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+		gen_branch_to(link_blocks[index].cache.start);
+		gen_patch_jmp(link.site,link.unlinked);
+	}
+#endif
+}
+
 static void region_emit_stubs(void);
 
 static void dyn_closeblock(void) {
+	dyn_fill_link_stubs();
 	region_emit_stubs();
 	//Shouldn't create empty block normally but let's do it like this
 	dyn_fill_blocks();
