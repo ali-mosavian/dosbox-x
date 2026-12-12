@@ -399,6 +399,16 @@ static void INLINE dyn_get_modrm(void) {
 	decode.modrm.rm=(val & 7);
 }
 
+// Fetches the SIB byte and displacement of the current modrm, for an
+// instruction that does not access its operand.
+static void dyn_skip_ea(void) {
+	struct {
+		uint8_t b(void) { return decode_fetchb(); }
+		void skip(Bitu n) { while (n--) decode_fetchb(); }
+	} fetch;
+	flags_scan_skip_ea(fetch,(uint8_t)((decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm),decode.big_addr);
+}
+
 
 #ifdef DRC_USE_SEGS_ADDR
 

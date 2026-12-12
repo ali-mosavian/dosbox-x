@@ -695,6 +695,22 @@ TEST_F(DynrecTest, TestAliasTakesItsImmediate)
     EXPECT_EQ(reg_bh, 8);
 }
 
+/* Reserved x87 memory forms still have an address. The translator skipped
+   its displacement and ran "34 12", xor al,12h. */
+TEST_F(DynrecTest, ReservedX87MemoryFormsSkipTheirAddress)
+{
+    reg_al = 0;
+    Run({
+        0xd9, 0x0e, 0x34, 0x12, // d9 /1 [1234h]
+        0xdb, 0x26, 0x34, 0x12, // db /4 [1234h]
+        0xdd, 0x0e, 0x34, 0x12, // dd /1 [1234h], fisttp before SSE3
+        0xb4, 0x07,             // mov ah,7
+    });
+
+    EXPECT_EQ(reg_al, 0);
+    EXPECT_EQ(reg_ah, 7);
+}
+
 /* 32-bit imul multiplies in generated code and calls C only for flags a
    later instruction reads: jo after an overflowing imul, and the one-operand
    form's EDX, which the call's 32-bit return value must not clobber. */

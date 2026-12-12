@@ -505,6 +505,7 @@ static void dyn_fpu_esc1(){
 			dyn_fpu_load32(FPU_FLD_F32_Value);
 			break;
 		case 0x01: /* UNKNOWN */
+			dyn_skip_ea();
 			LOG(LOG_FPU,LOG_WARN)("ESC EA 1:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
 			break;
 		case 0x02: /* FST float*/
@@ -540,6 +541,7 @@ static void dyn_fpu_esc1(){
 			gen_call_function_R(FPU_FNSTCW,FC_ADDR);
 			break;
 		default:
+			dyn_skip_ea();
 			LOG(LOG_FPU,LOG_WARN)("ESC EA 1:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
 			break;
 		}
@@ -662,6 +664,7 @@ static void dyn_fpu_esc3(){
 				dyn_fill_ea(FC_ADDR);
 				gen_call_function_R(FPU_FISTTP_I32,FC_ADDR);
 			} else {
+				dyn_skip_ea();
 				FPU_LOG_WARN(3,true,decode.modrm.reg,decode.modrm.rm);
 			}
 			break;
@@ -682,6 +685,7 @@ static void dyn_fpu_esc3(){
 			dyn_fpu_pop();
 			break;
 		default:
+			dyn_skip_ea();
 			LOG(LOG_FPU,LOG_WARN)("ESC 3 EA:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
 		}
 	}
@@ -777,6 +781,7 @@ static void dyn_fpu_esc5(){
 				dyn_fill_ea(FC_ADDR);
 				gen_call_function_R(FPU_FISTTP_I64,FC_ADDR);
 			} else {
+				dyn_skip_ea();
 				FPU_LOG_WARN(5,true,decode.modrm.reg,decode.modrm.rm);
 			}
 			break;
@@ -800,6 +805,7 @@ static void dyn_fpu_esc5(){
 			gen_call_function_R(FPU_FNSTSW,FC_ADDR);
 			break;
 		default:
+			dyn_skip_ea();
 			LOG(LOG_FPU,LOG_WARN)("ESC 5 EA:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
 		}
 	}
@@ -926,6 +932,7 @@ static void dyn_fpu_esc7(){
 				dyn_fill_ea(FC_ADDR);
 				gen_call_function_R(FPU_FISTTP_I16,FC_ADDR);
 			} else {
+				dyn_skip_ea();
 				FPU_LOG_WARN(7,true,decode.modrm.reg,decode.modrm.rm);
 			}
 			break;
@@ -955,6 +962,7 @@ static void dyn_fpu_esc7(){
 			dyn_fpu_pop();
 			break;
 		default:
+			dyn_skip_ea();
 			LOG(LOG_FPU,LOG_WARN)("ESC 7 EA:Unhandled group %d subfunction %d",(unsigned int)decode.modrm.reg,(unsigned int)decode.modrm.rm);
 			break;
 		}

@@ -86,7 +86,9 @@ public:
 	bool ok;
 };
 
-static void flags_scan_modrm(FlagsScanBytes &in,uint8_t modrm,bool big_addr) {
+// Reads the SIB byte and displacement that follow modrm from in, any source
+// with b() and skip(n).
+template <typename Bytes> static void flags_scan_skip_ea(Bytes &in,uint8_t modrm,bool big_addr) {
 	const Bitu mod=modrm>>6, rm=modrm&7;
 	if (mod==3) return;
 	if (big_addr) {
@@ -127,7 +129,7 @@ static bool flags_scan_decode(FlagsScanBytes &in,bool big,uint32_t ip,FlagsScanO
 		op.target=(t>=0 && t<4096) ? (int32_t)t : -2;
 	};
 	uint8_t modrm=0;
-	const auto rm=[&]() { modrm=in.b(); flags_scan_modrm(in,modrm,big_addr); };
+	const auto rm=[&]() { modrm=in.b(); flags_scan_skip_ea(in,modrm,big_addr); };
 	if (opc<0x40 && (opc&7)<6) {
 		// add or adc sbb and sub xor cmp
 		const Bitu alu=opc>>3;
