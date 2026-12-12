@@ -942,7 +942,8 @@ static void dyn_fill_link_stubs(void) {
 }
 
 static void region_emit_stubs(void);
-static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site);
+static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self);
+static void region_loop_backedge(void);
 static bool region_call_near(uint32_t end,uint32_t imm);
 static bool region_ret_near(Bitu bytes);
 

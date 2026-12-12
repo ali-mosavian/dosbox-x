@@ -1413,7 +1413,8 @@ static void dyn_exit_link(int32_t eip_change) {
 static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	uint32_t eip_base=decode.code-decode.code_start;
 	DRC_PTR_SIZE_IM data;
-	if (!region_branch(btype,data)) {
+	const bool fused=region_branch(btype,data,eip_base+eip_add==0);
+	if (!fused) {
 		dyn_reduce_cycles();
 		bool taken_if_zero=false;
 		if (dyn_branchflag_from_result(btype,taken_if_zero)) {
@@ -1431,6 +1432,7 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
  	gen_fill_branch(data);
 
  	// Branch taken
+	if (fused) region_loop_backedge();
 	gen_add_direct_word(&reg_eip,eip_base+eip_add,decode.big_op);
  	dyn_jmp_link(1);
  	dyn_closeblock();

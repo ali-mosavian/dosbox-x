@@ -90,6 +90,7 @@ static struct {
 		Bitu after;			// region.insns right after it, 0 for none
 		int16_t before,behind;	// its flags nodes, ahead of and behind its ALU node
 	} flags;
+	bool self;			// this region is the entire body of a self-loop
 	DRC_PTR_SIZE_IM branch_site;	// the branch RK_BRANCH emitted
 	Bitu code_ptr[REGION_MAX_INSNS];	// see RK_CODE
 	Bitu code_ptrs;
@@ -323,8 +324,12 @@ static RegionRm region_rm(Bitu size=4,bool sign=false) {
 
 // The linear address of a moffs operand.
 static int16_t region_moffs(void) {
-	return region_alu(RA_ADD,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS),
-	                  region_imm(4));
+	const int16_t seg=region_segbase(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS);
+	const int16_t off=region_imm(4);
+	// Give constant moffs and ModR/M displacements the same value for CSE.
+	if (region.node[off].kind==RK_CONST)
+		return region_add(RK_LEA,seg,REGION_NONE,region.node[off].imm);
+	return region_alu(RA_ADD,seg,off);
 }
 
 // ESP moved by delta within the stack's size, and the linear address of the
@@ -679,7 +684,7 @@ static bool region_flags_read_at(Bitu off) {
 
 // Emits the open region, and when it ends in a compare the jcc of btype can
 // branch on, the cycles and that branch too, returning it in site.
-static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site) {
+static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	const RegionCompare how=region_branch_compare(btype);
 	if (how==RC_NONE) {
 		region_flush();
@@ -697,7 +702,9 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site) {
 	if (how==RC_OPERANDS) region_add(RK_BRANCH,region.flags.a,region.flags.b,cond);
 	else region_add(RK_BRANCH,region.flags.res,REGION_NONE,cond);
 	if (!taken_reads && region_flags_read_at(jcc->off+jcc->len)) region.node[region.nodes++]=record;
+	region.self=self && cpu.code.big && decode.big_op && region.insn[0].op_start==decode.code_start;
 	region_flush();
+	region.self=false;
 	site=region.branch_site;
 	return true;
 }
@@ -771,7 +778,8 @@ static bool region_take(void) {
 static void region_flush(void) {}
 static void region_fpu_flush(void) { dyn_fpu_stack_flush(); }
 static void region_emit_stubs(void) {}
-static bool region_branch(BranchTypes,DRC_PTR_SIZE_IM &) { return false; }
+static bool region_branch(BranchTypes,DRC_PTR_SIZE_IM &,bool) { return false; }
+static void region_loop_backedge(void) {}
 static bool region_call_near(uint32_t,uint32_t) { return false; }
 static bool region_ret_near(Bitu) { return false; }
 static bool region_take(void) { return false; }

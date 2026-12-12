@@ -1420,6 +1420,99 @@ TEST_F(PagedDynrecTest, IndirectBranchFollowsRemappedPage)
 }
 
 
+TEST_F(PagedDynrecTest, LoopReloadsReadAndWriteMappingsAfterCycleExit)
+{
+    Write(Code, {
+        0xa1, 0, 0, 5, 0,       // mov eax,[50000h]
+        0x83, 0xc0, 1,          // add eax,1
+        0xa3, 0, 0, 5, 0,       // mov [50000h],eax
+        0x83, 0xf8, 10,         // cmp eax,10
+        0x75, 0xee,             // jne Code
+        0xeb, 0xfe,
+    });
+    mem_writed(0x50000, 0);
+    reg_eip = Code;
+    CPU_Cycles = 15;
+    CPU_Core_Dynrec_Run();
+    ASSERT_EQ(reg_eip, Code);
+    EXPECT_EQ(CPU_Cycles, 0);
+    EXPECT_EQ(phys_readd(0x50000), 3u);
+
+    Map(0x50000, 0x60000);
+    PAGING_ClearTLB();
+    phys_writed(0x60000, 6);
+    ASSERT_EQ(mem_readd(0x50000), 6u); // warm the read mapping only
+    RunFrom(Code);
+    EXPECT_EQ(reg_eip, Code + 18);
+    EXPECT_EQ(phys_readd(0x50000), 3u);
+    EXPECT_EQ(phys_readd(0x60000), 10u);
+    EXPECT_NE(phys_readd(PageTable + 0x50 * 4) & 0x40, 0u); // dirty
+}
+
+TEST_F(PagedDynrecTest, RepeatedReadFollowsRemapByInterveningWriteHandler)
+{
+    struct Remap : PageHandler {
+        void writed(PhysPt, uint32_t) override { PAGING_LinkPage(0x50, 0x60); }
+    } handler;
+    Write(Code, {
+        0x8b, 0x03, // mov eax,[ebx]
+        0x89, 0x02, // mov [edx],eax
+        0x8b, 0x0b, // mov ecx,[ebx]
+        0xeb, 0xfe,
+    });
+    reg_ebx = 0x50000;
+    reg_edx = 0x70000;
+    mem_writed(0x50000, 17);
+    phys_writed(0x60000, 23);
+    auto *old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    RunFrom(Code);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+    EXPECT_EQ(reg_eax, 17u);
+    EXPECT_EQ(reg_ecx, 23u);
+}
+
+TEST_F(PagedDynrecTest, WiderReadAtSameAddressFaultsOnSecondPage)
+{
+    Write(Code, {
+        0x0f, 0xb6, 0x03, // movzx eax,byte [ebx]
+        0x8b, 0x13,       // mov edx,[ebx]
+        0xeb, 0xfe,
+    });
+    Write(Handler, {0xeb, 0xfe});
+    reg_ebx = Missing - 1;
+    mem_writeb(reg_ebx, 42);
+    reg_edx = 99;
+    RunFrom(Code);
+    EXPECT_EQ(reg_eip, Handler);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(reg_eax, 42u);
+    EXPECT_EQ(reg_edx, 99u);
+}
+
+TEST_F(PagedDynrecTest, LoopAdvancesBaseAcrossNoncontiguousPages)
+{
+    Write(Code, {
+        0x03, 0x03,       // add eax,[ebx]
+        0x83, 0xc3, 4,    // add ebx,4
+        0x39, 0xcb,       // cmp ebx,ecx
+        0x75, 0xf7,       // jne Code
+        0xeb, 0xfe,
+    });
+    Map(0x51000, 0x70000);
+    PAGING_ClearTLB();
+    reg_eax = 0;
+    reg_ebx = 0x50ffc;
+    reg_ecx = 0x51004;
+    mem_writed(0x50ffc, 7);
+    mem_writed(0x51000, 13);
+    RunFrom(Code);
+    EXPECT_EQ(reg_eax, 20u);
+    EXPECT_EQ(reg_ebx, reg_ecx);
+}
+
 TEST_F(PagedDynrecTest, SegmentBasesAndScaledOffsetsFollowPageRemapping)
 {
     Write(Code, {

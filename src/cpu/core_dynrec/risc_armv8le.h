@@ -1046,23 +1046,26 @@ static void INLINE gen_fill_jump(DRC_PTR_SIZE_IM data) {
 	gen_fill_branch_long(data);
 }
 
-// load the TLB entry of the page of reg_addr into tlb_entry and branch if it is
-// empty or if the access is unaligned (an aligned access cannot cross a page)
-// the destination is set by gen_fill_branch() later
-static DRC_PTR_SIZE_IM gen_tlb_lookup(bool write,HostReg reg_addr,Bitu size) {
+// A zero entry routes a miss or an unaligned access to its memory handler.
+// An aligned access cannot cross a guest page.
+static void gen_tlb_entry(bool write,HostReg reg_addr,Bitu size,HostReg entry) {
 	static_assert(offsetof(PagingBlock, tlb.write) - offsetof(PagingBlock, tlb.read) == 0x800000,
 	              "paging.tlb.write is 8 MiB after paging.tlb.read");
 	HostReg tlb_addr = tlb_read_addr;
 	if (write) {
-		cache_addd( 0x91400000 + tlb_entry + (tlb_read_addr << 5) + (0x800 << 10) ); // add tlb_entry, tlb_read_addr, #0x800, lsl #12
-		tlb_addr = tlb_entry;
+		cache_addd( 0x91400000 + entry + (tlb_read_addr << 5) + (0x800 << 10) ); // add entry, tlb_read_addr, #0x800, lsl #12
+		tlb_addr = entry;
 	}
 	cache_addd( UBFM(tlb_page, reg_addr, 12, 31) );                     // lsr tlb_page, reg_addr, #12
-	cache_addd( LDR64_REG_LSL_IMM(tlb_entry, tlb_addr, tlb_page, 1) );  // ldr tlb_entry, [tlb_addr, tlb_page, lsl #3]
+	cache_addd( LDR64_REG_LSL_IMM(entry, tlb_addr, tlb_page, 1) );  // ldr entry, [tlb_addr, tlb_page, lsl #3]
 	if (size > 1) {
 		cache_addd( TST_LOW_BITS(reg_addr, size == 4 ? 2 : 1) );       // tst reg_addr, #(size-1)
-		cache_addd( CSEL64_ZR_NE(tlb_entry) );                          // csel tlb_entry, xzr, tlb_entry, ne
+		cache_addd( CSEL64_ZR_NE(entry) );                          // csel entry, xzr, entry, ne
 	}
+}
+
+static DRC_PTR_SIZE_IM gen_tlb_lookup(bool write,HostReg reg_addr,Bitu size) {
+	gen_tlb_entry(write,reg_addr,size,tlb_entry);
 	cache_addd( CBZ64_FWD(tlb_entry, 0) );                              // cbz tlb_entry, j
 	return ((DRC_PTR_SIZE_IM)cache.pos-4);
 }
