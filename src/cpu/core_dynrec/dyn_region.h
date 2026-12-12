@@ -212,6 +212,17 @@ static int16_t region_ea(bool addseg=true) {
 		case 2: disp=decode_fetchd(); break;
 		default: if (base_reg==8) disp=decode_fetchd(); break;
 	}
+	// A segment base can fill either unused input of the shifted add.
+	// Keep the default segment selected by the original ModR/M base.
+	if (addseg && (base==REGION_NONE || index==REGION_NONE)) {
+		const int16_t segment=region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg);
+		if (base==REGION_NONE) base=segment;
+		else {
+			index=segment;
+			scale=0;
+		}
+		addseg=false;
+	}
 	const int16_t off=region_add(RK_LEA,base,index,disp);
 	region.node[off].scale=(uint8_t)scale;
 	if (!addseg) return off;

@@ -1420,6 +1420,33 @@ TEST_F(PagedDynrecTest, IndirectBranchFollowsRemappedPage)
 }
 
 
+TEST_F(PagedDynrecTest, SegmentBasesAndScaledOffsetsFollowPageRemapping)
+{
+    Write(Code, {
+        0x8b, 0x04, 0x8d, 0x00, 0x10, 0x00, 0x00, // mov eax,[ecx*4+1000h]
+        0x8b, 0x55, 0xfc,                         // mov edx,[ebp-4]
+        0x36, 0x89, 0x04, 0xe3,                   // mov ss:[ebx],eax (SIB without index)
+        0x8d, 0x75, 0xfc,                         // lea esi,[ebp-4]
+        0xeb, 0xfe,                               // jmp $
+    });
+    Segs.phys[ds] = 0x50000;
+    Segs.phys[ss] = 0x60000;
+    reg_ecx = 3;
+    reg_ebp = 0x1010;
+    reg_ebx = 0x1020;
+    phys_writed(0x6100c, 0x12345678);
+    for (const PhysPt page : {0x70000u, 0x80000u}) {
+        Map(0x51000, page);
+        PAGING_ClearTLB();
+        phys_writed(page + 12, page);
+        RunFrom(Code);
+        EXPECT_EQ(reg_eax, page);
+        EXPECT_EQ(reg_edx, 0x12345678u);
+        EXPECT_EQ(phys_readd(0x61020), page);
+        EXPECT_EQ(reg_esi, 0x100cu);
+    }
+}
+
 /* With ESP in a host register, a push that missed the TLB went through the C
    helper, which moved ESP in cpu_regs only; the next push reused the old ESP. */
 /* A block translated while the stack was 32-bit moves ESP and addresses the
