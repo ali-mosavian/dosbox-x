@@ -1227,12 +1227,12 @@ protected:
     }
 
     /* Runs from linear address at until a "jmp $". */
-    static void RunFrom(uint32_t at)
+    static void RunFrom(uint32_t at, Bits (*core)(void) = CPU_Core_Dynrec_Run)
     {
         reg_eip = at;
         for (int i = 0; i < 100 && (i == 0 || mem_readw(reg_eip) != 0xfeeb); i++) {
             CPU_Cycles = 100000;
-            CPU_Core_Dynrec_Run();
+            core();
         }
     }
 
@@ -1371,6 +1371,9 @@ TEST_F(PagedDynrecTest, PushThroughHelperMovesPinnedEsp)
 }
 
 
+/* The registers, flags and memory a random sequence of 32-bit integer ops
+   leaves, liftable ones mixed with ops that read their flags or end a
+   region, are the normal core's. */
 /* inc keeps the CF of the sbb before it, which the dynrec loaded with code
    that overwrote it with the old CF: 0 here instead of 1. */
 TEST_F(PagedDynrecTest, IncKeepsCarryOfSbb)
@@ -1387,6 +1390,147 @@ TEST_F(PagedDynrecTest, IncKeepsCarryOfSbb)
 
     EXPECT_EQ(reg_eax, 0x509668fdu);
     EXPECT_EQ(reg_ebx & FLAG_CF, FLAG_CF);
+}
+
+TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
+{
+    std::mt19937 rng(386);
+    const auto pick = [&rng](unsigned n) { return unsigned(rng() % n); };
+    const PhysPt data = 0x50000;
+    const uint8_t dst[] = {0, 1, 2, 3, 5}; // never esp, or esi and edi, the pointers
+    const auto src = [&pick]() { const unsigned r = pick(7); return uint8_t(r < 4 ? r : r + 1); };
+
+    for (int round = 0; round < 400; round++) {
+        std::vector<uint8_t> code;
+        const auto imm32 = [&code](uint32_t v) {
+            for (int k = 0; k < 4; k++) code.push_back(uint8_t(v >> (8 * k)));
+        };
+        // modrm with reg, then a register or a memory operand
+        const auto rm = [&](uint8_t reg, bool mem, uint8_t r) {
+            if (!mem) { code.push_back(uint8_t(0xc0 | reg << 3 | r)); return; }
+            const uint8_t at = uint8_t(4 * pick(12) + (pick(8) ? 0 : 1));
+            switch (pick(3)) {
+            case 0: code.push_back(uint8_t(reg << 3 | 5)); imm32(data + at); break;          // [disp32]
+            case 1: code.insert(code.end(), {uint8_t(0x47 | reg << 3), at}); break;          // [edi+disp8]
+            default: code.insert(code.end(), {uint8_t(0x44 | reg << 3), 0xb7, at}); break;   // [edi+esi*4+disp8]
+            }
+        };
+        const auto rand32 = [&]() { return pick(2) ? uint32_t(rng()) : uint32_t(pick(5)) - 2; };
+        for (int n = 0; n < 30; n++) {
+            const uint8_t d = dst[pick(5)];
+            switch (pick(16)) {
+            case 0: case 1: { // alu r/m,r and r,r/m: add or adc sbb and sub xor cmp
+                const uint8_t op = uint8_t(pick(8) << 3), mem = uint8_t(pick(2));
+                if (pick(2)) { code.push_back(uint8_t(op | 1)); rm(src(), mem, d); }
+                else { code.push_back(uint8_t(op | 3)); rm(d, mem, src()); }
+                break;
+            }
+            case 2: { // alu r/m,imm
+                const bool byte = pick(2);
+                code.push_back(byte ? 0x83 : 0x81);
+                rm(uint8_t(pick(8)), pick(2), d);
+                if (byte) code.push_back(uint8_t(rand32()));
+                else imm32(rand32());
+                break;
+            }
+            case 3: code.push_back(uint8_t(pick(8) << 3 | 5)); imm32(rand32()); break; // alu eax,imm
+            case 4: code.push_back(0x85); rm(src(), pick(2), src()); break;           // test
+            case 5: code.push_back(0xa9); imm32(rand32()); break;
+            case 6: code.push_back(0x89); { const bool mem = pick(2); rm(src(), mem, d); } break;
+            case 7: code.push_back(0x8b); rm(d, pick(2), src()); break;
+            case 8: code.push_back(0x8d); rm(d, true, 0); break;                     // lea
+            case 9:
+                if (pick(2)) { code.push_back(uint8_t(0xb8 + d)); imm32(rand32()); }
+                else { code.push_back(0xc7); rm(0, pick(2), d); imm32(rand32()); }
+                break;
+            case 10: code.push_back(uint8_t((pick(2) ? 0x40 : 0x48) + d)); break;  // inc, dec
+            case 11: { // shl, shr, sar r,imm
+                const uint8_t ops[] = {4, 5, 7};
+                code.insert(code.end(), {0xc1, uint8_t(0xc0 | ops[pick(3)] << 3 | d), uint8_t(pick(34))});
+                break;
+            }
+            case 12: { // movzx, movsx
+                const uint8_t op = uint8_t(0xb6 + (pick(2) ? 8 : 0) + pick(2));
+                code.insert(code.end(), {0x0f, op});
+                rm(d, pick(2), uint8_t(pick(8)));
+                break;
+            }
+            case 13: // readers of the flags: setcc, jcc over an inc, pushfd and pop
+                switch (pick(3)) {
+                case 0: code.insert(code.end(), {0x0f, uint8_t(0x90 + pick(16)), uint8_t(0xc0 + pick(4))}); break;
+                case 1: code.insert(code.end(), {uint8_t(0x70 + pick(16)), 0x01, uint8_t(0x40 + d)}); break;
+                default: code.insert(code.end(), {0x9c, uint8_t(0x58 + d)}); break;
+                }
+                break;
+            case 14: code.insert(code.end(), {0x66, 0x01, uint8_t(0xc0 | src() << 3 | d)}); break; // 16-bit, ends a region
+            default: code.push_back(pick(4) ? 0x90 : 0x41); break; // nop, or inc ecx
+            }
+        }
+        code.insert(code.end(), {0x9c, 0x8f, 0x05}); // pushfd; pop [data+0x80]
+        imm32(data + 0x80);
+        code.insert(code.end(), {0xeb, 0xfe});
+
+        struct State { uint32_t regs[8], flags; uint8_t mem[64]; } got[2];
+        Bits (*const cores[2])(void) = {CPU_Core_Normal_Run, CPU_Core_Dynrec_Run};
+        std::mt19937 state_rng{uint32_t(round)};
+        uint32_t regs[8], mem[16];
+        for (auto& r : regs) r = state_rng();
+        for (auto& m : mem) m = state_rng();
+        for (int c = 0; c < 2; c++) {
+            CPU_Core_Dynrec_Cache_Reset();
+            Write(Code, code);
+            for (unsigned k = 0; k < 16; k++) mem_writed(data + 4 * k, mem[k]);
+            for (unsigned k = 0; k < 8; k++) cpu_regs.regs[k].dword[DW_INDEX] = regs[k];
+            reg_esp = Stack;
+            reg_esi = regs[6] & 3;
+            reg_edi = data;
+            CPU_SetFlags(regs[0], FMASK_TEST);
+            if (round & 1) PAGING_ClearTLB(); // the accesses take their slow paths
+            RunFrom(Code, cores[c]);
+            State& st = got[c];
+            for (unsigned k = 0; k < 8; k++) st.regs[k] = cpu_regs.regs[k].dword[DW_INDEX];
+            st.flags = mem_readd(data + 0x80) & FMASK_TEST;
+            for (unsigned k = 0; k < 64; k++) st.mem[k] = mem_readb(data + k);
+        }
+        testing::Message bytes;
+        for (uint8_t byte : code) bytes << std::hex << unsigned(byte) << ' ';
+        SCOPED_TRACE(testing::Message() << "round " << round << ": " << bytes);
+        for (unsigned k = 0; k < 8; k++) ASSERT_EQ(got[1].regs[k], got[0].regs[k]) << "reg " << k;
+        ASSERT_EQ(got[1].flags, got[0].flags);
+        ASSERT_EQ(0, memcmp(got[1].mem, got[0].mem, 64));
+    }
+}
+
+/* A fault inside a run of instructions emitted together leaves the
+   instructions before it done and the ones after it undone. */
+TEST_F(PagedDynrecTest, FaultInRegionKeepsEarlierInstructions)
+{
+    const uint8_t loads[] = {0x8b, 0x1d}, stores[] = {0x89, 0x05}; // mov ebx,[m]; mov [m],eax
+    for (const uint8_t* access : {loads, stores}) {
+        CPU_Core_Dynrec_Cache_Reset();
+        std::vector<uint8_t> code = {
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax,1
+            0x8d, 0x50, 0x05,             // lea edx,[eax+5]
+            access[0], access[1],
+        };
+        for (int k = 0; k < 4; k++) code.push_back(uint8_t((Missing + 8) >> (8 * k)));
+        code.insert(code.end(), {0x41, 0x89, 0xc3, 0xeb, 0xfe}); // inc ecx; mov ebx,eax
+        Write(Code, code);
+        Write(Handler, {0x8b, 0x74, 0x24, 0x04, 0xeb, 0xfe}); // mov esi,[esp+4]: the faulting eip
+        reg_esp = Stack;
+        reg_ebx = 0x77;
+        reg_ecx = 0x10;
+
+        RunFrom(Code);
+
+        EXPECT_EQ(reg_eip, Handler + 4);
+        EXPECT_EQ(paging.cr2, Missing + 8);
+        EXPECT_EQ(reg_esi, Code + 8);
+        EXPECT_EQ(reg_eax, 1u);
+        EXPECT_EQ(reg_edx, 6u);
+        EXPECT_EQ(reg_ebx, 0x77u);
+        EXPECT_EQ(reg_ecx, 0x10u);
+    }
 }
 
 /* A guarded helper that faulted part way through (pushad here) left ESP

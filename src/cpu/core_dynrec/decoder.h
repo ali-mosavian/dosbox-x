@@ -26,6 +26,7 @@
 
 #include "dyn_fpu.h"
 #include "dyn_fpu_stack.h"
+#include "dyn_region.h"
 
 #ifdef DRC_GUARDED_CALLS
 // Leaves the block like an exception check if dyn_call_guarded caught a fault.
@@ -225,7 +226,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the
 		// out-of-line code its checks branch to
-		if ((Bitu)(cache.pos-code_start)+dyn_tail_size()>CACHE_MAXSIZE-4096) break;
+		if ((Bitu)(cache.pos-code_start)+dyn_tail_size()+region_size_bound()>CACHE_MAXSIZE-4096) break;
 		decode.seg_prefix=0;
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;
@@ -248,6 +249,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		if (decode.head.lock_next && CPU_ArchitectureType>=CPU_ARCHTYPE_80186 &&
 			!CPU_LockPrefixValid(decode.op_start+decode.head.lock_next,LockPrefixRead)) goto illegalopcode;
 		decode.keeps_flags=dyn_keeps_flags(decode.head);
+		if (region_take()) continue;
 		if (!dyn_fpu_stack_keeps(decode.head)) dyn_fpu_stack_flush();
 		const Bitu opcode=decode.head.opcode>0xff ? 0x0f : decode.head.opcode;
 		switch (opcode) {
@@ -745,6 +747,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		}
 	}
 	// link to next block because the maximum number of opcodes has been reached
+	region_flush();
 	RetireDeadFlags();
 	dyn_fpu_stack_flush();
 	dyn_set_eip_end();
@@ -753,6 +756,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	dyn_closeblock();
     goto finish_block;
 core_close_block:
+	region_flush();
 	dyn_fpu_stack_flush();
 	dyn_reduce_cycles();
 	dyn_return_via_lookup();
@@ -761,6 +765,7 @@ core_close_block:
 illegalopcode:
 	ir.expect=4096;	// it may have stopped inside the instruction
 	// some unhandled opcode has been encountered
+	region_flush();
 	dyn_fpu_stack_flush();
 	dyn_set_eip_last();
 	dyn_reduce_cycles();

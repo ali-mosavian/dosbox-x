@@ -1,0 +1,366 @@
+/*
+ *  Copyright (C) 2002-2021  The DOSBox Team
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along
+ *  with this program; if not, write to the Free Software Foundation, Inc.,
+ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+ */
+
+// Regions: runs of guest instructions lifted to values instead of emitted
+// one by one. The translator lifts each instruction it can into the open
+// region; one it cannot closes the region, which is then emitted as a whole
+// before that instruction's own code. Only guest state crosses a region's
+// edge: the guest registers in their host registers, memory, the lazy flags
+// record. Values inside it live in host registers an allocator assigns, and
+// the slow paths of memory accesses run out of line, saving what they clobber
+// themselves, so the fast path keeps nothing for them.
+
+#ifdef DRC_REGION_IR
+
+enum RegionKind : uint8_t {
+	RK_CONST,		// imm
+	RK_GUEST,		// guest register g as it is in its host register
+	RK_SEGBASE,		// Segs.phys[g]
+	RK_ALU,			// a alu b
+	RK_ALUI,		// a alu imm
+	RK_SHIFTI,		// a shifted by imm (1-31)
+	RK_LEA,			// a + (b << scale) + imm; a, b or both may be absent
+	RK_EXT,			// size bytes of a from bit scale, zero- or sign-extended
+	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended
+	RK_STORE,		// size bytes of b to linear address a
+	RK_PUT,			// guest register g = a
+	RK_FLAGS		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
+};
+
+enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR };
+enum RegionShift : uint8_t { RS_SHL, RS_SHR, RS_SAR };
+
+struct RegionNode {
+	RegionKind kind;
+	uint8_t op;			// RegionAlu, RegionShift, or for RK_EXT and RK_LOAD true when signed
+	uint8_t size;		// bytes
+	uint8_t g;			// guest register or segment
+	uint8_t scale;
+	uint8_t insn;		// the guest instruction it belongs to, see region.insn
+	int16_t a,b,c;		// operand nodes, or -1
+	uint32_t imm;
+};
+
+// What an exit from inside a guest instruction needs.
+struct RegionInsn {
+	PhysPt op_start;
+	Bitu cycles;
+};
+
+enum { REGION_MAX_NODES=256, REGION_MAX_INSNS=32, REGION_NONE=-1 };
+
+static struct {
+	RegionNode node[REGION_MAX_NODES];
+	Bitu nodes;
+	RegionInsn insn[REGION_MAX_INSNS];
+	Bitu insns;
+	Bitu accesses;		// loads and stores, each with a slow path
+} region;
+
+static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION_NONE,uint32_t imm=0) {
+	RegionNode &n=region.node[region.nodes];
+	n.kind=kind; n.op=0; n.size=4; n.g=0; n.scale=0;
+	n.insn=(uint8_t)(region.insns-1);
+	n.a=a; n.b=b; n.c=REGION_NONE; n.imm=imm;
+	return (int16_t)region.nodes++;
+}
+
+static int16_t region_const(uint32_t imm) { return region_add(RK_CONST,REGION_NONE,REGION_NONE,imm); }
+
+static int16_t region_guest(Bitu g) {
+	const int16_t n=region_add(RK_GUEST);
+	region.node[n].g=(uint8_t)g;
+	return n;
+}
+
+static void region_put(Bitu g,int16_t v) {
+	const int16_t n=region_add(RK_PUT,v);
+	region.node[n].g=(uint8_t)g;
+}
+
+static int16_t region_alu(RegionAlu alu,int16_t a,int16_t b) {
+	const int16_t n=region_add(RK_ALU,a,b);
+	region.node[n].op=alu;
+	return n;
+}
+
+static int16_t region_load(int16_t addr,Bitu size,bool sign=false) {
+	region.accesses++;
+	const int16_t n=region_add(RK_LOAD,addr);
+	region.node[n].size=(uint8_t)size;
+	region.node[n].op=sign;
+	return n;
+}
+
+static void region_store(int16_t addr,int16_t v,Bitu size) {
+	region.accesses++;
+	const int16_t n=region_add(RK_STORE,addr,v);
+	region.node[n].size=(uint8_t)size;
+}
+
+static int16_t region_segbase(Bitu seg) {
+	const int16_t n=region_add(RK_SEGBASE);
+	region.node[n].g=(uint8_t)seg;
+	return n;
+}
+
+// The linear address of the current modrm's memory operand, for 32-bit
+// addressing; without the segment base for lea.
+static int16_t region_ea(bool addseg=true) {
+	uint8_t seg=DRC_SEG_DS;
+	int16_t base=REGION_NONE, index=REGION_NONE;
+	Bitu scale=0;
+	uint32_t disp=0;
+	Bitu base_reg=decode.modrm.rm;
+	if (base_reg==4) {
+		const Bitu sib=decode_fetchb();
+		base_reg=sib&7;
+		if (((sib>>3)&7)!=4) {
+			index=region_guest((sib>>3)&7);
+			scale=sib>>6;
+		}
+		if (base_reg==5 && !decode.modrm.mod) base_reg=8;	// disp32 instead of a base
+	} else if (base_reg==5 && !decode.modrm.mod) base_reg=8;
+	if (base_reg<8) {
+		base=region_guest(base_reg);
+		if (base_reg==DRC_REG_ESP || base_reg==DRC_REG_EBP) seg=DRC_SEG_SS;
+	}
+	switch (decode.modrm.mod) {
+		case 1: disp=(uint32_t)(int32_t)(int8_t)decode_fetchb(); break;
+		case 2: disp=decode_fetchd(); break;
+		default: if (base_reg==8) disp=decode_fetchd(); break;
+	}
+	const int16_t off=region_add(RK_LEA,base,index,disp);
+	region.node[off].scale=(uint8_t)scale;
+	if (!addseg) return off;
+	return region_alu(RA_ADD,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg),off);
+}
+
+// res = a alu b with the lazy flags of flags_type, stored only when code after
+// it reads them. The operands are stored before the result is computed, so
+// the result can go straight to a guest register an operand came from.
+static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b) {
+	InvalidateFlags();
+	const bool live=(decode.flags_live & FLG_ALL)!=0;
+	if (live) region_add(RK_FLAGS,a,b,(uint32_t)flags_type);
+	const int16_t res=region_alu(alu,a,b);
+	if (live) {
+		region.node[region_add(RK_FLAGS)].c=res;
+		RecordFlagsType(flags_type);
+	}
+	return res;
+}
+
+static const Bitu region_alu_flags[8]={t_ADDd,t_ORd,0,0,t_ANDd,t_SUBd,t_XORd,t_CMPd};
+static const RegionAlu region_alu_op[8]={RA_ADD,RA_OR,RA_ADD,RA_SUB,RA_AND,RA_SUB,RA_XOR,RA_SUB};
+
+// a = a alu b for ALU instruction which (0-7, not adc or sbb), writing back
+// through put unless it is cmp.
+template <typename Put> static void region_alu_insn(Bitu which,int16_t a,int16_t b,Put put) {
+	const int16_t res=region_flags_op(region_alu_op[which],region_alu_flags[which],a,b);
+	if (which!=7) put(res);
+}
+
+// The r/m operand of the current modrm: its value, and where it lives.
+struct RegionRm {
+	int16_t addr;	// REGION_NONE for a register
+	int16_t value;
+};
+
+static RegionRm region_rm(Bitu size=4,bool sign=false) {
+	RegionRm rm;
+	if (decode.modrm.mod==3) {
+		rm.addr=REGION_NONE;
+		rm.value=region_guest(decode.modrm.rm);
+	} else {
+		rm.addr=region_ea();
+		rm.value=region_load(rm.addr,size,sign);
+	}
+	return rm;
+}
+
+static void region_rm_write(const RegionRm &rm,int16_t v) {
+	if (rm.addr==REGION_NONE) region_put(decode.modrm.rm,v);
+	else region_store(rm.addr,v,4);
+}
+
+// Whether the instruction in decode.head can be lifted: 32-bit operands and
+// addresses, no rep or lock, and flags code after it does not need from an
+// instruction lifted without them.
+static bool region_can_lift(void) {
+	const DynIrOp &h=decode.head;
+	if (!decode.ir_op) return false;	// liveness unknown: trap flag, or off the page
+	if (!h.big_op || !h.big_addr || h.rep || h.lock_next) return false;
+	if (!dyn_fpu_stack_keeps(h)) return false;
+	const Bitu o=h.opcode, mod=h.modrm>>6, which=(h.modrm>>3)&7;
+	if (o<0x40 && (o&7)<6) return (o&1) && (o>>3)!=2 && (o>>3)!=3;	// 32-bit forms, not adc or sbb
+	switch (o) {
+		case 0x81: case 0x83: return which!=2 && which!=3;
+		case 0x85: case 0x89: case 0x8b: case 0x90: case 0xa9: return true;
+		case 0x8d: return mod!=3;
+		case 0xc7: return which==0;
+		case 0xc1:
+			// shl, shr, sar of a register whose flags nothing reads
+			return mod==3 && (which==4 || which==5 || which==7) && !(decode.flags_live & FLG_ALL);
+		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: return true;
+	}
+	if (o>=0xb8 && o<=0xbf) return true;
+	if (o>=0x40 && o<=0x4f) return !(decode.flags_live & (FLG_ALL & ~FLG_CF));	// inc, dec
+	return false;
+}
+
+// Lifts the instruction region_can_lift accepted.
+static void region_lift(void) {
+	if (region.insns==REGION_MAX_INSNS) IllegalOptionDynrec("region_lift");
+	region.insn[region.insns].op_start=decode.op_start;
+	region.insn[region.insns].cycles=decode.cycles;
+	region.insns++;
+	const Bitu o=decode.head.opcode;
+	if (decode.head.has_modrm) dyn_get_modrm();
+	const Bitu reg=decode.modrm.reg;
+	if (o<0x40) {
+		const Bitu which=o>>3;
+		switch (o&7) {
+			case 1: {	// op r/m32,r32
+				const RegionRm rm=region_rm();
+				region_alu_insn(which,rm.value,region_guest(reg),[&](int16_t v) { region_rm_write(rm,v); });
+				return;
+			}
+			case 3: {	// op r32,r/m32
+				const int16_t a=region_guest(reg);
+				region_alu_insn(which,a,region_rm().value,[&](int16_t v) { region_put(reg,v); });
+				return;
+			}
+			default:	// op eax,imm32
+				region_alu_insn(which,region_guest(DRC_REG_EAX),region_const(decode_fetchd()),
+				                [](int16_t v) { region_put(DRC_REG_EAX,v); });
+				return;
+		}
+	}
+	if (o>=0x40 && o<=0x4f) {	// inc, dec with dead flags; CF stays the record's
+		const int16_t n=region_add(RK_ALUI,region_guest(o&7),REGION_NONE,1);
+		region.node[n].op=o<0x48 ? RA_ADD : RA_SUB;
+		region_put(o&7,n);
+		return;
+	}
+	if (o>=0xb8 && o<=0xbf) {
+		region_put(o&7,region_const(decode_fetchd()));
+		return;
+	}
+	switch (o) {
+		case 0x81: case 0x83: {
+			const RegionRm rm=region_rm();
+			const uint32_t imm=o==0x81 ? decode_fetchd() : (uint32_t)(int32_t)(int8_t)decode_fetchb();
+			region_alu_insn(reg,rm.value,region_const(imm),[&](int16_t v) { region_rm_write(rm,v); });
+			return;
+		}
+		case 0x85: {	// test r/m32,r32
+			region_flags_op(RA_AND,t_TESTd,region_rm().value,region_guest(reg));
+			return;
+		}
+		case 0xa9: {	// test eax,imm32
+			const int16_t a=region_guest(DRC_REG_EAX);
+			region_flags_op(RA_AND,t_TESTd,a,region_const(decode_fetchd()));
+			return;
+		}
+		case 0x89: {
+			if (decode.modrm.mod==3) region_put(decode.modrm.rm,region_guest(reg));
+			else {
+				const int16_t addr=region_ea();
+				region_store(addr,region_guest(reg),4);
+			}
+			return;
+		}
+		case 0x8b:
+			region_put(reg,region_rm().value);
+			return;
+		case 0x8d:
+			region_put(reg,region_ea(false));
+			return;
+		case 0x90:
+			return;
+		case 0xc7: {
+			if (decode.modrm.mod==3) region_put(decode.modrm.rm,region_const(decode_fetchd()));
+			else {
+				const int16_t addr=region_ea();
+				region_store(addr,region_const(decode_fetchd()),4);
+			}
+			return;
+		}
+		case 0xc1: {	// shl, shr, sar r32,imm8 with dead flags
+			const uint8_t count=decode_fetchb()&0x1f;
+			if (!count) return;
+			InvalidateFlags();
+			const int16_t n=region_add(RK_SHIFTI,region_guest(decode.modrm.rm),REGION_NONE,count);
+			region.node[n].op=reg==4 ? RS_SHL : reg==5 ? RS_SHR : RS_SAR;
+			region_put(decode.modrm.rm,n);
+			return;
+		}
+		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: {
+			const Bitu size=(o&1) ? 2 : 1;
+			const bool sign=o>=0x0fbe;
+			int16_t v;
+			if (decode.modrm.mod<3) v=region_load(region_ea(),size,sign);
+			else {
+				const Bitu rm=decode.modrm.rm;
+				v=region_add(RK_EXT,region_guest(size==1 ? rm&3 : rm));
+				region.node[v].size=(uint8_t)size;
+				region.node[v].op=sign;
+				region.node[v].scale=(uint8_t)(size==1 && rm>=4 ? 8 : 0);
+			}
+			region_put(reg,v);
+			return;
+		}
+	}
+	IllegalOptionDynrec("region_lift");
+}
+
+static void region_emit(void);
+static Bitu region_size_bound(void);
+static bool region_tail_full(void);
+
+// Emits the open region, if any, and starts a new one.
+static void region_flush(void) {
+	if (region.nodes) region_emit();
+	region.nodes=0;
+	region.insns=0;
+	region.accesses=0;
+}
+
+// Lifts the instruction in decode.head into the open region, or else emits
+// the region so the instruction's template code can follow it.
+static bool region_take(void) {
+	if (region.nodes+16>REGION_MAX_NODES || region.insns==REGION_MAX_INSNS || region_tail_full() ||
+	    !region_can_lift()) {
+		region_flush();
+		return false;
+	}
+	region_lift();
+	return true;
+}
+
+#include "dyn_region_armv8.h"
+
+#else
+
+static void region_flush(void) {}
+static void region_emit_stubs(void) {}
+static bool region_take(void) { return false; }
+static Bitu region_size_bound(void) { return 0; }
+
+#endif

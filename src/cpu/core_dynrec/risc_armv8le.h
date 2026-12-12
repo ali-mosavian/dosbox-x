@@ -883,6 +883,8 @@ static bool gen_call_unconditional = false;
 
 // calls to helpers that may page fault go through dyn_call_guarded
 #define DRC_GUARDED_CALLS
+// runs of instructions are emitted from values, see dyn_region.h
+#define DRC_REGION_IR
 static bool dyn_call_may_fault(const void * func);
 static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d);
 static void dyn_check_guarded_fault(void);

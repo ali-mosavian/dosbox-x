@@ -883,7 +883,10 @@ static void dyn_fill_blocks(void) {
 }
 
 
+static void region_emit_stubs(void);
+
 static void dyn_closeblock(void) {
+	region_emit_stubs();
 	//Shouldn't create empty block normally but let's do it like this
 	dyn_fill_blocks();
 	cache_block_before_close();

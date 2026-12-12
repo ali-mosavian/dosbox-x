@@ -1,0 +1,372 @@
+/*
+ *  Copyright (C) 2002-2021  The DOSBox Team
+ *
+ *  This program is free software; you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation; either version 2 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along
+ *  with this program; if not, write to the Free Software Foundation, Inc.,
+ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+ */
+
+// arm64 code for regions, see dyn_region.h. Values live in the caller-saved
+// registers below; the guest registers in their pinned callee-saved ones.
+// temp1-temp3 and x13 stay free for the helpers emission calls, x16 and x17
+// for TLB lookups.
+
+static const HostReg region_pool[]={HOST_x0,HOST_x1,HOST_x2,HOST_x3,HOST_x4,HOST_x5,HOST_x6,HOST_x7,HOST_x8,HOST_x14,HOST_x15};
+static const HostReg REGION_NO_REG=HOST_zr;
+
+static struct {
+	HostReg home[REGION_MAX_NODES];		// register a node's value lives in
+	int16_t last_use[REGION_MAX_NODES];
+	bool live[REGION_MAX_NODES];
+} region_alloc;
+
+static bool region_is_const(int16_t n) { return n!=REGION_NONE && region.node[n].kind==RK_CONST; }
+
+// Calls f(operand) for each operand of node n.
+template <typename F> static void region_operands(const RegionNode &n,F f) {
+	if (n.a!=REGION_NONE) f(n.a);
+	if (n.b!=REGION_NONE) f(n.b);
+	if (n.c!=REGION_NONE) f(n.c);
+}
+
+static bool region_has_effect(RegionKind k) {
+	return k==RK_STORE || k==RK_PUT || k==RK_FLAGS || k==RK_LOAD;	// a load may fault
+}
+
+// Merges each segment base, and each guest register read no write separates,
+// into its first instance.
+static void region_cse(void) {
+	int16_t seg[8], guest[8];
+	for (Bitu i=0;i<8;i++) seg[i]=guest[i]=REGION_NONE;
+	int16_t map[REGION_MAX_NODES];
+	for (Bitu i=0;i<region.nodes;i++) {
+		RegionNode &n=region.node[i];
+		map[i]=(int16_t)i;
+		const auto remap=[&](int16_t &x) { if (x!=REGION_NONE) x=map[x]; };
+		remap(n.a); remap(n.b); remap(n.c);
+		if (n.kind==RK_SEGBASE) {
+			if (seg[n.g]!=REGION_NONE) map[i]=seg[n.g];
+			else seg[n.g]=(int16_t)i;
+		} else if (n.kind==RK_GUEST) {
+			if (guest[n.g]!=REGION_NONE) map[i]=guest[n.g];
+			else guest[n.g]=(int16_t)i;
+		} else if (n.kind==RK_PUT) guest[n.g]=REGION_NONE;
+	}
+}
+
+static void region_liveness(void) {
+	for (Bitu i=0;i<region.nodes;i++) {
+		region_alloc.live[i]=region_has_effect(region.node[i].kind);
+		region_alloc.last_use[i]=(int16_t)i;
+	}
+	for (Bitu i=region.nodes;i-->0;) {
+		if (!region_alloc.live[i]) continue;
+		region_operands(region.node[i],[&](int16_t x) {
+			region_alloc.live[x]=true;
+			if (region_alloc.last_use[x]<(int16_t)i) region_alloc.last_use[x]=(int16_t)i;
+		});
+	}
+}
+
+// Whether node i writes the host register of guest register g.
+static bool region_writes_guest(Bitu i,Bitu g) {
+	const RegionNode &n=region.node[i];
+	if (n.kind==RK_PUT && n.g==g) return region_alloc.home[n.a]!=pinned_guest_reg[g];
+	return region_alloc.home[i]==pinned_guest_reg[g] && n.kind!=RK_GUEST;
+}
+
+// Computes values straight into the guest register a put stores them to, when
+// the old value of that register is not needed after.
+static void region_coalesce(void) {
+	for (Bitu p=0;p<region.nodes;p++) {
+		const RegionNode &put=region.node[p];
+		if (put.kind!=RK_PUT) continue;
+		const int16_t v=put.a;
+		const RegionKind k=region.node[v].kind;
+		if (k==RK_CONST || k==RK_GUEST || k==RK_SEGBASE || region_alloc.home[v]!=REGION_NO_REG) continue;
+		if (region_alloc.last_use[v]>(int16_t)p) continue;
+		bool ok=true;
+		for (Bitu m=0;m<(Bitu)v && ok;m++)		// the old value, read past v
+			if (region.node[m].kind==RK_GUEST && region.node[m].g==put.g && region_alloc.live[m] &&
+			    region_alloc.last_use[m]>v) ok=false;
+		for (Bitu m=v+1;m<p && ok;m++) if (region_writes_guest(m,put.g)) ok=false;
+		if (ok) region_alloc.home[v]=pinned_guest_reg[put.g];
+	}
+	// guest register reads use the register itself unless it is written before their last use
+	for (Bitu m=0;m<region.nodes;m++) {
+		const RegionNode &n=region.node[m];
+		if (n.kind!=RK_GUEST || !region_alloc.live[m]) continue;
+		bool ok=true;
+		for (Bitu w=m+1;w<(Bitu)region_alloc.last_use[m] && ok;w++) if (region_writes_guest(w,n.g)) ok=false;
+		if (ok) region_alloc.home[m]=pinned_guest_reg[n.g];
+	}
+}
+
+static void region_allocate(void) {
+	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
+	region_coalesce();
+	bool used[32]={};
+	for (Bitu i=0;i<region.nodes;i++) {
+		const RegionNode &n=region.node[i];
+		if (!region_alloc.live[i]) continue;
+		region_operands(n,[&](int16_t x) {
+			const HostReg r=region_alloc.home[x];
+			if (region_alloc.last_use[x]==(int16_t)i && r!=REGION_NO_REG && used[r]) used[r]=false;
+		});
+		if (region_alloc.home[i]!=REGION_NO_REG || n.kind==RK_CONST || (region_has_effect(n.kind) && n.kind!=RK_LOAD)) continue;
+		HostReg r=REGION_NO_REG;
+		for (HostReg c : region_pool) if (!used[c]) { r=c; break; }
+		if (r==REGION_NO_REG) IllegalOptionDynrec("region_allocate");
+		used[r]=true;
+		region_alloc.home[i]=r;
+		if (region_alloc.last_use[i]==(int16_t)i) used[r]=false;	// a load nothing reads
+	}
+}
+
+// The register holding node n's value; a constant is put in scratch.
+static HostReg region_reg(int16_t n,HostReg scratch) {
+	const RegionNode &v=region.node[n];
+	if (v.kind!=RK_CONST) return region_alloc.home[n];
+	if (!v.imm) return HOST_wzr;
+	gen_mov_dword_to_reg_imm(scratch,v.imm);
+	return scratch;
+}
+
+// dst = src + imm, by the shortest form.
+static void region_add_imm(HostReg dst,HostReg src,uint32_t imm) {
+	const uint32_t neg=(uint32_t)-imm;
+	if (imm<4096) cache_addd( ADD_IMM(dst, src, imm, 0) );
+	else if (!(imm&0xfff) && imm<(1u<<24)) cache_addd( ADD_IMM(dst, src, imm>>12, 1) );
+	else if (neg<4096) cache_addd( SUB_IMM(dst, src, neg, 0) );
+	else if (!(neg&0xfff) && neg<(1u<<24)) cache_addd( SUB_IMM(dst, src, neg>>12, 1) );
+	else {
+		gen_mov_dword_to_reg_imm(temp3,imm);
+		cache_addd( ADD_REG_LSL_IMM(dst, src, temp3, 0) );
+	}
+}
+
+static uint32_t region_alu_code(uint8_t alu,HostReg d,HostReg a,HostReg b,Bitu shift=0) {
+	switch (alu) {
+		case RA_ADD: return ADD_REG_LSL_IMM(d, a, b, shift);
+		case RA_SUB: return SUB_REG_LSL_IMM(d, a, b, shift);
+		case RA_AND: return AND_REG_LSL_IMM(d, a, b, shift);
+		case RA_OR: return ORR_REG_LSL_IMM(d, a, b, shift);
+		default: return EOR_REG_LSL_IMM(d, a, b, shift);
+	}
+}
+
+// Host registers holding values across node i, which its slow path saves.
+static uint32_t region_live_across(Bitu i) {
+	uint32_t regs=0;
+	for (Bitu v=0;v<i;v++) {
+		const HostReg r=region_alloc.home[v];
+		if (!region_alloc.live[v] || region_alloc.last_use[v]<=(int16_t)i || r==REGION_NO_REG) continue;
+		for (HostReg c : region_pool) if (c==r) regs|=1u<<r;
+	}
+	return regs;
+}
+
+// The slow path of a load or store, emitted in the block's tail.
+struct RegionStub {
+	DRC_PTR_SIZE_IM branch;		// the fast path's branch to the stub
+	const uint8_t* resume;		// where the stub returns to
+	uint32_t saved;				// registers it saves around its call
+	RegionInsn insn;			// the guest instruction, for its exception exit
+	DynFpuStack fpu;			// the x87 stack there
+	HostReg addr, value;		// value: the load's destination or the store's source
+	uint32_t imm;				// the store's value when value is HOST_zr
+	uint8_t size;
+	bool store, sign;
+};
+
+// Bytes a stub takes, its exception exit included.
+static const Bitu REGION_STUB_MAX=(16+2*sizeof(region_pool)/sizeof(region_pool[0]))*4;
+
+static struct {
+	RegionStub stub[128];
+	Bitu stubs;
+	Bitu reserved;		// bytes the stubs not yet emitted take
+} region_tail;
+
+// Whether the open region could fill the stubs left with one more instruction.
+static bool region_tail_full(void) {
+	return region_tail.stubs+region.accesses+2>sizeof(region_tail.stub)/sizeof(region_tail.stub[0]);
+}
+
+// Bytes the open region and the block's slow paths may still emit.
+static Bitu region_size_bound(void) {
+	return region.nodes*40+region_tail.reserved+
+	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(decode.fpu_stack));
+}
+
+static void region_load_code(HostReg d,HostReg addr,Bitu size,bool sign) {
+	switch (size) {
+		case 1: cache_addd( (sign ? 0x38e04800 : 0x38604800) + d + (tlb_entry << 5) + (addr << 16) ); break;	// ldr(s)b d, [tlb_entry, addr, uxtw]
+		case 2: cache_addd( (sign ? 0x78e04800 : 0x78604800) + d + (tlb_entry << 5) + (addr << 16) ); break;	// ldr(s)h d, [tlb_entry, addr, uxtw]
+		default: cache_addd( LDR_REG_UXTW(d, tlb_entry, addr) ); break;
+	}
+}
+
+static void region_extend(HostReg d,HostReg a,Bitu size,bool sign,Bitu lsb=0) {
+	if (size==4) {
+		if (d!=a) cache_addd( MOV_REG_LSL_IMM(d, a, 0) );
+		return;
+	}
+	const Bitu msb=lsb+size*8-1;
+	cache_addd( sign ? SBFM(d, a, lsb, msb) : UBFM(d, a, lsb, msb) );
+}
+
+// Saves (or restores) the registers in regs to core_dynrec.protected_regs.
+static void region_protect(uint32_t regs,bool save) {
+	if (!regs) return;
+	gen_mov_qword_to_reg_imm(temp1,(uint64_t)core_dynrec.protected_regs);
+	for (Bitu r=0;r<32;r++) {
+		if (!(regs & (1u<<r))) continue;
+		cache_addd( save ? STR_IMM((HostReg)r, temp1, r*4) : LDR_IMM((HostReg)r, temp1, r*4) );
+	}
+}
+
+static void region_emit_stub(const RegionStub &s) {
+	gen_fill_branch(s.branch);
+	region_protect(s.saved,true);
+	DYN_CALLS_PURE;
+	if (s.store) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
+	gen_mov_regs(FC_OP1,s.addr);
+	if (s.store) {
+		if (s.value==HOST_zr) gen_mov_dword_to_reg_imm(FC_OP2,s.imm);
+		else gen_mov_regs(FC_OP2,HOST_x9);
+	}
+	switch (s.size*2+s.store) {
+		case 2: gen_call_function_raw(mem_readb_checked_drc); break;
+		case 3: gen_call_function_raw(mem_writeb_checked_drc); break;
+		case 4: gen_call_function_raw(mem_readw_checked_drc); break;
+		case 5: gen_call_function_raw(mem_writew_checked_drc); break;
+		case 8: gen_call_function_raw(mem_readd_checked_drc); break;
+		default: gen_call_function_raw(mem_writed_checked_drc); break;
+	}
+	const Bitu i=dyn_add_save_info(db_exception,gen_create_branch_long_nonzero(FC_RETOP,false));
+	save_info_dynrec[i].cycles=s.insn.cycles;
+	save_info_dynrec[i].eip_change=dyn_eip_change(s.insn.op_start);
+	save_info_dynrec[i].fpu=s.fpu;
+	if (!s.store) {
+		gen_mov_word_to_reg(s.value,&core_dynrec.readdata,true);
+		region_extend(s.value,s.value,s.size,s.sign);
+	}
+	region_protect(s.saved,false);
+	gen_branch_to(s.resume);
+}
+
+// Emits the slow paths of the block's regions, after its last exit.
+static void region_emit_stubs(void) {
+	for (Bitu i=0;i<region_tail.stubs;i++) region_emit_stub(region_tail.stub[i]);
+	region_tail.stubs=0;
+	region_tail.reserved=0;
+}
+
+static void region_emit(void) {
+	region_cse();
+	region_liveness();
+	region_allocate();
+	for (Bitu i=0;i<region.nodes;i++) {
+		if (!region_alloc.live[i]) continue;
+		const RegionNode &n=region.node[i];
+		const HostReg d=region_alloc.home[i];
+		switch (n.kind) {
+		case RK_CONST:
+			break;
+		case RK_GUEST:
+			if (d!=pinned_guest_reg[n.g]) cache_addd( MOV_REG_LSL_IMM(d, pinned_guest_reg[n.g], 0) );
+			break;
+		case RK_SEGBASE:
+			gen_mov_word_to_reg(d,&Segs.phys[n.g],true);
+			break;
+		case RK_ALU:
+			if (region_is_const(n.b) && (n.op==RA_ADD || n.op==RA_SUB))
+				region_add_imm(d,region_alloc.home[n.a],n.op==RA_ADD ? region.node[n.b].imm : (uint32_t)-region.node[n.b].imm);
+			else cache_addd( region_alu_code(n.op,d,region_reg(n.a,temp2),region_reg(n.b,temp3)) );
+			break;
+		case RK_ALUI:
+			region_add_imm(d,region_alloc.home[n.a],n.op==RA_ADD ? n.imm : (uint32_t)-n.imm);
+			break;
+		case RK_SHIFTI: {
+			const HostReg a=region_alloc.home[n.a];
+			const Bitu s=n.imm;
+			if (n.op==RS_SHL) cache_addd( UBFM(d, a, (32-s)&31, 31-s) );
+			else if (n.op==RS_SHR) cache_addd( UBFM(d, a, s, 31) );
+			else cache_addd( SBFM(d, a, s, 31) );
+			break;
+		}
+		case RK_LEA: {
+			const bool a=n.a!=REGION_NONE, b=n.b!=REGION_NONE;
+			if (a && b) cache_addd( ADD_REG_LSL_IMM(d, region_alloc.home[n.a], region_alloc.home[n.b], n.scale) );
+			else if (b) cache_addd( UBFM(d, region_alloc.home[n.b], (32-n.scale)&31, 31-n.scale) );
+			else if (!a) {
+				gen_mov_dword_to_reg_imm(d,n.imm);
+				break;
+			}
+			if (n.imm || !b) region_add_imm(d,b ? d : region_alloc.home[n.a],n.imm);
+			break;
+		}
+		case RK_EXT:
+			region_extend(d,region_alloc.home[n.a],n.size,n.op!=0,n.scale);
+			break;
+		case RK_LOAD:
+		case RK_STORE: {
+			const HostReg addr=region_alloc.home[n.a];
+			RegionStub &s=region_tail.stub[region_tail.stubs++];
+			s.saved=region_live_across(i);
+			s.insn=region.insn[n.insn];
+			s.fpu=decode.fpu_stack;
+			s.addr=addr;
+			s.size=n.size;
+			s.store=n.kind==RK_STORE;
+			s.sign=n.op!=0;
+			s.value=s.store ? (region_is_const(n.b) ? HOST_zr : region_alloc.home[n.b]) : d;
+			s.imm=s.store && region_is_const(n.b) ? region.node[n.b].imm : 0;
+			region_tail.reserved+=REGION_STUB_MAX+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
+			s.branch=gen_tlb_lookup(s.store,addr,n.size);
+			if (!s.store) region_load_code(d,addr,n.size,s.sign);
+			else {
+				const HostReg v=region_reg(n.b,temp3);
+				switch (n.size) {
+					case 1: cache_addd( STRB_REG_UXTW(v, tlb_entry, addr) ); break;
+					case 2: cache_addd( STRH_REG_UXTW(v, tlb_entry, addr) ); break;
+					default: cache_addd( STR_REG_UXTW(v, tlb_entry, addr) ); break;
+				}
+			}
+			s.resume=cache.pos;
+			break;
+		}
+		case RK_PUT: {
+			const HostReg to=gen_pinned_guest(n.g,true);
+			if (region_is_const(n.a)) gen_mov_dword_to_reg_imm(to,region.node[n.a].imm);
+			else if (region_alloc.home[n.a]!=to) cache_addd( MOV_REG_LSL_IMM(to, region_alloc.home[n.a], 0) );
+			break;
+		}
+		case RK_FLAGS: {
+			uint32_t var1,var2,res,type;
+			if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.var2,4,var2) ||
+			    !gen_flags_field_offset(&lflags.res,4,res) || !gen_flags_field_offset(&lflags.type,8,type))
+				IllegalOptionDynrec("region_emit");
+			if (n.a!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.a,temp2), var1, 4) );
+			if (n.b!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.b,temp3), var2, 4) );
+			if (n.c!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.c,temp2), res, 4) );
+			if (n.imm) {
+				cache_addd( MOVZ64(temp3, n.imm, 0) );
+				cache_addd( gen_flags_store(temp3, type, 8) );
+			}
+			break;
+		}
+		}
+	}
+}
