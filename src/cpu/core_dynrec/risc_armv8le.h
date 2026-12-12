@@ -1511,6 +1511,15 @@ static void gen_fpu_top(HostReg dst) {
 	cache_addd( UBFM(dst, dst, 11, 13) );                     // ubfx dst, dst, #11, #3
 }
 
+// dst = the x87 exceptions raised and unmasked, zero if none
+static void gen_fpu_unmasked_pending(HostReg dst) {
+	gen_fpu_base();
+	cache_addd( LDRH_IMM(dst, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.cw.reg)) );
+	cache_addd( BIC_REG_LSL_IMM(dst, dst, temp3, 0) );        // bic dst, dst, temp3
+	cache_addd( UBFM(dst, dst, 0, 5) );                       // and dst, dst, #0x3f
+}
+
 // TOP = top (its low three bits)
 static void gen_fpu_set_top(HostReg top) {
 	cache_addd( LDRH_IMM(temp3, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );

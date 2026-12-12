@@ -77,16 +77,21 @@ static void dyn_fpu_check_irqrequest()
 static void dyn_fpu_post_instruction(uint16_t opcode)
 {
 	DYN_CALLS_NO_REG_WRITES;
+#ifdef DRC_FPU_HOST_DOUBLES
+	gen_fpu_unmasked_pending(FC_OP1);
+#else
 	// no exception is pending while all of them are masked
 	gen_mov_word_to_reg(FC_OP1,&fpu.cw.reg,false);
 	gen_and_imm(FC_OP1,FPUStatusWord::exceptionMask);
 	gen_add_imm(FC_OP1,(uint32_t)-FPUStatusWord::exceptionMask);
-	const DRC_PTR_SIZE_IM all_masked = gen_create_branch_on_zero(FC_OP1,true);
+#endif
+	const DRC_PTR_SIZE_IM none = gen_create_branch_on_zero(FC_OP1,true);
 	gen_call_function_II(FPU_NumericExceptionWithContext,
 	                     decode.op_start - decode.code_start, opcode);
 	dyn_check_exception(FC_RETOP);
-	gen_fill_branch(all_masked);
+	// IRQ13 when CR0.NE is clear
 	dyn_fpu_check_irqrequest();
+	gen_fill_branch(none);
 }
 
 static void dyn_fpu_post_wait()
@@ -98,6 +103,8 @@ static void dyn_fpu_post_wait()
 
 static void dyn_fpu_pre_instruction()
 {
+	if (decode.fpu_cr0_checked) return;
+	decode.fpu_cr0_checked=true;
 	DYN_CALLS_NO_REG_WRITES;
 	gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
 	gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
@@ -173,6 +180,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	used_save_info_dynrec++;
 
 	decode.cycles=0;
+	decode.fpu_cr0_checked=false;
 	const uint8_t* const code_start=cache.pos;
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the

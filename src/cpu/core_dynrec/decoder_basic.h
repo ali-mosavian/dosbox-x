@@ -102,6 +102,7 @@ static struct DynDecodeDynRec {
 	Bitu flags_type;		// lazy flags type the instruction at flags_op_start sets
 	PhysPt flags_op_start;
 	bool keeps_flags;		// the instruction at op_start leaves the lazy flags alone
+	bool fpu_cr0_checked;	// an x87 op of this block checked CR0, which no later one in it can change
 	bool big_op;			// operand modifier
 	bool big_addr;			// address modifier
 	REP_Type rep;			// current repeat prefix
