@@ -1462,6 +1462,19 @@ TEST_F(PagedDynrecTest, JnpReadsParityOfLowByte)
     }
 }
 
+/* The decoder ended a block once the open region's size bound, which counts
+   each access's slow path at its largest, left no room: a run of loads was
+   cut into blocks of 17 instructions. The region is emitted instead, and each
+   emitted slow path reserves only its own size. */
+TEST_F(PagedDynrecTest, LongRegionDoesNotEndBlock)
+{
+    std::vector<uint8_t> code;
+    for (unsigned k = 0; k < 28; k++) code.insert(code.end(), {0x8b, 0x05, uint8_t(4 * k), 0x00, 0x05, 0x00});  // mov eax,[0x50000+4k]
+    code.insert(code.end(), {0xeb, 0xfe});
+    Write(Code, code);
+    EXPECT_EQ(CPU_Core_Dynrec_TranslateAt(Code), code.size());
+}
+
 TEST_F(PagedDynrecTest, IntegerSequencesMatchNormalCore)
 {
     std::mt19937 rng(386);

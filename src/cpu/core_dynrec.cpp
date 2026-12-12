@@ -459,10 +459,11 @@ Bitu CPU_Core_Dynrec_IrMismatches(void) {
 	return ir.mismatches;
 }
 
-void CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
+Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
 	CodePageHandlerDynRec * chandler=nullptr;
-	if (MakeCodePage(lin,chandler) || !chandler) return;
+	if (MakeCodePage(lin,chandler) || !chandler) return 0;
 	CreateCacheBlock(chandler,lin,32);
+	return decode.code-lin;
 }
 
 void CPU_Core_Dynrec_PagingChanged(void) {

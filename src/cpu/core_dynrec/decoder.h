@@ -229,8 +229,13 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	const uint8_t* const code_start=cache.pos;
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the
-		// out-of-line code its checks branch to
-		if ((Bitu)(cache.pos-code_start)+dyn_tail_size()+region_size_bound()>CACHE_MAXSIZE-4096) break;
+		// out-of-line code its checks branch to; an open region, bound far
+		// above the code it emits, is emitted before the block ends for it
+		const auto full=[&]() {
+			return (Bitu)(cache.pos-code_start)+dyn_tail_size()+region_size_bound()>CACHE_MAXSIZE-4096;
+		};
+		if (full()) region_flush();
+		if (full()) break;
 		decode.seg_prefix=0;
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;

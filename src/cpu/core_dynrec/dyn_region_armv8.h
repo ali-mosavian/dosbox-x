@@ -227,6 +227,13 @@ struct RegionStub {
 };
 
 // Bytes a stub takes, its exception exit included.
+// bytes of a slow path that saves regs around its call
+static Bitu region_stub_size(uint32_t regs) {
+	Bitu n=16;
+	for (;regs;regs&=regs-1) n+=2;
+	return n*4;
+}
+
 static const Bitu REGION_STUB_MAX=(16+2*sizeof(region_pool)/sizeof(region_pool[0]))*4;
 
 static struct {
@@ -396,7 +403,7 @@ static void region_emit(void) {
 			s.sign=n.op!=0;
 			s.value=s.store ? (region_is_const(n.b) ? HOST_zr : region_alloc.home[n.b]) : d;
 			s.imm=s.store && region_is_const(n.b) ? region.node[n.b].imm : 0;
-			region_tail.reserved+=REGION_STUB_MAX+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
+			region_tail.reserved+=region_stub_size(s.saved)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
 			s.branch=gen_tlb_lookup(s.store,addr,n.size);
 			if (!s.store) region_load_code(d,addr,n.size,s.sign);
 			else {
