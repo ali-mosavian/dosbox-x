@@ -118,7 +118,7 @@ inline void Arm64Emitter::emit_flags(const Bitu index)
 {
 	const auto &node = region.node[index];
 	if (decode.block->page.carries_budget && index == region.exit_flags &&
-	    !region.fallthrough_flags)
+	    (region.deferred_flag_edges & RE_FALLTHROUGH))
 		return;
 
 	if (node.op) {
@@ -245,7 +245,7 @@ inline void Arm64Emitter::profile_node(const Bitu index, const uint8_t *const st
 			profile->guest++;
 		if (decode.block->page.carries_budget)
 			profile->words[RK_BRANCH]++; // SUBS on either link
-		if (loop_budget || index + 1 < region.nodes)
+		if (loop_budget || region.exit_flags)
 			profile = &region_profile_start();
 	}
 }
@@ -260,21 +260,28 @@ inline DRC_PTR_SIZE_IM Arm64Emitter::emit()
 	const bool loop_budget = budget_in_register && !decode.block->page.carries_budget;
 	const int16_t preloaded_segment = emit_prologue(loop_budget);
 
-	for (Bitu index = 0; index < region.nodes; ++index) {
+	const auto emit_with_profile = [&](const Bitu index) {
+#ifdef DRC_REGION_PROFILE
+		const auto *const start = cache.pos;
+#endif
+		emit_node(index);
+#ifdef DRC_REGION_PROFILE
+		profile_node(index, start, loop_budget);
+#endif
+	};
+
+	// Ordinary exits both check cycles in the successor. Share one flag
+	// record before the branch while all its operands are still live.
+	const bool shared_flags = region.exit_flags && !budget_in_register && !plan.mappings.loop();
+	const Bitu end = shared_flags ? region.exit_flags - 1 : region.nodes;
+	for (Bitu index = 0; index < end; ++index) {
 		if (!plan.life.live[index] || static_cast<int16_t>(index) == preloaded_segment)
 			continue;
 
 		if (static_cast<int16_t>(index) == plan.mappings.first)
 			emit_fixed_mappings();
 
-#ifdef DRC_REGION_PROFILE
-		const auto *const start = cache.pos;
-#endif
-		emit_node(index);
-
-#ifdef DRC_REGION_PROFILE
-		profile_node(index, start, loop_budget);
-#endif
+		emit_with_profile(index);
 		if (loop_budget && region.node[index].kind == RK_BRANCH) {
 			// Only the fall-through reaches this charge. The taken edge
 			// combines it with the check for exhaustion.
@@ -284,6 +291,12 @@ inline DRC_PTR_SIZE_IM Arm64Emitter::emit()
 			profile->words[RK_BRANCH] = 2;
 #endif
 		}
+	}
+	if (shared_flags) {
+		assert(region.node[end].kind == RK_BRANCH);
+		emit_with_profile(region.exit_flags);
+		region.exit_flags = 0;
+		emit_with_profile(end);
 	}
 	return branch_site;
 }

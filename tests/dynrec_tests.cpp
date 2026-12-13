@@ -65,6 +65,23 @@ static DynRegion IndexedReads(const uint32_t displacement)
     return body;
 }
 
+TEST(RegionAnalysis, IdenticalLogicInputsKeptRedundantOperations)
+{
+    for (const auto op : {RA_AND, RA_OR, RA_XOR}) {
+        DynRegion body = {};
+        body.insns = 1;
+        const auto left = body.add(RK_GUEST);
+        const auto right = body.add(RK_GUEST);
+        const auto result = body.add(RK_ALU, left, right);
+        body.node[result].op = op;
+        const auto flags = body.add(RK_FLAGS);
+        body.node[flags].c = result;
+
+        region_cse(body, true);
+        EXPECT_EQ(body.node[flags].c, op == RA_XOR ? result : left);
+    }
+}
+
 TEST(RegionAnalysis, ReusedPlanRetainedStalePageMappings)
 {
     RegionPlanner planner;
@@ -1531,7 +1548,8 @@ static void ExpectLinkedLoopBudget(const unsigned max_words)
                 break;
             }
 
-            if ((op & 0xff00001f) == 0x54000001) // B.NE
+            if ((op & 0xff00001f) == 0x54000001 || // B.NE
+                (op & 0xff000000) == 0x35000000)   // CBNZ
                 pc += int32_t(op << 8) >> 13;
             else
                 ++pc;
@@ -1565,6 +1583,89 @@ TEST_F(PagedDynrecTest, LinkedUpdatesSpilledTheSameRegisterAtBothBranches)
 
     // Both successors update EAX. Neither link needs the intermediate store.
     ExpectLinkedLoopBudget(19);
+}
+
+TEST_F(PagedDynrecTest, LinkedTestEmittedAnUnnecessaryAndBeforeTheBranch)
+{
+    Write(Code, LinkedLoop);
+    Write(Code + 10, {0x85, 0xdb}); // test ebx,ebx
+    RunLinkedLoop(60);
+    ASSERT_EQ(reg_eip, Code);
+    ASSERT_EQ(reg_ebx, 20u);
+    ASSERT_EQ(CPU_Cycles, 0);
+
+    // CBNZ can consume EBX directly. The lazy result still needs EBX.
+    ExpectLinkedLoopBudget(18);
+}
+
+TEST_F(PagedDynrecTest, LinkedFallthroughStoredFlagsOnlyTheTakenEdgeRead)
+{
+    Write(Code, LinkedLoop);
+    Write(Code + 14, {0x9c, 0x5e, 0xeb, 0xfe}); // pushfd; pop esi
+    RunLinkedLoop(60);
+    ASSERT_EQ(reg_eip, Code);
+    ASSERT_EQ(reg_eax, 10u);
+    ASSERT_EQ(reg_ebx, 20u);
+
+    // The fall-through ADD overwrites all flags. Only JE needs the CMP record.
+    ExpectLinkedLoopBudget(21);
+
+    // An interrupt before ADD still sees the completed comparison.
+    reg_edx = 2;
+    reg_eax = 0;
+    reg_eip = Code;
+    CPU_Cycles = 3;
+    CPU_Core_Dynrec_Run();
+    ASSERT_EQ(reg_eip, Code + 7);
+    RunFrom(Code + 14);
+    EXPECT_EQ(reg_esi & FMASK_TEST, FLAG_CF | FLAG_SF | FLAG_AF | FLAG_PF);
+
+    // Take JE with cycles left so the target can read the flags immediately.
+    reg_edx = 1;
+    reg_eax = 0;
+    RunFrom(Code);
+    EXPECT_EQ(reg_esi & FMASK_TEST, FLAG_ZF | FLAG_PF);
+}
+
+TEST_F(PagedDynrecTest, ComparisonWasLostBeforeTheNextBlockOverwroteFlags)
+{
+    Write(Handler, {0x9c, 0x5e, 0xeb, 0xfe}); // pushfd; pop esi
+    const auto check = [](const PhysPt at, const std::vector<uint8_t> &prefix, const int cycles) {
+        Write(at, prefix);
+        const PhysPt boundary = at + prefix.size();
+        Write(boundary, {0x31, 0xdb, 0x9c, 0x5e, 0xeb, 0xfe}); // xor ebx,ebx; pushfd; pop esi
+        for (const uint32_t eax : {1u, 3u}) {
+            reg_eax = eax;
+            reg_edx = 2;
+            reg_eip = at;
+            CPU_Cycles = cycles;
+            CPU_Core_Dynrec_Run();
+            ASSERT_EQ(reg_eip, boundary);
+            ASSERT_EQ(CPU_Cycles, 0);
+
+            // The guest can receive an interrupt here, before XOR kills the flags.
+            RunFrom(Handler);
+            const auto expected = eax == 1 ? FLAG_CF | FLAG_SF | FLAG_AF | FLAG_PF : 0u;
+            EXPECT_EQ(reg_esi & FMASK_TEST, expected) << at;
+        }
+    };
+
+    // STI allows one more instruction before checking for interrupts.
+    check(Code, {0x39, 0xd0, 0xfb, 0x90}, 3);                 // cmp eax,edx; sti; nop
+    check(Code + 32, {0x39, 0xd0, 0x74, 4, 0xfb, 0x90}, 4); // cmp eax,edx; je past XOR; sti; nop
+
+    // The decoder can see beyond the 32-instruction block limit.
+    std::vector<uint8_t> straight = {0x39, 0xd0};
+    straight.insert(straight.end(), 31, 0x90);
+    check(Code + 64, straight, 32);
+
+    std::vector<uint8_t> fallthrough = {0x39, 0xd0, 0x74, 34}; // je past XOR
+    fallthrough.insert(fallthrough.end(), 32, 0x90);
+    check(Code + 128, fallthrough, 34);
+
+    std::vector<uint8_t> taken = {0x39, 0xd0, 0x75, 2, 0x9c, 0x5e}; // jne over pushfd; pop esi
+    taken.insert(taken.end(), 32, 0x90);
+    check(Code + 192, taken, 34);
 }
 
 struct LinkedReadObserver : PageHandler {
@@ -2164,6 +2265,32 @@ TEST_F(PagedDynrecTest, NarrowBranchesAvoidRedundantFlagAndMemoryTraffic)
     check(Code + 96, {0xf6, 0xc2, 1, 0x8b, 0x6e, 4, 0x74, 2}, 32); // test dl,1; mov ebp,[esi+4]; jz
     check(Code + 128, {0x83, 0xe2, 1, 0x74, 2}, 24); // and edx,1; jz
     check(Code + 160, {0x38, 0xdc, 0x75, 1, 0x90}, 23); // cmp ah,bl; jnz over nop
+}
+
+TEST_F(PagedDynrecTest, OrdinaryBranchDuplicatedTheFlagRecordAtBothExits)
+{
+    const auto cost = [](const PhysPt at, const bool overwrite) {
+        Write(at, {
+            0xd9, 0x01,             // fld dword [ecx]
+            0xd8, 0x19,             // fcomp dword [ecx]
+            0xdf, 0xe0,             // fnstsw ax
+            0xf6, 0xc4, 0x41,       // test ah,41h
+            0x74, 2,                // jz read_flags
+            0x90, 0x90,             // nop; nop
+            0x9c, 0x5e, 0xeb, 0xfe, // read_flags: pushfd; pop esi
+        });
+        if (overwrite)
+            Write(at + 11, {0x01, 0xd8}); // add eax,ebx
+        uint32_t words[192] = {};
+        return CPU_Core_Dynrec_BranchWordsAt(at, words, 192);
+    };
+
+    // Both exits can interrupt at the next block entry, before ADD executes.
+    const auto both_read = cost(Code, false);
+    const auto taken_reads = cost(Code + 32, true);
+    ASSERT_GT(both_read, 0u);
+    ASSERT_GT(taken_reads, 0u);
+    EXPECT_LE(taken_reads, both_read);
 }
 
 TEST_F(PagedDynrecTest, MixedAddressesLoadedTheGuardedSegmentTwice)

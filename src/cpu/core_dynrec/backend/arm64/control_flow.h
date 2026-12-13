@@ -31,7 +31,7 @@ static void region_begin_links()
 	region_tail.reserved += 4 * 4; // EIP, cycles and dyn_return
 	region_tail.restore_flags = 0;
 	if (region.exit_flags) {
-		region_tail.restore_flags = region.fallthrough_flags ? 2 : 3;
+		region_tail.restore_flags = region.deferred_flag_edges;
 		region_tail.exit_flags = region_flag_stores(region.node[region.exit_flags]);
 		region_tail.reserved += REGION_FLAG_WORDS * 4;
 	}
@@ -84,9 +84,10 @@ static HostReg region_budget_register(const RegionMappings &mappings, const Regi
 // On exhaustion or after a handler use the ordinary link and entry checks.
 static void region_loop_backedge(void)
 {
-	if (decode.block->page.carries_budget)
+	const bool linked = decode.block->page.carries_budget;
+	if (linked && (!region.exit_flags || (region.deferred_flag_edges & RE_TAKEN)))
 		return;
-	const bool budget_in_register = region_budget != REGION_NO_REG;
+	const bool budget_in_register = !linked && region_budget != REGION_NO_REG;
 	if (region_loop_body) {
 #ifdef DRC_REGION_PROFILE
 		region_profile_start().words[RK_BRANCH] = 3 + (region.loop_cmp_end != 0);

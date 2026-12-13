@@ -38,14 +38,15 @@ static uint8_t ir_flags_condition(const Bitu cc)
 	return reads[(cc >> 1) & 7];
 }
 
-// Instructions that leave the lazy flags alone.
+// CLI and STI can fault on privilege checks. STI also shortens the block
+// to check for interrupts after the following instruction.
 static bool ir_flags_neutral(const Bitu opcode)
 {
 	if ((opcode >= 0x50 && opcode <= 0x61) || (opcode >= 0x86 && opcode <= 0x8f) ||
 	    (opcode >= 0x90 && opcode <= 0x99) || (opcode >= 0xa0 && opcode <= 0xa5) ||
 	    (opcode >= 0xaa && opcode <= 0xad) || (opcode >= 0xb0 && opcode <= 0xbf) ||
 	    (opcode >= 0xe4 && opcode <= 0xe9) || (opcode >= 0xeb && opcode <= 0xef) ||
-	    (opcode >= 0x6c && opcode <= 0x6f) || (opcode >= 0xfa && opcode <= 0xfd))
+	    (opcode >= 0x6c && opcode <= 0x6f) || opcode == 0xfc || opcode == 0xfd)
 		return true;
 	switch (opcode) {
 		case 0x06:
@@ -191,14 +192,16 @@ static void ir_flags_effect(const DynIrOp &op, uint8_t &reads, uint8_t &kills)
 		reads = FLG_ALL;
 }
 
-static inline uint8_t ir_flags_live_in(const Bitu off)
+// A successor can end earlier than the decoded list. Only its first
+// instruction is guaranteed to run before another cycle check.
+static inline bool ir_overwrites_flags_at(const Bitu off)
 {
 	const DynIrOp *const op = ir_find(off);
 	if (!op)
-		return FLG_ALL;
+		return false;
 	uint8_t reads, kills;
 	ir_flags_effect(*op, reads, kills);
-	return (uint8_t) (reads | (op->live_out & ~kills));
+	return !reads && kills == FLG_ALL;
 }
 
 // Each instruction has at most two successors. Propagate live flags only

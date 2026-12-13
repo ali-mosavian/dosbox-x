@@ -81,6 +81,7 @@ struct RegionInsn {
 
 enum { REGION_MAX_NODES = 256, REGION_MAX_INSNS = 32, REGION_NONE = -1 };
 enum { REGION_STACK_MASK = 6, REGION_STACK_NOTMASK = 7, REGION_EIP = 8, REGION_VARS = 9 };
+enum RegionEdge : uint8_t { RE_FALLTHROUGH = 1, RE_TAKEN = 2 };
 
 struct DynRegion {
 	RegionNode node[REGION_MAX_NODES];
@@ -97,8 +98,8 @@ struct DynRegion {
 		Bitu after;             // region.insns right after it, 0 for none
 		int16_t before, behind; // its flags nodes, ahead of and behind its ALU node
 	} flags;
-	Bitu exit_flags; // deferred flags node at a cycle exit, zero if none
-	bool fallthrough_flags;
+	Bitu exit_flags;             // Deferred flags node at a cycle exit, zero if none.
+	uint8_t deferred_flag_edges; // Publish on cycle exhaustion only for these edges.
 	Bitu loop_cmp_end;               // accesses before this node may need the last iteration's CMP
 	bool self;                       // this region is the entire body of a self-loop
 	Bitu code_ptr[REGION_MAX_INSNS]; // see RK_CODE

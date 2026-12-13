@@ -91,6 +91,10 @@ static inline void region_cse(DynRegion &ir, const bool merge_values)
 				guest[node.g] = (int16_t) i;
 		} else if (node.kind == RK_PUT) {
 			guest[node.g] = REGION_NONE;
+		} else if (merge_values && node.kind == RK_ALU && node.a == node.b &&
+		           (node.op == RA_AND || node.op == RA_OR)) {
+			// TEST, AND and OR can reuse the input for both the result and flags.
+			canonical[i] = node.a;
 		} else if (merge_values && region_is_pure(node.kind)) {
 			canonical[i] = pure.intern(static_cast<int16_t>(i), node);
 		}

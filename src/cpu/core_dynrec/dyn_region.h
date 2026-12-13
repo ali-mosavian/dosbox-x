@@ -866,10 +866,19 @@ static bool region_is_jcc(const DynIrOp &head)
 	       (head.opcode >= 0x0f80 && head.opcode <= 0x0f8f);
 }
 
-// Whether code at page offset off may read the flags.
-static bool region_flags_read_at(const Bitu off)
+// Partial updates also publish the previous carry.
+static uint8_t region_deferred_edges(const DynIrOp *const jcc, const bool self)
 {
-	return (ir_flags_live_in(off) & FLG_ALL) != 0;
+	if (!jcc || region.flags.after != region.insns || region.flags.type == t_INCd ||
+	    region.flags.type == t_DECd)
+		return 0;
+
+	uint8_t edges = 0;
+	if (!self && ir_overwrites_flags_at(jcc->off + jcc->len))
+		edges |= RE_FALLTHROUGH;
+	if (jcc->target != IR_OFF_PAGE && ir_overwrites_flags_at(jcc->target))
+		edges |= RE_TAKEN;
+	return edges;
 }
 
 // Emits the open region, and when it ends in a compare the jcc of btype can
@@ -881,21 +890,18 @@ static bool region_branch(const BranchTypes btype, DRC_PTR_SIZE_IM &site, const 
 		region_flush();
 		return false;
 	}
-	// the flags record moves behind the branch when only the fall-through may read it
-	const DynIrOp *const jcc = decode.ir_op;
-	// A partial update also publishes the previous instruction's carry.
 	region.self =
 	    self && cpu.code.big && decode.big_op && region.insn[0].op_start == decode.code_start;
-	const bool reads = region.flags.after != region.insns || region.flags.type == t_INCd ||
-	                   region.flags.type == t_DECd || !jcc || jcc->target == IR_OFF_PAGE ||
-	                   region_flags_read_at((Bitu) jcc->target);
-	region.loop_cmp_end = reads ? region_loop_cmp_end(region) : 0;
-	const bool taken_reads = reads && !region.loop_cmp_end;
+	region.deferred_flag_edges = region_deferred_edges(decode.ir_op, self);
+	region.loop_cmp_end = (region.deferred_flag_edges & RE_TAKEN) ? 0 : region_loop_cmp_end(region);
+	if (region.loop_cmp_end)
+		region.deferred_flag_edges |= RE_TAKEN;
 
 	RegionNode record = region.node[region.flags.before];
-	if (!taken_reads) {
+	if (region.deferred_flag_edges) {
 		record.c = region.node[region.flags.behind].c;
-		region.node[region.flags.before].kind = region.node[region.flags.behind].kind = RK_NOP;
+		region.node[region.flags.before].kind = RK_NOP;
+		region.node[region.flags.behind].kind = RK_NOP;
 	}
 
 	if (how == RC_OPERANDS)
@@ -905,9 +911,8 @@ static bool region_branch(const BranchTypes btype, DRC_PTR_SIZE_IM &site, const 
 
 	// Even a successor that overwrites the flags can take an interrupt
 	// before its first instruction. Keep the operands live to that exit.
-	region.exit_flags = taken_reads ? 0 : region.nodes;
-	region.fallthrough_flags = !taken_reads && (self || region_flags_read_at(jcc->off + jcc->len));
-	if (!taken_reads)
+	region.exit_flags = region.deferred_flag_edges ? region.nodes : 0;
+	if (region.deferred_flag_edges)
 		region.node[region.nodes++] = record;
 	site = region_flush();
 	region.self = false;

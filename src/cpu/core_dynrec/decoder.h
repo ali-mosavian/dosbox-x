@@ -221,7 +221,8 @@ static CacheBlockDynRec *CreateCacheBlock(CodePageHandlerDynRec *const codepage,
 	if (GETFLAG(TF))
 		ir_clear(start & 4095); // a #DB after each instruction shows all flags
 	else {
-		ir_build(start, (uint32_t) (start - SegPhys(cs)), codepage->invalidation_map, cpu.code.big);
+		ir_build(start, static_cast<uint32_t>(start - SegPhys(cs)), codepage->invalidation_map,
+		         cpu.code.big, max_opcodes);
 		ir_flags_analyse();
 	}
 

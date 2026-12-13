@@ -467,12 +467,13 @@ static void ir_clear(const Bitu off)
 
 // Decodes from lin_start, at EIP ip, in a code page whose invalidation map is invmap.
 static void ir_build(const PhysPt lin_start, uint32_t ip, const uint8_t *const invmap,
-                     const bool big)
+                     const bool big, const Bitu max_opcodes)
 {
 	const Bitu off = lin_start & 4095;
 	ir_clear(off);
 	IrBytes in(lin_start & ~(PhysPt) 4095, invmap, off);
-	while (ir.count < IR_MAX_OPS) {
+	// A cycle exit at the block limit exposes the flags before the next opcode.
+	while (ir.count < IR_MAX_OPS && ir.count < max_opcodes) {
 		DynIrOp &op = ir.op[ir.count];
 		if (!ir_decode(in, big, ip, op))
 			break;
