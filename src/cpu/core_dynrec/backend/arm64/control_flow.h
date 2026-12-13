@@ -22,16 +22,23 @@ static const uint8_t *region_loop_body;
 static HostReg region_loop_entry;
 static HostReg region_budget;
 
-// When only an interrupt needs the flags, both exits can share one
-// cold record. Check here while its operands are still available.
-static void region_charge_link(Bitu index) {
-	cache_addd( SUB_IMM(DRC_LINK_BUDGET,DRC_LINK_BUDGET,decode.cycles,0) | 0x20000000 ); // subs
-	if (!region.exit_flags || (!index && region.fallthrough_flags)) return;
-	if (!decode.block->page.checked_links) {
+// Incoming links skip the normal entry and its EIP load. Both outgoing
+// edges check exhaustion while their flag operands are still available.
+static void region_begin_links() {
+	gen_mov_word_to_reg(DRC_LINK_EIP,&reg_eip,true);
+	gen_set_budget_entry(decode.block);
+	region_tail.reserved+=4*4; // EIP, cycles and dyn_return
+	region_tail.restore_flags=0;
+	if (region.exit_flags) {
+		region_tail.restore_flags=region.fallthrough_flags ? 2 : 3;
 		region_tail.exit_flags=region_flag_stores(region.node[region.exit_flags]);
-		region_tail.reserved+=(REGION_FLAG_WORDS+3)*4;
+		region_tail.reserved+=REGION_FLAG_WORDS*4;
 	}
-	decode.block->page.checked_links|=1u<<index;
+}
+
+static void region_charge_link(Bitu index,uint32_t delta) {
+	if (delta) region_add_imm(DRC_LINK_EIP,DRC_LINK_EIP,delta);
+	cache_addd( SUB_IMM(DRC_LINK_BUDGET,DRC_LINK_BUDGET,decode.cycles,0) | 0x20000000 ); // subs
 	region_tail.exhausted[index]=(DRC_PTR_SIZE_IM)cache.pos;
 	cache_addd( 0x5400000d ); // b.le
 	if (index) region.exit_flags=0;
@@ -40,10 +47,8 @@ static void region_charge_link(Bitu index) {
 // Use a spare register only when every side exit can publish the budget.
 static HostReg region_budget_register(const RegionMappings &m,const RegionStreams &streams,int16_t segment) {
 	const bool loop=m.loop();
-	// A linked budget must survive from the entry check to both exits.
-	// Only a single region covering the entire block can prove this.
 	if (!loop && (region.self || !cpu.code.big || !decode.big_op || segment!=REGION_NONE ||
-	              cache.pos!=decode.body_start || region.insn[0].op_start!=decode.code_start ||
+	              !region_at_block_entry() ||
 	              !decode.ir_op || !region_is_jcc(*decode.ir_op))) return REGION_NO_REG;
 	uint32_t offset;
 	if (!decode.cycles || decode.cycles>=4096 || !gen_flags_field_offset(&CPU_Cycles,4,offset))

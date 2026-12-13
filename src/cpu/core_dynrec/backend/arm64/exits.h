@@ -53,12 +53,14 @@ struct RegionStub {
 
 static const Bitu REGION_FLAG_WORDS=10; // a partial update saves the two memory arguments around its call
 static const Bitu REGION_REFILL_WORDS=10;
+static const Bitu REGION_LINK_IP_WORDS=2; // publish before the helper and reload after BLR
 
 // Bytes of a slow path that saves regs around its call.
 static Bitu region_stub_size(const RegionStub &s) {
 	Bitu n=17+(s.invalidate&1)+(s.invalidate>>1)+s.single+(s.size==8 ? 5 : 0);
 	if (s.flags.type) n+=REGION_FLAG_WORDS;
 	if (s.budget!=REGION_NO_REG) n+=2;
+	if (decode.block->page.carries_budget) n+=REGION_LINK_IP_WORDS;
 	n+=s.streams+(s.stream==REGION_NONE ? 0 : REGION_REFILL_WORDS);
 	for (uint32_t regs=s.saved;regs;regs&=regs-1) n+=2;
 	return n*4;
@@ -71,6 +73,7 @@ static const Bitu REGION_X87_MAX=64*4;	// bytes an x87 step emits at most, a wri
 static struct {
 	RegionStub stub[128];
 	DRC_PTR_SIZE_IM exhausted[2];
+	uint8_t restore_flags;
 	RegionFlagStores exit_flags;
 	Bitu stubs;
 	Bitu reserved;		// bytes the stubs not yet emitted take
@@ -79,6 +82,11 @@ static struct {
 // Whether the open region could fill the stubs left with one more instruction.
 static bool region_tail_full(void) {
 	return region_tail.stubs+region.accesses+2>sizeof(region_tail.stub)/sizeof(region_tail.stub[0]);
+}
+
+// Only a single region covering the whole block can inherit link state.
+static bool region_at_block_entry() {
+	return cache.pos==decode.body_start && region.insns && region.insn[0].op_start==decode.code_start;
 }
 
 // Bytes the open region and the block's slow paths may still emit.
@@ -92,8 +100,9 @@ static Bitu region_size_bound(void) {
 	const Bitu body=region.inputs*4+(region.nodes-region.inputs)*40;
 	const Bitu flags=region.mmx ? 0 : region.accesses*REGION_FLAG_WORDS*4;
 	const Bitu pages=region.accesses>=2 ? region_page_count*(1+REGION_REFILL_WORDS+region.accesses)*4 : 0;
+	const Bitu link=region_at_block_entry() ? REGION_LINK_IP_WORDS*4 : 0;
 	return guard+mmx+body+flags+pages+region.x87*REGION_X87_MAX+region_tail.reserved+
-	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
+	       region.accesses*(REGION_STUB_MAX+link+DYN_SAVE_INFO_MAX+writeback);
 }
 
 static void region_emit_flags(const RegionFlagStores &s) {
@@ -211,7 +220,8 @@ static void region_emit_stub(const RegionStub &s) {
 	else if (s.flags.type) region_emit_flags(s.flags);
 	// The fault exit charges the current instruction from this iteration's
 	// starting budget. A returning device handler can change that budget.
-	if (s.budget!=REGION_NO_REG) gen_mov_word_from_reg(s.budget,&CPU_Cycles,true);
+	if (decode.block->page.carries_budget) gen_publish_link_state();
+	else if (s.budget!=REGION_NO_REG) gen_mov_word_from_reg(s.budget,&CPU_Cycles,true);
 	region_protect(s.saved,true);
 	DYN_CALLS_PURE;
 	if (s.store && !s.single && s.size!=8) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
@@ -254,6 +264,7 @@ static void region_emit_stub(const RegionStub &s) {
 		region_extend(s.value,s.value,s.size,s.sign);
 	}
 	region_protect(s.saved,false);
+	if (decode.block->page.carries_budget) gen_mov_word_to_reg(DRC_LINK_EIP,&reg_eip,true);
 	if (s.budget!=REGION_NO_REG) gen_mov_word_to_reg(s.budget,&CPU_Cycles,true);
 	// Any later miss this iteration sees the flags already in memory.
 	if (s.loop_cmp) cache_addd( MOVZ(loop_cmp_pending,0,0) );
@@ -266,11 +277,13 @@ static void region_emit_stub(const RegionStub &s) {
 
 // Emits the slow paths of the block's regions, after its last exit.
 static void region_emit_stubs(void) {
-	if (decode.block->page.checked_links) {
+	if (decode.block->page.carries_budget) {
 		for (unsigned j=0;j<2;j++)
-			if (decode.block->page.checked_links & (1u<<j)) gen_fill_branch(region_tail.exhausted[j]);
-		region_emit_flags(region_tail.exit_flags);
-		gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+			if (region_tail.restore_flags & (1u<<j)) gen_fill_branch(region_tail.exhausted[j]);
+		if (region_tail.restore_flags) region_emit_flags(region_tail.exit_flags);
+		for (unsigned j=0;j<2;j++)
+			if (!(region_tail.restore_flags & (1u<<j))) gen_fill_branch(region_tail.exhausted[j]);
+		gen_publish_link_state();
 		dyn_return(BR_Cycles);
 	}
 	for (Bitu i=0;i<region_tail.stubs;i++) region_emit_stub(region_tail.stub[i]);

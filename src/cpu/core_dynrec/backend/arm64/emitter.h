@@ -54,6 +54,7 @@ inline DRC_PTR_SIZE_IM Arm64Emitter::emit() {
 	region_budget=poll ? REGION_NO_REG : region_budget_register(mappings,streams,plan.segment);
 	const bool cached=region_budget!=REGION_NO_REG;
 	const bool loop_budget=cached && !decode.block->page.carries_budget;
+	if (decode.block->page.carries_budget) region_begin_links();
 #ifdef DRC_REGION_PROFILE
 	profile=&region_profile_start();
 	if (mappings.first==REGION_NONE) profile->guest=(uint32_t)region.insns;

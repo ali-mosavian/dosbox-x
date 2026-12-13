@@ -1410,6 +1410,15 @@ static void dyn_exit_link(int32_t eip_change) {
 }
 
 
+static void dyn_branch_link(Bitu index,uint32_t delta) {
+#ifdef DRC_LINK_BUDGET
+	if (decode.block->page.carries_budget) region_charge_link(index,delta);
+	else
+#endif
+		gen_add_direct_word(&reg_eip,delta,decode.big_op);
+	dyn_jmp_link(index,delta);
+}
+
 static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	uint32_t eip_base=decode.code-decode.code_start;
 	DRC_PTR_SIZE_IM data;
@@ -1427,14 +1436,12 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	}
 
  	// Branch not taken
-	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
-	dyn_jmp_link(0,eip_base);
+	dyn_branch_link(0,eip_base);
  	gen_fill_branch(data);
 
  	// Branch taken
 	if (fused) region_loop_backedge();
-	gen_add_direct_word(&reg_eip,eip_base+eip_add,decode.big_op);
-	dyn_jmp_link(1,eip_base+eip_add);
+	dyn_branch_link(1,eip_base+eip_add);
  	dyn_closeblock();
 }
 

@@ -1498,7 +1498,7 @@ static void RunLinkedLoop(int cycles, PhysPt start = Code)
     CPU_Core_Dynrec_Run();
 }
 
-TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAtBothBlockBoundaries)
+TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAndEipAtBothBlockBoundaries)
 {
     Write(Code, LinkedLoop);
     RunLinkedLoop(60);
@@ -1532,7 +1532,44 @@ TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAtBothBlockBoundaries)
             else ++pc;
         }
     }
-    EXPECT_LE(total - skipped, 25u);
+    EXPECT_LE(total - skipped, 21u);
+}
+
+TEST_F(PagedDynrecTest, LinkedHandlerSeesBlockIpAndResumesAtTheCorrectBranch)
+{
+    struct Observe : PageHandler {
+        uint32_t ip = 0, eax = 0;
+        unsigned reads = 0;
+        uint32_t readd(PhysPt) override
+        {
+            ip = reg_eip;
+            eax = reg_eax;
+            ++reads;
+            return 7;
+        }
+    } handler;
+    Write(Code, LinkedLoop);
+    Write(Code + 7, {0x8b, 0x5e, 4}); // mov ebx,[esi+4]
+    reg_esi = 0x50000;
+    mem_writed(reg_esi + 4, 1);
+    RunLinkedLoop(60);
+    // Re-enter the same linear code with a different CS base.
+    Segs.phys[cs] = 0x100;
+    const uint32_t ip = Code - Segs.phys[cs];
+    auto *old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    reg_esi = 0x70000;
+    RunLinkedLoop(15, ip);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+    EXPECT_EQ(handler.reads, 2u);
+    EXPECT_EQ(handler.ip, ip + 7);
+    EXPECT_EQ(handler.eax, 2u);
+    EXPECT_EQ(reg_eip, ip + 7);
+    EXPECT_EQ(reg_ebx, 7u);
+    EXPECT_EQ(reg_eax, 3u);
+    EXPECT_EQ(CPU_Cycles, 0);
 }
 
 TEST_F(PagedDynrecTest, LinkedBranchesStopAtEveryOriginalCycleBoundary)
