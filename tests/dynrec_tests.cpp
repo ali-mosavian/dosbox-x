@@ -1369,7 +1369,216 @@ TEST_F(PagedDynrecTest, IndexedLoadsFitFiveArmInstructionsPerGuest)
     ASSERT_GT(bytes, 0u);
     EXPECT_LE(bytes, 4u * 5 * 4);
 }
+
+TEST_F(PagedDynrecTest, X87StackOperandsSharePageChecks)
+{
+    FPU_FINIT();
+    Write(Code, {
+        0xd9, 0xd0,             // fnop establishes the block's x87 checks
+        0xd9, 0x44, 0x24, 0x3c, // fld [esp+3c]
+        0xd8, 0x4c, 0x24, 0x44, // fmul [esp+44]
+        0xd9, 0x44, 0x24, 0x40, // fld [esp+40]
+        0xd8, 0x4c, 0x24, 0x30, // fmul [esp+30]
+        0xde, 0xe9,             // fsubp
+        0xd9, 0x5d, 4,          // fstp [ebp+4]
+        0xd9, 0x44, 0x24, 0x40, // fld [esp+40]
+        0xd8, 0x4c, 0x24, 0x2c, // fmul [esp+2c]
+        0xeb, 0xfe,
+    });
+    const auto bytes = CPU_Core_Dynrec_RegionBytesAt(Code);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_LE(bytes, 8u * 5 * 4);
+    // The store aliases a later load on both direct and split-page paths.
+    for (uint32_t base : {Stack, Stack + 0xfc2u, Stack + 0xff0u}) {
+        FPU_FINIT();
+        reg_esp = base;
+        reg_ebp = base + 0x3c;
+        mem_writed(base + 0x3c, 0x40000000); // 2
+        mem_writed(base + 0x44, 0x40400000); // 3
+        mem_writed(base + 0x40, 0x40800000); // 4
+        mem_writed(base + 0x30, 0x3f800000); // 1
+        mem_writed(base + 0x2c, 0x40a00000); // 5
+        RunFrom(Code);
+        EXPECT_EQ(mem_readd(base + 0x40), 0x40000000u);
+        ASSERT_EQ(fpu.sw.top, 7u);
+        EXPECT_EQ(fpu.regs[7].v, 10.0);
+    }
+}
+
+TEST_F(PagedDynrecTest, X87VectorSquaresFitFiveArmInstructionsPerGuest)
+{
+    FPU_FINIT();
+    Write(Code, {
+        0xd9, 0xd0,           // fnop
+        0xd9, 0x45, 0xec,     // fld [ebp-20]
+        0xd8, 0x4d, 0xec,     // fmul [ebp-20]
+        0xd9, 0x45, 0xe8,     // fld [ebp-24]
+        0xd8, 0x4d, 0xe8,     // fmul [ebp-24]
+        0xde, 0xc1,           // faddp
+        0xd9, 0x45, 0xe4,     // fld [ebp-28]
+        0xd8, 0x4d, 0xe4,     // fmul [ebp-28]
+        0xde, 0xc1,           // faddp
+        0xeb, 0xfe,
+    });
+    const auto bytes = CPU_Core_Dynrec_RegionBytesAt(Code);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_LE(bytes, 8u * 5 * 4);
+    reg_ebp = 0x50100;
+    mem_writed(reg_ebp - 20, 0x40000000);
+    mem_writed(reg_ebp - 24, 0x40400000);
+    mem_writed(reg_ebp - 28, 0x40800000);
+    RunFrom(Code);
+    ASSERT_EQ(fpu.sw.top, 7u);
+    EXPECT_EQ(fpu.regs[7].v, 29.0);
+}
+
+TEST_F(PagedDynrecTest, X87PairSharesOneRangeCheck)
+{
+    FPU_FINIT();
+    Write(Code, {
+        0xd9, 0xd0,             // fnop
+        0xd9, 0x44, 0x24, 0x3c, // fld [esp+3c]
+        0xd8, 0x4c, 0x24, 0x28, // fmul [esp+28]
+        0xeb, 0xfe,
+    });
+    const auto bytes = CPU_Core_Dynrec_RegionBytesAt(Code);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_LE(bytes, 15u * 4);
+}
+
+TEST_F(PagedDynrecTest, X87CompareForwardsStatusToAx)
+{
+    FPU_FINIT();
+    Write(Code, {
+        0xd9, 0xe8,              // fld1
+        0xd8, 0x1d, 0, 0, 5, 0, // fcomp [50000h]
+        0xdf, 0xe0,              // fnstsw ax
+        0xeb, 0xfe,
+    });
+    const auto bytes = CPU_Core_Dynrec_RegionBytesAt(Code);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_LE(bytes, 23u * 4);
+    const uint32_t values[] = {0, 0x3f800000, 0x40000000, 0x7fc00000};
+    const uint16_t status[] = {0, 0x4000, 0x100, 0x4500};
+    for (unsigned i = 0; i < 4; ++i) {
+        FPU_FINIT();
+        fpu.sw.reg = 0x4700;
+        reg_eax = 0x1234ffff;
+        mem_writed(0x50000, values[i]);
+        RunFrom(Code);
+        EXPECT_EQ(reg_eax, 0x12340000u | status[i]);
+        EXPECT_EQ(fpu.sw.reg, status[i]);
+    }
+}
 #endif
+
+TEST_F(PagedDynrecTest, X87RangeSurvivesComparisonAndDoubleLoad)
+{
+    FPU_FINIT();
+    reg_esi = 0x50000;
+    mem_writed(reg_esi, 0x40000000);      // 2
+    mem_writed(reg_esi + 4, 0x40400000);  // 3
+    mem_writed(reg_esi + 8, 0);
+    mem_writed(reg_esi + 12, 0x40100000); // 4.0 as a double
+    mem_writed(reg_esi + 16, 0x40a00000); // 5
+    Write(Code, {
+        0xd9, 0xd0,           // fnop
+        0xd9, 0x06,           // fld dword [esi]
+        0xd8, 0x56, 4,        // fcom dword [esi+4]
+        0xdc, 0x46, 8,        // fadd qword [esi+8]
+        0xd8, 0x4e, 16,       // fmul dword [esi+16]
+        0xdf, 0xe0,           // fnstsw ax
+        0xeb, 0xfe,
+    });
+    RunFrom(Code);
+    ASSERT_EQ(fpu.sw.top, 7u);
+    EXPECT_EQ(fpu.regs[7].v, 30.0);
+    EXPECT_EQ(reg_ax & 0x4500, 0x100);
+}
+
+TEST_F(PagedDynrecTest, X87RangeFaultPreservesEarlierStoresAndUnpoppedValue)
+{
+    FPU_FINIT();
+    reg_edi = Missing - 8;
+    Write(Handler, {0xeb, 0xfe});
+    Write(Code, {
+        0xd9, 0xe8,           // fld1
+        0xd9, 0x17,           // fst [edi]
+        0xd8, 0xc0,           // fadd st,st
+        0xd9, 0x57, 4,        // fst [edi+4]
+        0xd9, 0x5f, 8,        // fstp [edi+8]
+        0xeb, 0xfe,
+    });
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 9);
+    EXPECT_EQ(mem_readd(Missing - 8), 0x3f800000u);
+    EXPECT_EQ(mem_readd(Missing - 4), 0x40000000u);
+    ASSERT_EQ(fpu.sw.top, 7u);
+    EXPECT_EQ(fpu.regs[7].v, 2.0);
+}
+
+TEST_F(PagedDynrecTest, X87StoreHandlerRemapsUnalignedLoadRange)
+{
+    struct Remap : PageHandler {
+        uint32_t stored = 0;
+        void writed(PhysPt, uint32_t value) override
+        {
+            stored = value;
+            PAGING_LinkPage(0x50, 0x60);
+        }
+    } handler;
+    FPU_FINIT();
+    reg_esi = 0x50001;
+    reg_edi = 0x70000;
+    mem_writed(reg_esi, 0x40000000);      // 2
+    mem_writed(reg_esi + 4, 0x40400000);  // 3
+    mem_writed(reg_esi + 8, 0x40800000);  // 4
+    phys_writed(0x60009, 0x40a00000);     // 5
+    Write(Code, {
+        0xd9, 0xd0,           // fnop
+        0xd9, 0x06,           // fld [esi]
+        0xd8, 0x4e, 4,        // fmul [esi+4]
+        0xd9, 0x17,           // fst [edi]
+        0xd8, 0x46, 8,        // fadd [esi+8]
+        0xeb, 0xfe,
+    });
+    auto *old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    RunFrom(Code);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+    EXPECT_EQ(handler.stored, 0x40c00000u);
+    ASSERT_EQ(fpu.sw.top, 7u);
+    EXPECT_EQ(fpu.regs[7].v, 11.0);
+}
+
+TEST_F(PagedDynrecTest, X87RangeKeepsAddressSharedWithStoreAndPageSplit)
+{
+    Write(Code, {
+        0xd9, 0xd0,        // fnop
+        0xd9, 0x46, 12,    // fld [esi+12]
+        0xd8, 0x46, 8,     // fadd [esi+8]
+        0xd9, 0x56, 12,    // fst [esi+12]
+        0xd8, 0x46, 4,     // fadd [esi+4]
+        0xeb, 0xfe,
+    });
+    for (uint32_t base : {0x50000u, 0x50ff6u, 0x50ffeu}) {
+        FPU_FINIT();
+        reg_esi = base;
+        mem_writed(base, 0);
+        mem_writed(base + 4, 0x3f800000);
+        mem_writed(base + 8, 0x40000000);
+        mem_writed(base + 12, 0x40800000);
+        RunFrom(Code);
+        EXPECT_EQ(mem_readd(base), 0u);
+        EXPECT_EQ(mem_readd(base + 12), 0x40c00000u);
+        ASSERT_EQ(fpu.sw.top, 7u);
+        EXPECT_EQ(fpu.regs[7].v, 7.0);
+    }
+}
 
 TEST_F(PagedDynrecTest, ChangingDataSegmentDoesNotConsumeAnExtraCycle)
 {

@@ -1634,9 +1634,12 @@ static Bitu gen_fpu_writeback_size(uint8_t written,uint8_t freed,Bitu top) {
 
 // dst = the status word with TOP + top in place of TOP, TOP being mem_top
 // unless that is -1
-static void gen_fpu_status(HostReg dst,Bitu top,int mem_top) {
-	gen_fpu_base();
-	cache_addd( LDRH_IMM(dst, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+static void gen_fpu_status(HostReg dst,Bitu top,int mem_top,bool after_compare=false) {
+	if (after_compare) gen_mov_regs(dst,HOST_w16);
+	else {
+		gen_fpu_base();
+		cache_addd( LDRH_IMM(dst, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
+	}
 	if (!top) return;
 	if (mem_top>=0) cache_addd( MOVZ(temp3, (mem_top+top)&7, 0) );
 	else {
@@ -1683,12 +1686,13 @@ static void gen_fpu_raw64(HostReg dst,HostReg lo,HostReg hi) {
 	cache_addd( 0xaa000000 + dst + (lo << 5) + (hi << 16) + (32 << 10) );	// orr dst, lo, hi, lsl #32
 }
 
-// d = the memory operand in raw in src, all 64 bits of it for F64
+// d = the raw memory operand in src. For F32, HOST_zr means the region
+// loaded the single into s16 directly.
 static void gen_fpu_from_raw(FpuMemType type,uint32_t d,HostReg src) {
 	switch (type) {
 		case FPU_MEM_F32:
-			cache_addd( 0x1e270000 + d + (src << 5) );       // fmov s, wsrc
-			cache_addd( 0x1e22c000 + d + (d << 5) );         // fcvt d, s
+			if (src!=HOST_zr) cache_addd( 0x1e270000 + fpu_d0 + (src << 5) ); // fmov s16, wsrc
+			cache_addd( 0x1e22c000 + d + (fpu_d0 << 5) );    // fcvt d, s16
 			break;
 		case FPU_MEM_F64:
 			cache_addd( 0x9e670000 + d + (src << 5) );       // fmov d, xsrc
@@ -1708,15 +1712,13 @@ static void gen_fpu_compare(uint32_t a,uint32_t b) {
 	gen_fpu_base();
 	cache_addd( 0x1e602000 + (b << 16) + (a << 5) );                  // fcmp a, b
 	cache_addd( 0x1a9f07e0 + ((6 ^ 1) << 12) + temp2 );               // cset temp2, vs (unordered)
-	cache_addd( 0x1a9f07e0 + ((0 ^ 1) << 12) + HOST_x13 );            // cset w13, eq
-	cache_addd( 0x1a9f07e0 + ((4 ^ 1) << 12) + temp3 );               // cset temp3, mi (less)
-	cache_addd( ORR_REG_LSL_IMM(HOST_x13, HOST_x13, temp2, 0) );     // C3 = equal or unordered
-	cache_addd( ORR_REG_LSL_IMM(temp3, temp3, temp2, 0) );           // C0 = less or unordered
+	cache_addd( 0x1a9f07e0 + ((0 ^ 1) << 12) + HOST_x17 );            // cset w17, eq
+	cache_addd( 0x1a9f07e0 + ((11 ^ 1) << 12) + temp3 );              // cset temp3, lt (less or unordered)
+	cache_addd( ORR_REG_LSL_IMM(HOST_x17, HOST_x17, temp2, 0) );     // C3 = equal or unordered
 	cache_addd( LDRH_IMM(HOST_w16, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
-	cache_addd( BFI(HOST_w16, temp3, 8, 1) );
-	cache_addd( BFI(HOST_w16, HOST_zr, 9, 1) );
+	cache_addd( BFI(HOST_w16, temp3, 8, 2) );                          // C0 and a zero C1
 	cache_addd( BFI(HOST_w16, temp2, 10, 1) );
-	cache_addd( BFI(HOST_w16, HOST_x13, 14, 1) );
+	cache_addd( BFI(HOST_w16, HOST_x17, 14, 1) );
 	cache_addd( STRH_IMM(HOST_w16, fpu_base, gen_fpu_offset(&fpu.sw.reg)) );
 }
 
@@ -1765,7 +1767,7 @@ static void gen_fpu_to_int(HostReg dst,uint32_t d,bool dword,int rc) {
 static void gen_fpu_to_raw(FpuMemType type,HostReg dst,uint32_t d,bool high=false) {
 	if (type==FPU_MEM_F32) {
 		cache_addd( 0x1e624000 + fpu_d0 + (d << 5) );        // fcvt s0, d
-		cache_addd( 0x1e260000 + dst + (fpu_d0 << 5) );      // fmov dst, s0
+		if (dst!=HOST_zr) cache_addd( 0x1e260000 + dst + (fpu_d0 << 5) ); // fmov dst, s16
 		return;
 	}
 	cache_addd( 0x9e660000 + dst + (d << 5) );               // fmov xdst, d

@@ -53,13 +53,14 @@ enum RegionKind : uint8_t {
 
 enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR, RA_BELOW };	// below: a < b unsigned, 0 or 1
 enum RegionShift : uint8_t { RS_SHL, RS_SHR, RS_SAR };
+enum RegionMemory : uint8_t { RM_PLAIN, RM_SIGNED, RM_SINGLE };
 // x87 steps: an operand in, a value out to store, a pop after the stores, a
 // register form, the status word out, the stack written back to memory
 enum RegionX87 : uint8_t { RX_IN, RX_OUT, RX_POP, RX_REG, RX_STSW, RX_FLUSH };
 
 struct RegionNode {
 	RegionKind kind;
-	uint8_t op;			// RegionAlu, RegionShift, or for RK_EXT and RK_LOAD true when signed
+	uint8_t op;			// RegionAlu, RegionShift, RegionMemory, RegionX87, or signed for RK_EXT
 	uint8_t size;		// bytes
 	uint8_t g;			// guest register or segment
 	uint8_t scale;
@@ -163,18 +164,19 @@ static int16_t region_alu(RegionAlu alu,int16_t a,int16_t b) {
 	return n;
 }
 
-static int16_t region_load(int16_t addr,Bitu size,bool sign=false) {
+static int16_t region_load(int16_t addr,Bitu size,RegionMemory type=RM_PLAIN) {
 	region.accesses++;
 	const int16_t n=region_add(RK_LOAD,addr);
 	region.node[n].size=(uint8_t)size;
-	region.node[n].op=sign;
+	region.node[n].op=type;
 	return n;
 }
 
-static void region_store(int16_t addr,int16_t v,Bitu size) {
+static void region_store(int16_t addr,int16_t v,Bitu size,RegionMemory type=RM_PLAIN) {
 	region.accesses++;
 	const int16_t n=region_add(RK_STORE,addr,v);
 	region.node[n].size=(uint8_t)size;
+	region.node[n].op=type;
 }
 
 static int16_t region_segbase(Bitu seg) {
@@ -320,7 +322,7 @@ static RegionRm region_rm(Bitu size=4,bool sign=false) {
 		rm.value=region_guest(decode.modrm.rm);
 	} else {
 		rm.addr=region_ea();
-		rm.value=region_load(rm.addr,size,sign);
+		rm.value=region_load(rm.addr,size,sign ? RM_SIGNED : RM_PLAIN);
 	}
 	return rm;
 }
@@ -446,15 +448,18 @@ static void region_x87(void) {
 		else region_x87_step(RX_REG,REGION_NONE,REGION_NONE,decode.modrm.rm);
 		return;
 	}
-	const Bitu size=dyn_fpu_mem_size(dyn_fpu_mem_type(esc));
+	const FpuMemType type=dyn_fpu_mem_type(esc);
+	const Bitu size=dyn_fpu_mem_size(type);
+	// A single goes straight between memory and the adjacent x87 step.
+	const RegionMemory transfer=type==FPU_MEM_F32 ? RM_SINGLE : RM_PLAIN;
 	const int16_t addr=region_ea();
 	const auto high=[&]() { return region_alu(RA_ADD,addr,region_const(4)); };
 	if (dyn_fpu_mem_reads(esc,reg)) {
-		const int16_t lo=region_load(addr,size==8 ? 4 : size);
+		const int16_t lo=region_load(addr,size==8 ? 4 : size,transfer);
 		region_x87_step(RX_IN,lo,size==8 ? region_load(high(),4) : REGION_NONE);
 		return;
 	}
-	region_store(addr,region_x87_step(RX_OUT),size==8 ? 4 : size);
+	region_store(addr,region_x87_step(RX_OUT),size==8 ? 4 : size,transfer);
 	if (size==8) region_store(high(),region_x87_step(RX_OUT,REGION_NONE,REGION_NONE,1),4);
 	if (reg==3) region_x87_step(RX_POP);
 }
@@ -622,7 +627,7 @@ static void region_lift(void) {
 			const Bitu size=(o&1) ? 2 : 1;
 			const bool sign=o>=0x0fbe;
 			int16_t v;
-			if (decode.modrm.mod<3) v=region_load(region_ea(),size,sign);
+			if (decode.modrm.mod<3) v=region_load(region_ea(),size,sign ? RM_SIGNED : RM_PLAIN);
 			else {
 				const Bitu rm=decode.modrm.rm;
 				v=region_add(RK_EXT,region_guest(size==1 ? rm&3 : rm));

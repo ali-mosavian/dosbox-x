@@ -45,9 +45,11 @@ static bool region_has_effect(RegionKind k) {
 	       k==RK_LOAD;	// a load may fault
 }
 
-// Whether node n, which has an effect, has a value too.
+// Whether an effect also produces a general register value. Single
+// precision transfers use s16 between adjacent nodes instead.
 static bool region_effect_has_value(const RegionNode &n) {
-	return n.kind==RK_LOAD || (n.kind==RK_X87 && (n.op==RX_OUT || n.op==RX_STSW));
+	if (n.kind==RK_LOAD) return n.op!=RM_SINGLE;
+	return n.kind==RK_X87 && (n.op==RX_STSW || (n.op==RX_OUT && dyn_fpu_mem_type(n.g)!=FPU_MEM_F32));
 }
 
 static void* region_var(Bitu g) {
@@ -238,8 +240,8 @@ static uint32_t region_alu_code(uint8_t alu,HostReg d,HostReg a,HostReg b,Bitu s
 	}
 }
 
-// x13 and x9 are scratch for x87 and calls. Between them they can keep
-// one read and one write mapping.
+// x87 arithmetic preserves these mappings. A stack writeback uses both
+// registers as scratch, and a memory helper may change either mapping.
 static const HostReg region_entry[2]={HOST_x13,HOST_x9};
 
 // Specialize one segment per region. Its base is checked before any guest
@@ -291,11 +293,13 @@ static bool region_absolute(const RegionNode &addr) {
 	return addr.kind==RK_LEA && addr.a==REGION_NONE && addr.b==REGION_NONE;
 }
 
-static void region_tlb_entry(const RegionNode &access,HostReg entry) {
+static void region_tlb_entry(const RegionNode &access,HostReg entry,bool range=false) {
 	const RegionNode &addr=region.node[access.a];
 	const bool write=access.kind==RK_STORE;
 	if (!region_absolute(addr) || (addr.imm & (access.size-1))) {
-		gen_tlb_entry(write,region_alloc.home[access.a],access.size,entry);
+		// The range check covers every byte, including unaligned accesses
+		// within a single direct RAM page.
+		gen_tlb_entry(write,region_alloc.home[access.a],range ? 1 : access.size,entry);
 		return;
 	}
 	constexpr uint32_t write_offset=offsetof(PagingBlock,tlb.write)-offsetof(PagingBlock,tlb.read);
@@ -349,16 +353,37 @@ struct RegionMappings {
 	}
 };
 
+// Fold a small positive displacement into the signed offsets of the
+// accesses. Guard from the unadjusted base, so a group beyond the end of
+// its page still runs through the individual checked accesses.
+static void region_fold_range_base(RegionMappings &m,bool write) {
+	auto &r=m.range[write];
+	const int16_t base=region.node[r.first].a;
+	auto &addr=region.node[base];
+	if (!addr.imm || addr.imm>255 || region_absolute(addr)) return;
+	const int16_t bias=(int16_t)addr.imm;
+	if (bias+r.low<0 || bias+r.high>255) return;
+	const RegionKind kind=write ? RK_STORE : RK_LOAD;
+	// CSE may have shared the address with other operations.
+	for (Bitu i=base+1;i<region.nodes;i++) {
+		const auto &n=region.node[i];
+		if (n.b==base || n.c==base || (n.a==base && (n.kind!=kind || !m.reuse[i]))) return;
+	}
+	addr.imm=0;
+	r.low=0;
+	r.high+=bias;
+	for (Bitu i=r.first;i<region.nodes;i++)
+		if (region.node[i].kind==kind && m.reuse[i]) m.offset[i]+=bias;
+}
+
 // Limit the number of candidates independently of region length. Rewrite
-// addresses before liveness so unused LEAs disappear and the first guest
-// address stays available to every slow path.
+// addresses before liveness so unused LEAs disappear.
 static void region_plan_ranges(RegionMappings &m) {
 	if (region.self || region.accesses<2) return;
 	RegionRange candidates[2][8];
 	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
 		const RegionNode &n=region.node[i];
-		if (n.kind==RK_X87 && n.op!=RX_FLUSH) return;
-		if (n.kind==RK_X87) break;
+		if (n.kind==RK_X87 && n.op==RX_FLUSH) break;
 		if ((n.kind!=RK_LOAD && n.kind!=RK_STORE) || region.node[n.a].kind!=RK_LEA) continue;
 		for (auto &r:candidates[n.kind==RK_STORE]) {
 			int32_t delta=0;
@@ -373,7 +398,8 @@ static void region_plan_ranges(RegionMappings &m) {
 	for (unsigned j=0;j<2;j++) {
 		for (const auto &r:candidates[j]) {
 			if (r.low==r.high || r.count<=m.range[j].count) continue;
-			if (r.count<(region.node[r.first].size==1 ? 4 : 3) && !r.within_page()) continue;
+			// A word or dword pair already saves two alignment checks.
+			if (region.node[r.first].size==1 && r.count<4 && !r.within_page()) continue;
 			m.range[j]=r;
 		}
 		const auto &r=m.range[j];
@@ -382,13 +408,14 @@ static void region_plan_ranges(RegionMappings &m) {
 		for (Bitu i=r.first;i<region.nodes;i++) {
 			RegionNode &n=region.node[i];
 			int32_t delta;
-			if (n.kind==RK_X87) break;
+			if (n.kind==RK_X87 && n.op==RX_FLUSH) break;
 			if (n.kind!=(j ? RK_STORE : RK_LOAD) || !r.match(n,delta)) continue;
 			if (delta<r.low || delta>r.high) continue;
 			m.reuse[i]=true;
 			m.offset[i]=(int16_t)delta;
 			n.a=region.node[r.first].a;
 		}
+		region_fold_range_base(m,j!=0);
 	}
 }
 
@@ -434,12 +461,12 @@ static void region_loop_prefix(RegionMappings &m) {
 }
 
 // A loop mapping owns its register throughout the body. Elsewhere reuse
-// the previous access of the same kind until x87 takes the scratch registers.
+// the previous access of the same kind until an x87 stack writeback.
 static void region_plan_mappings(RegionMappings &m) {
 	int16_t prev[2]={REGION_NONE,REGION_NONE};
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
-		if (n.kind==RK_X87) prev[0]=prev[1]=REGION_NONE;
+		if (n.kind==RK_X87 && n.op==RX_FLUSH) prev[0]=prev[1]=REGION_NONE;
 		if (n.kind!=RK_LOAD && n.kind!=RK_STORE) continue;
 		const bool write=n.kind==RK_STORE;
 		if (m.range[write].first!=REGION_NONE) continue;
@@ -463,18 +490,18 @@ struct RegionStub {
 	uint32_t imm;				// the store's value when value is HOST_zr
 	int16_t offset;
 	uint8_t size;
-	bool store, sign;
+	bool store, sign, single;
 	uint8_t invalidate;
 };
 
 // Bytes of a slow path that saves regs around its call.
-static Bitu region_stub_size(uint32_t regs,uint8_t invalidate) {
-	Bitu n=17+(invalidate&1)+(invalidate>>1);
+static Bitu region_stub_size(uint32_t regs,uint8_t invalidate,bool single) {
+	Bitu n=17+(invalidate&1)+(invalidate>>1)+single;
 	for (;regs;regs&=regs-1) n+=2;
 	return n*4;
 }
 
-static const Bitu REGION_STUB_MAX=(19+2*sizeof(region_pool)/sizeof(region_pool[0]))*4;
+static const Bitu REGION_STUB_MAX=(20+2*sizeof(region_pool)/sizeof(region_pool[0]))*4;
 static const Bitu REGION_X87_MAX=64*4;	// bytes an x87 step emits at most, a write-back included
 
 static struct {
@@ -497,15 +524,21 @@ static Bitu region_size_bound(void) {
 	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
 }
 
+static bool region_x87_compares(const RegionNode &n) {
+	return n.kind==RK_X87 && (n.op==RX_IN || n.op==RX_REG) &&
+	       !(n.g&1) && (n.scale==2 || n.scale==3);
+}
+
 // x87 steps call the emitters of dyn_fpu_stack.h, which use only scratch
 // registers outside region_pool.
-static void region_x87_emit(const RegionNode &n,HostReg d) {
+static void region_x87_emit(Bitu i,HostReg d) {
+	const RegionNode &n=region.node[i];
 	switch (n.op) {
 		case RX_IN: {
 			HostReg src=region_alloc.home[n.a];
 			if (n.b!=REGION_NONE) {
-				gen_fpu_raw64(HOST_x13,src,region_alloc.home[n.b]);
-				src=HOST_x13;
+				gen_fpu_raw64(temp3,src,region_alloc.home[n.b]);
+				src=temp3;
 			}
 			dyn_fpu_stack_in(n.g,n.scale,src);
 			break;
@@ -513,7 +546,13 @@ static void region_x87_emit(const RegionNode &n,HostReg d) {
 		case RX_OUT: dyn_fpu_stack_out(n.g,d,n.imm!=0); break;
 		case RX_POP: dyn_fpu_popst(); break;
 		case RX_REG: dyn_fpu_stack_reg(n.g,n.scale,n.imm); break;
-		case RX_STSW: gen_fpu_status(d,decode.fpu_stack.top,decode.fpu_stack.mem_top); break;
+		case RX_STSW: {
+			// FCOM and FCOMP leave the updated status in w16. A stack
+			// pop only changes the compile-time TOP until writeback.
+			const bool compared=i && region_x87_compares(region.node[i-1]);
+			gen_fpu_status(d,decode.fpu_stack.top,decode.fpu_stack.mem_top,compared);
+			break;
+		}
 		default: dyn_fpu_stack_flush(); break;
 	}
 }
@@ -549,11 +588,12 @@ static void region_emit_stub(const RegionStub &s) {
 	gen_fill_branch(s.branch);
 	region_protect(s.saved,true);
 	DYN_CALLS_PURE;
-	if (s.store) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
+	if (s.store && !s.single) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
 	if (s.offset) region_add_imm(FC_OP1,s.addr,(uint32_t)s.offset);
 	else gen_mov_regs(FC_OP1,s.addr);
 	if (s.store) {
-		if (s.value==HOST_zr) gen_mov_dword_to_reg_imm(FC_OP2,s.imm);
+		if (s.single) cache_addd( 0x1e260000 + FC_OP2 + (fpu_d0 << 5) ); // fmov w1, s16
+		else if (s.value==HOST_zr) gen_mov_dword_to_reg_imm(FC_OP2,s.imm);
 		else gen_mov_regs(FC_OP2,HOST_x9);
 	}
 	switch (s.size*2+s.store) {
@@ -568,7 +608,10 @@ static void region_emit_stub(const RegionStub &s) {
 	save_info_dynrec[i].cycles=s.insn.cycles;
 	save_info_dynrec[i].eip_change=dyn_eip_change(s.insn.op_start);
 	save_info_dynrec[i].fpu=s.fpu;
-	if (!s.store) {
+	if (!s.store && s.single) {
+		gen_mov_word_to_reg(temp3,&core_dynrec.readdata,true);
+		cache_addd( 0x1e270000 + fpu_d0 + (temp3 << 5) ); // fmov s16, w12
+	} else if (!s.store) {
 		gen_mov_word_to_reg(s.value,&core_dynrec.readdata,true);
 		region_extend(s.value,s.value,s.size,s.sign);
 	}
@@ -709,7 +752,7 @@ static void region_range_access(const RegionStub &s,HostReg entry,HostReg value,
 	if (first) cache_addd( 0x8b204000 + entry + (entry << 5) + (s.addr << 16) ); // add entry, entry, addr, uxtw
 	const uint32_t width=s.size==1 ? 0 : s.size==2 ? 1 : 2;
 	const uint32_t op=s.store ? 0 : s.sign && s.size<4 ? 3 : 1;
-	cache_addd( 0x38000000u + (width << 30) + (op << 22) +
+	cache_addd( (s.single ? 0x3c000000u : 0x38000000u) + (width << 30) + (op << 22) +
 	            (((uint32_t)s.offset & 511) << 12) + (entry << 5) + value ); // ldur/stur
 }
 
@@ -852,17 +895,18 @@ static void region_emit(void) {
 			s.addr=addr;
 			s.size=n.size;
 			s.store=n.kind==RK_STORE;
-			s.sign=n.op!=0;
+			s.sign=n.op==RM_SIGNED;
+			s.single=n.op==RM_SINGLE;
 			s.value=s.store ? (region_is_const(n.b) ? HOST_zr : region_alloc.home[n.b]) : d;
 			s.imm=s.store && region_is_const(n.b) ? region.node[n.b].imm : 0;
 			s.invalidate=mappings.invalidate;
-			region_tail.reserved+=region_stub_size(s.saved,s.invalidate)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
+			region_tail.reserved+=region_stub_size(s.saved,s.invalidate,s.single)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
 			const HostReg entry=mappings.entry(i,s.store);
 			const auto &range=mappings.range[s.store];
 			const bool grouped=range.first!=REGION_NONE && mappings.reuse[i];
 			const bool first=range.first==(int16_t)i;
 			s.offset=mappings.offset[i];
-			if (!mappings.reuse[i] || first) region_tlb_entry(n,entry);
+			if (!mappings.reuse[i] || first) region_tlb_entry(n,entry,first);
 			if (first && !range.within_page()) {
 				// Unsigned underflow also rejects a range starting on the previous page.
 				cache_addd( UBFM(temp1,addr,0,11) );
@@ -907,7 +951,11 @@ static void region_emit(void) {
 				region_loop_entry=entry;
 				region_loop_body=cache.pos;
 			}
-			if (grouped) {
+			if (s.single) {
+				if (grouped) region_range_access(s,entry,fpu_d0,first);
+				else cache_addd( (s.store ? 0xbc204800 : 0xbc604800) + fpu_d0 +
+				                 (entry << 5) + (addr << 16) ); // str/ldr s16, [entry, addr, uxtw]
+			} else if (grouped) {
 				region_range_access(s,entry,s.store ? region_reg(n.b,temp3) : d,first);
 			} else if (!s.store) region_load_code(d,addr,n.size,s.sign,entry);
 			else {
@@ -932,7 +980,7 @@ static void region_emit(void) {
 			break;
 		}
 		case RK_X87:
-			region_x87_emit(n,d);
+			region_x87_emit(i,d);
 			break;
 		case RK_GUARD: {
 			const HostReg ss_base=n.b==REGION_NONE ? HOST_zr : region_alloc.home[n.b];
