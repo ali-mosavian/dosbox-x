@@ -1429,7 +1429,8 @@ TEST_F(PagedDynrecTest, IndexedLoopPublishedCompareFlagsOnEveryRamHit)
     uint32_t words[192] = {};
     const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 192);
     ASSERT_GT(count, 0u);
-    EXPECT_LE(TakenLoopWords(words, count), 27u);
+    // Both indexed accesses stay on their respective pages.
+    EXPECT_LE(TakenLoopWords(words, count), 23u);
 }
 
 TEST_F(PagedDynrecTest, IndexedFaultDistinguishesEntryFlagsFromPreviousComparison)
@@ -1476,8 +1477,11 @@ TEST_F(PagedDynrecTest, IndexedLoopPublishesComparisonAtInterruptAndFallthrough)
     EXPECT_EQ(mem_readd(reg_edx), 11u);
     RunFrom(Handler);
     EXPECT_EQ(reg_ecx & FMASK_TEST, FLAG_CF | FLAG_SF | FLAG_AF | FLAG_PF);
+    Map(0x70000, 0x81000);
+    PAGING_ClearTLB();
+    phys_writed(0x81008, 32);
     RunFrom(Code);
-    EXPECT_EQ(mem_readd(reg_edx), 12u);
+    EXPECT_EQ(mem_readd(reg_edx), 42u);
     EXPECT_EQ(reg_ecx & FMASK_TEST, FLAG_ZF | FLAG_PF);
 }
 
@@ -1496,7 +1500,7 @@ TEST_F(PagedDynrecTest, AdjacentIndexedStoresRepeatedAddressAndPageChecks)
     uint32_t words[192] = {};
     const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 192);
     ASSERT_GT(count, 0u);
-    EXPECT_LE(TakenLoopWords(words, count), 25u);
+    EXPECT_LE(TakenLoopWords(words, count), 20u);
 }
 
 TEST_F(PagedDynrecTest, IndexedStoresFaultInOrderOnTheNextIteration)
@@ -2920,6 +2924,98 @@ TEST_F(PagedDynrecTest, LoopReloadsReadAndWriteMappingsAfterCycleExit)
     EXPECT_EQ(phys_readd(0x50000), 3u);
     EXPECT_EQ(phys_readd(0x60000), 10u);
     EXPECT_NE(phys_readd(PageTable + 0x50 * 4) & 0x40, 0u); // dirty
+}
+
+TEST_F(PagedDynrecTest, IndexedStoreNeedsWriteMappingEvenOnWarmReadPage)
+{
+    Write(Code, IndexedLoop);
+    reg_ebx = 0x60000;
+    reg_esi = 0x50000;
+    reg_edi = reg_esi + 12;
+    reg_edx = 0x50080;
+    mem_writed(reg_ebx, 10);
+    Map(0x50000, 0x80000);
+    PAGING_ClearTLB();
+    for (unsigned i = 0; i < 3; ++i) phys_writed(0x80000 + 4*i, i);
+    ASSERT_EQ(mem_readd(reg_esi), 0u);
+    ASSERT_EQ(phys_readd(PageTable + 0x50 * 4) & 0x40, 0u);
+    RunFrom(Code);
+    EXPECT_EQ(phys_readd(0x80080), 12u);
+    EXPECT_NE(phys_readd(PageTable + 0x50 * 4) & 0x40, 0u);
+}
+
+TEST_F(PagedDynrecTest, IndexedCopyChecksBothEndsOfEachRangeAcrossRemappedPages)
+{
+    Write(Code, {
+        0x8b, 0x06,          // mov eax,[esi]
+        0x8b, 0x4e, 0xfc,    // mov ecx,[esi-4]
+        0x89, 0x0f,          // mov [edi],ecx
+        0x89, 0x47, 4,       // mov [edi+4],eax
+        0x83, 0xc6, 8,       // add esi,8
+        0x83, 0xc7, 8,       // add edi,8
+        0x39, 0xd7,          // cmp edi,edx
+        0x75, 0xec,          // jne Code
+        0xeb, 0xfe,
+    });
+    Map(0x51000, 0x80000);
+    Map(0x61000, 0x90000);
+    PAGING_ClearTLB();
+    for (unsigned skew = 0; skew < 8; ++skew) {
+        const PhysPt src = 0x50fec + skew, dst = 0x60ff0 - skew;
+        for (unsigned i = 0; i < 10; ++i) {
+            mem_writed(src + 4*i, 0x87654320 + i);
+            mem_writed(dst + 4*i, 0);
+        }
+        reg_esi = src + 4;
+        reg_edi = dst;
+        reg_edx = dst + 40;
+        RunFrom(Code);
+        ASSERT_EQ(reg_eip, Code + 20);
+        for (unsigned i = 0; i < 10; ++i)
+            EXPECT_EQ(mem_readd(dst + 4*i), 0x87654320u + i) << skew << " " << i;
+    }
+}
+
+TEST_F(PagedDynrecTest, InterveningHandlerInvalidatesPreviousIterationsWriteMapping)
+{
+    struct Remap : PageHandler {
+        void writeb(PhysPt, uint8_t) override { PAGING_LinkPage(0x60, 0x80); }
+    } handler;
+    Write(Code, {
+        0x8b, 0x06,          // mov eax,[esi]
+        0x8b, 0x4e, 4,       // mov ecx,[esi+4]
+        0x88, 0x03,          // mov [ebx],al
+        0x89, 0x07,          // mov [edi],eax
+        0x89, 0x4f, 4,       // mov [edi+4],ecx
+        0x83, 0xc3, 1,       // add ebx,1
+        0x83, 0xc6, 8,       // add esi,8
+        0x83, 0xc7, 8,       // add edi,8
+        0x39, 0xd7,          // cmp edi,edx
+        0x75, 0xe7,          // jne Code
+        0xeb, 0xfe,
+    });
+    reg_esi = 0x50000;
+    reg_edi = 0x60000;
+    reg_edx = 0x60010;
+    reg_ebx = 0x70fff;
+    mem_writeb(reg_ebx, 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        mem_writed(reg_esi + 4*i, 11 + i);
+        mem_writed(reg_edi + 4*i, 0);
+        phys_writed(0x80000 + 4*i, 0);
+    }
+    auto *old = MEM_GetPageHandler(0x71);
+    MEM_SetPageHandler(0x71, 1, &handler);
+    PAGING_LinkPage(0x71, 0x71);
+    RunFrom(Code);
+    MEM_SetPageHandler(0x71, 1, old);
+    PAGING_ClearTLB();
+    ASSERT_EQ(reg_eip, Code + 25);
+    EXPECT_EQ(phys_readd(0x60000), 11u);
+    EXPECT_EQ(phys_readd(0x60004), 12u);
+    EXPECT_EQ(phys_readd(0x60008), 0u);
+    EXPECT_EQ(phys_readd(0x80008), 13u);
+    EXPECT_EQ(phys_readd(0x8000c), 14u);
 }
 
 TEST_F(PagedDynrecTest, RepeatedReadFollowsRemapByInterveningWriteHandler)

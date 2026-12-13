@@ -245,11 +245,11 @@ static const HostReg mmx_base=HOST_x14, mmx_exponent=HOST_x15;
 // Zero on block entry. A positive budget marks a direct backedge.
 static const HostReg loop_cmp_pending=HOST_x15;
 
-static bool region_allocate(void) {
+static bool region_allocate(uint32_t pages=0) {
 	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
 	region_coalesce();
-	const uint32_t reserved=region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) :
-	                        region.loop_cmp_end ? 1u<<loop_cmp_pending : 0;
+	const uint32_t reserved=pages | (region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) :
+	                               region.loop_cmp_end ? 1u<<loop_cmp_pending : 0);
 	uint32_t used=reserved;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -572,6 +572,48 @@ static void region_plan_mappings(RegionMappings &m) {
 	}
 }
 
+// Each stream retains its own TLB offset and the last guest address at
+// which the entire access fits. Read and write permissions stay separate.
+struct RegionPage {
+	HostReg offset,limit;
+};
+static constexpr RegionPage region_pages[]={{HOST_x8,HOST_x7},{HOST_x6,HOST_x5}};
+static constexpr unsigned region_page_count=sizeof(region_pages)/sizeof(region_pages[0]);
+
+struct RegionStreams {
+	int16_t access[region_page_count];
+	unsigned count=0;
+
+	int slot(int16_t i) const {
+		for (unsigned j=0;j<count;j++) if (access[j]==i) return (int)j;
+		return REGION_NONE;
+	}
+
+	uint32_t registers() const {
+		uint32_t regs=0;
+		for (unsigned j=0;j<count;j++)
+			regs|=(1u<<region_pages[j].offset)|(1u<<region_pages[j].limit);
+		return regs;
+	}
+};
+
+static void region_plan_streams(RegionStreams &streams,const RegionMappings &m) {
+	if (m.first==REGION_NONE && m.repeat==REGION_NONE) return;
+	// Inline flag helpers clobber the caller-saved register pool.
+	for (Bitu i=0;i<region.nodes;i++)
+		if (region.node[i].kind==RK_FLAGS && region.node[i].op) return;
+	for (int16_t i=0;i<(int16_t)region.nodes && streams.count<region_page_count;i++) {
+		const auto &n=region.node[i];
+		if (n.kind!=RK_LOAD && n.kind!=RK_STORE) continue;
+		const bool write=n.kind==RK_STORE;
+		if (region_absolute(region.node[n.a])) continue;
+		// A byte lookup is already three instructions. Leave mappings
+		// shared by other accesses to their existing owner.
+		if (m.range[write].first!=i && (n.size==1 || m.entry(i,write)!=tlb_entry)) continue;
+		streams.access[streams.count++]=i;
+	}
+}
+
 // The block tail is emitted after the region's allocation has gone away.
 struct RegionFlagStores {
 	uint32_t type,imm;
@@ -600,15 +642,20 @@ struct RegionStub {
 	bool store, sign, single, loop_cmp;
 	uint8_t mmx_reg;
 	uint8_t invalidate;
+	int8_t stream;
+	uint8_t streams;
+	uint16_t last,span;
 	RegionFlagStores flags;
 };
 
 static const Bitu REGION_FLAG_WORDS=10; // a partial update saves the two memory arguments around its call
+static const Bitu REGION_REFILL_WORDS=10;
 
 // Bytes of a slow path that saves regs around its call.
 static Bitu region_stub_size(const RegionStub &s) {
 	Bitu n=17+(s.invalidate&1)+(s.invalidate>>1)+s.single+(s.size==8 ? 5 : 0);
 	if (s.flags.type) n+=REGION_FLAG_WORDS;
+	n+=s.streams+(s.stream==REGION_NONE ? 0 : REGION_REFILL_WORDS);
 	for (uint32_t regs=s.saved;regs;regs&=regs-1) n+=2;
 	return n*4;
 }
@@ -637,7 +684,8 @@ static Bitu region_size_bound(void) {
 	// by their consumers. Count both as one word to keep the bound cheap.
 	const Bitu body=region.inputs*4+(region.nodes-region.inputs)*40;
 	const Bitu flags=region.mmx ? 0 : region.accesses*REGION_FLAG_WORDS*4;
-	return guard+mmx+body+flags+region.x87*REGION_X87_MAX+region_tail.reserved+
+	const Bitu pages=region.accesses>=2 ? region_page_count*(1+REGION_REFILL_WORDS+region.accesses)*4 : 0;
+	return guard+mmx+body+flags+pages+region.x87*REGION_X87_MAX+region_tail.reserved+
 	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
 }
 
@@ -756,8 +804,35 @@ static void region_emit_partial(HostReg result,uint32_t type) {
 	gen_call_function_raw(region_partial_flags);
 }
 
+static void region_forget_pages(unsigned count) {
+	for (unsigned j=0;j<count;j++)
+		cache_addd( 0x92800000 + region_pages[j].limit ); // movn xLimit,#0
+}
+
+// Unsigned 64-bit subtraction rejects addresses on either side of the
+// interval. The invalid limit (~0ull) cannot match any 32-bit address.
+static void region_page_compare(const RegionStub &s) {
+	const auto limit=region_pages[s.stream].limit;
+	cache_addd( 0xcb204000 + temp1 + (limit << 5) + (s.addr << 16) ); // sub x10,limit,addr,uxtw
+	cache_addd( CMP_IMM(temp1,4096-s.span,0) | 0x80000000 ); // cmp x10,#max_distance
+}
+
+static void region_refill_page(const RegionStub &s) {
+	const auto page=region_pages[s.stream];
+	gen_tlb_entry(s.store,s.addr,1,page.offset);
+	const auto missing=(DRC_PTR_SIZE_IM)cache.pos;
+	cache_addd( CBZ64_FWD(page.offset,0) );
+	cache_addd( 0x12144c00 + page.limit + (s.addr << 5) ); // and wLimit,addr,#0xfffff000
+	cache_addd( ADD_IMM(page.limit,page.limit,4096-s.last,0) );
+	region_page_compare(s);
+	const auto hit=(const uint8_t *)s.branch+4;
+	cache_addd( 0x54000000 + (((uint32_t)(hit-cache.pos)&0x1ffffc)<<3) + ARM_LS );
+	gen_fill_branch(missing);
+}
+
 static void region_emit_stub(const RegionStub &s) {
 	if (s.branch) gen_fill_branch(s.branch);
+	if (s.stream!=REGION_NONE) region_refill_page(s);
 	if (s.loop_cmp) {
 		const auto first=gen_create_branch_on_zero(loop_cmp_pending,true);
 		cache_addd( SUB_REG_LSL_IMM(temp2,s.flags.a,s.flags.b,0) );
@@ -815,6 +890,7 @@ static void region_emit_stub(const RegionStub &s) {
 	// Any later miss this iteration sees the flags already in memory.
 	if (s.loop_cmp) cache_addd( MOVZ(loop_cmp_pending,0,0) );
 	// A handler may change either mapping. Never restore a host pointer.
+	region_forget_pages(s.streams);
 	for (unsigned j=0;j<2;j++)
 		if (s.invalidate & (1u<<j)) cache_addd( MOVZ(region_entry[j],0,0) );
 	if (s.resume) gen_branch_to(s.resume);
@@ -963,7 +1039,10 @@ static const RegionNode *region_poll_branch(const RegionMappings &m) {
 }
 
 static void region_range_access(const RegionStub &s,HostReg entry,HostReg value,bool first) {
-	if (first) cache_addd( 0x8b204000 + entry + (entry << 5) + (s.addr << 16) ); // add entry, entry, addr, uxtw
+	if (first) {
+		const HostReg base=s.stream==REGION_NONE ? entry : region_pages[s.stream].offset;
+		cache_addd( 0x8b204000 + entry + (base << 5) + (s.addr << 16) ); // add entry,base,addr,uxtw
+	}
 	const uint32_t width=s.size==1 ? 0 : s.size==2 ? 1 : s.size==4 ? 2 : 3;
 	const uint32_t op=s.store ? 0 : s.sign && s.size<4 ? 3 : 1;
 	cache_addd( (s.single ? 0x3c000000u : 0x38000000u) + (width << 30) + (op << 22) +
@@ -995,7 +1074,11 @@ static void region_emit(void) {
 	region_loop_body=nullptr;
 	region_loop_prefix(mappings);
 	if (mappings.first==REGION_NONE && mappings.repeat==REGION_NONE) region.loop_cmp_end=0;
-	if (!region_allocate()) {
+	region_plan_mappings(mappings);
+	RegionStreams streams;
+	region_plan_streams(streams,mappings);
+	if (streams.count && !region_allocate(streams.registers())) streams.count=0;
+	if (!streams.count && !region_allocate()) {
 		segment=REGION_NONE;
 		region.loop_cmp_end=0;
 		mappings=RegionMappings();
@@ -1003,8 +1086,8 @@ static void region_emit(void) {
 		region_cse(false);
 		region_liveness();
 		if (!region_allocate()) IllegalOptionDynrec("region_allocate");
+		region_plan_mappings(mappings);
 	}
-	region_plan_mappings(mappings);
 	const RegionNode *poll=region_poll_branch(mappings);
 	RegionStub *previous_range=nullptr;
 	const RegionNode *sub=nullptr;
@@ -1016,6 +1099,7 @@ static void region_emit(void) {
 #endif
 	if (segment!=REGION_NONE) region_guard_segment(segment,mappings.repeat!=REGION_NONE);
 	if (region.loop_cmp_end) cache_addd( MOVZ(loop_cmp_pending,0,0) );
+	region_forget_pages(streams.count);
 	if (region.mmx) region_mmx_enter();
 #ifdef DRC_REGION_PROFILE
 	profile->words[RK_GUARD]+=(uint32_t)(cache.pos-guard_start)/4;
@@ -1137,14 +1221,21 @@ static void region_emit(void) {
 				const auto b=pinned_guest_reg[region.node[region.flags.b].g];
 				s.flags={t_CMPd,0,a,b,temp2,REGION_NO_REG,false};
 			}
+			s.streams=(uint8_t)streams.count;
+			s.stream=(int8_t)streams.slot((int16_t)i);
 			region_tail.reserved+=region_stub_size(s)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
-			const HostReg entry=mappings.entry(i,s.store);
+			HostReg entry=mappings.entry(i,s.store);
 			const auto &range=mappings.range[s.store];
 			const bool grouped=range.first!=REGION_NONE && mappings.reuse[i];
 			const bool first=range.first==(int16_t)i;
 			s.offset=mappings.offset[i];
-			if (!mappings.reuse[i] || first) region_tlb_entry(n,entry,first);
-			if (first && !range.within_page()) {
+			if (s.stream!=REGION_NONE) {
+				s.last=n.size+(first ? range.high : 0);
+				s.span=s.last-(first ? range.low : 0);
+				if (!first) entry=region_pages[s.stream].offset;
+				region_page_compare(s);
+			} else if (!mappings.reuse[i] || first) region_tlb_entry(n,entry,first);
+			if (s.stream==REGION_NONE && first && !range.within_page()) {
 				// Unsigned underflow also rejects a range starting on the previous page.
 				cache_addd( UBFM(temp1,addr,0,11) );
 				if (range.low) cache_addd( SUB_IMM(temp1,temp1,-range.low,0) );
@@ -1153,7 +1244,10 @@ static void region_emit(void) {
 			}
 			// Adjacent MOVQs in one range either all hit RAM or all use
 			// checked accesses. Chain their stubs in guest order on a miss.
-			if (previous_range && grouped && previous_range->store==s.store && previous_range->resume==cache.pos) {
+			if (s.stream!=REGION_NONE) {
+				s.branch=(DRC_PTR_SIZE_IM)cache.pos;
+				cache_addd( 0x54000000 + ARM_HI );
+			} else if (previous_range && grouped && previous_range->store==s.store && previous_range->resume==cache.pos) {
 				previous_range->resume=nullptr;
 				s.branch=0;
 			} else {
