@@ -52,8 +52,7 @@
 // push and pop through the TLB inline, see gen_stack_op
 #define DRC_USE_INLINE_STACK
 
-// link blocks by patching a direct branch that checks the cycles left, see
-// gen_jmp_patchable; blocks then check none on entry
+// link blocks by patching a direct branch, see gen_jmp_patchable
 #define DRC_USE_PATCHED_LINKS
 
 // find the target of indirect branches in generated code, see gen_block_lookup
@@ -261,10 +260,6 @@ static const HostReg pinned_guest_reg[8] = {
 #define SUB_IMM(dst, src, imm, simm) (0x51000000 + (dst) + ((src) << 5) + ((imm) << 10) + ((simm)?0x00400000:0) )
 // sub dst, src1, src2, lsl #imm
 #define SUB_REG_LSL_IMM(dst, src1, src2, imm) (0x4b000000 + (dst) + ((src1) << 5) + ((src2) << 16) + ((imm) << 10) )
-// subs dst, src, #imm		@	0 <= imm <= 4095
-#define SUBS_IMM(dst, src, imm) (0x71000000 + (dst) + ((src) << 5) + ((imm) << 10) )
-// subs dst, src1, src2
-#define SUBS_REG(dst, src1, src2) (0x6b000000 + (dst) + ((src1) << 5) + ((src2) << 16) )
 // cmp src, #(imm lsl simm)		@	0 <= imm <= 4095	&	simm = 0/12
 #define CMP_IMM(src, imm, simm) (0x7100001f + ((src) << 5) + ((imm) << 10) + ((simm)?0x00400000:0) )
 // nop
@@ -347,8 +342,6 @@ static const HostReg pinned_guest_reg[8] = {
 // branch
 // bgt pc+imm		@	0 <= imm < 1M	&	imm mod 4 = 0
 #define BGT_FWD(imm) (0x5400000c + ((imm) << 3) )
-// ble pc+imm		@	0 <= imm < 1M	&	imm mod 4 = 0
-#define BLE_FWD(imm) (0x5400000d + ((imm) << 3) )
 // b pc+imm		@	0 <= imm < 128M	&	imm mod 4 = 0
 #define B_FWD(imm) (0x14000000 + ((imm) >> 2) )
 // br reg
@@ -1214,47 +1207,24 @@ static void gen_return_function(void) {
 static void gen_patch_jmp(uint8_t * site, const uint8_t * target);
 static void cache_block_closing(uint8_t* block_start,Bitu block_size);
 
-// Reduces CPU_Cycles by cycles, leaving the flags of the result.
-static void gen_reduce_cycles(uint32_t cycles) {
-	if (!gen_mov_memval_to_reg(temp3, &CPU_Cycles, 4)) IllegalOptionDynrec("gen_reduce_cycles");
-	if (cycles < 4096) cache_addd( SUBS_IMM(temp3, temp3, cycles) );   // subs temp3, temp3, #cycles
-	else {
-		gen_mov_dword_to_reg_imm(temp2, cycles);
-		cache_addd( SUBS_REG(temp3, temp3, temp2) );                    // subs temp3, temp3, temp2
-	}
-	if (!gen_mov_memval_from_reg(temp3, &CPU_Cycles, 4)) IllegalOptionDynrec("gen_reduce_cycles");
-}
-
-// Reduces CPU_Cycles by cycles, then branches to target while cycles are
-// left, else along the branch returned in no_cycles. Returns the address
-// gen_patch_jmp redirects.
-static uint8_t * gen_jmp_patchable(uint32_t cycles, const uint8_t * target, DRC_PTR_SIZE_IM &no_cycles) {
+// Emits a branch to target that gen_patch_jmp can redirect; returns its address.
+static uint8_t * gen_jmp_patchable(const uint8_t * target) {
 	gen_sync_pinned_regs(true);
-	gen_reduce_cycles(cycles);
 	uint8_t * const site = cache.pos;
-	cache_addd( BGT_FWD(0) );                                          // b.gt target, or the b below
-	cache_addd( BLE_FWD(0) );                                          // b.le no_cycles
-	no_cycles = (DRC_PTR_SIZE_IM)cache.pos - 4;
-	cache_addd( B_FWD(0) );                                            // b target
+	cache_addd( 0x14000000 );                                          // b target
 	gen_patch_jmp(site, target);
 	return site;
 }
 
-// Points the b.gt at site straight at target if it reaches, else through the
-// b after it.
 static void gen_patch_jmp(uint8_t * site, const uint8_t * target) {
-	const uint8_t * const xsite = (const uint8_t *)cache_rwtox(site);
-	const intptr_t far = (target - (xsite + 8)) >> 2;
-	*(uint32_t *)(site + 8) = 0x14000000 | (uint32_t)(far & 0x03ffffff);
-	intptr_t offset = (target - xsite) >> 2;
-	if (offset < -(1 << 18) || offset >= (1 << 18)) offset = 2;
-	*(uint32_t *)site = BGT_FWD(0) | (uint32_t)((offset & 0x7ffff) << 5);
-	cache_block_closing((uint8_t *)xsite, 12);
+	const intptr_t offset = (target - (const uint8_t *)cache_rwtox(site)) >> 2;
+	*(uint32_t *)site = 0x14000000 | (uint32_t)(offset & 0x03ffffff);
+	cache_block_closing((uint8_t *)cache_rwtox(site), 4);
 }
 
 // Jumps to the block dyn_block_lookup holds for CS:EIP, if any.
 static void gen_block_lookup(uint32_t source) {
-	const HostReg ip=HOST_r9, slot=temp2, target=temp3, key=HOST_r13, state=HOST_ip0, cycles=HOST_ip1;
+	const HostReg ip=HOST_r9, slot=temp2, target=temp3, key=HOST_r13, state=HOST_ip0;
 	const Bitu count=sizeof(dyn_lookup.hint)/sizeof(dyn_lookup.hint[0]);
 	const Bitu hint=offsetof(DynLookupState,hint)+DynBlockLookupSlot(source)%count*sizeof(void *);
 	gen_sync_pinned_regs(true);
@@ -1265,13 +1235,10 @@ static void gen_block_lookup(uint32_t source) {
 	cache_addd( LDR_IMM(temp1, state, offsetof(DynLookupState,generation)) );
 	cache_addd( LDR64_IMM(slot, state, hint) );
 	cache_addd( 0xaa000000 + ip + (ip << 5) + (temp1 << 16) + (32 << 10) ); // orr ip, ip, temp1, lsl #32
-	if (!gen_mov_memval_to_reg(cycles, &CPU_Cycles, 4)) IllegalOptionDynrec("gen_block_lookup");
-	// blocks check no cycles: enter one only while some are left
 	const auto probe=[&]() {
 		cache_addd( LDP64_IMM(key, target, slot, 0) );
 		cache_addd( 0xeb00001f + (ip << 16) + (key << 5) ); // cmp key, ip
-		cache_addd( 0x7a400804 + (cycles << 5) );           // ccmp cycles, #0, #4, eq: Z where no block
-		cache_addd( BLE_FWD(8) );                           // b.le +8
+		cache_addd( 0x54000001 + (8 << 3) );                // b.ne +8
 		cache_addd( BR(target) );
 	};
 	probe();

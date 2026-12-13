@@ -328,7 +328,6 @@ Bits CPU_Core_Dynrec_Run(void) {
 		}
 
 run_block:
-		if (CPU_Cycles<=0) return CBRET_NONE;	// links check them, blocks may not
 		cache.block.running=nullptr;
 		// now we're ready to run the dynamic code block
 //		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
