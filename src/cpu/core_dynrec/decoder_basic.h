@@ -842,12 +842,8 @@ void CacheBlockDynRec::PatchLink(const Bitu index)
 	const bool linked = edge.to != &link_blocks[index];
 	const auto *const target = linked || !edge.unlinked ? edge.to->cache.xstart : edge.unlinked;
 
-#ifdef DRC_LINK_BUDGET
-	const Bitu offset = linked && page.carries_budget ? edge.to->page.budget_entry : 0;
-#else
-	const Bitu offset = 0;
-#endif
-	gen_patch_jmp(edge.site, target + offset);
+	gen_patch_link(*this, index, target, linked ? edge.to : nullptr);
+
 	if (was_rx)
 		cache_remap_rx();
 #else
@@ -882,7 +878,8 @@ static void dyn_jmp_link(const Bitu index, const uint32_t delta)
 	(void) delta;
 #endif
 #ifdef DRC_USE_PATCHED_LINKS
-	decode.block->link[index].site = gen_jmp_patchable(link_blocks[index].cache.xstart);
+	decode.block->link[index].site =
+	    gen_jmp_patchable(*decode.block, link_blocks[index].cache.xstart);
 	dyn_tail_reserved += DYN_LINK_STUB_MAX;
 #ifdef DRC_LINK_BUDGET
 	if (decode.block->page.carries_budget)

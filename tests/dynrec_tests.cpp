@@ -1500,15 +1500,8 @@ static void RunLinkedLoop(const int cycles, const PhysPt start = Code)
     CPU_Core_Dynrec_Run();
 }
 
-TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAndEipAtBothBlockBoundaries)
+static void ExpectLinkedLoopBudget(const unsigned max_words)
 {
-    Write(Code, LinkedLoop);
-    RunLinkedLoop(60);
-    ASSERT_EQ(reg_eip, Code);
-    ASSERT_EQ(reg_eax, 10u);
-    ASSERT_EQ(reg_ebx, 20u);
-    ASSERT_EQ(CPU_Cycles, 0);
-
     // Follow JE untaken, JNE taken and both direct links with cycles left.
     Bitu sizes[2] = {};
     const uint32_t *const blocks[] = {
@@ -1546,23 +1539,98 @@ TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAndEipAtBothBlockBoundaries)
     }
 
     // Each direct link skips the successor's ordinary entry instructions.
-    EXPECT_LE(total - skipped, 21u);
+    EXPECT_LE(total - skipped, max_words);
+}
+
+TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAndEipAtBothBlockBoundaries)
+{
+    Write(Code, LinkedLoop);
+    RunLinkedLoop(60);
+    ASSERT_EQ(reg_eip, Code);
+    ASSERT_EQ(reg_eax, 10u);
+    ASSERT_EQ(reg_ebx, 20u);
+    ASSERT_EQ(CPU_Cycles, 0);
+
+    ExpectLinkedLoopBudget(21);
+}
+
+TEST_F(PagedDynrecTest, LinkedUpdatesSpilledTheSameRegisterAtBothBranches)
+{
+    Write(Code, LinkedLoop);
+    Write(Code + 7, {0x83, 0xc0, 2, 0x39, 0xc8}); // add eax,2; cmp eax,ecx
+    RunLinkedLoop(60);
+    ASSERT_EQ(reg_eip, Code);
+    ASSERT_EQ(reg_eax, 30u);
+    ASSERT_EQ(CPU_Cycles, 0);
+
+    // Both successors update EAX. Neither link needs the intermediate store.
+    ExpectLinkedLoopBudget(19);
+}
+
+struct LinkedReadObserver : PageHandler {
+    uint32_t ip = 0;
+    uint32_t eax = 0;
+    uint32_t ecx = 0;
+    unsigned reads = 0;
+
+    uint32_t readd(PhysPt) override
+    {
+        ip = reg_eip;
+        eax = reg_eax;
+        ecx = reg_ecx;
+        ++reads;
+        return 7;
+    }
+};
+
+TEST_F(PagedDynrecTest, LinkedLoadHandlerSawStaleDestinationBeforeOverwrite)
+{
+    // EAX and ECX share a store pair. Only EAX is written by the successor.
+    Write(Code, {
+        0x83, 0xc1, 2,    // add ecx,2
+        0x83, 0xc0, 1,    // add eax,1
+        0x39, 0xd0,       // cmp eax,edx
+        0x74, 7,          // je exit
+        0x8b, 0x46, 4,    // mov eax,[esi+4]
+        0x39, 0xd0,       // cmp eax,edx
+        0x75, 0xef,       // jne Code
+        0xeb, 0xfe,
+    });
+    reg_esi = 0x50000;
+    mem_writed(reg_esi + 4, 1);
+    RunLinkedLoop(70);
+    ASSERT_EQ(reg_eax, 1u);
+
+    LinkedReadObserver handler;
+    auto *const old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    reg_esi = 0x70000;
+    RunLinkedLoop(14);
+    EXPECT_EQ(handler.reads, 2u);
+    EXPECT_EQ(handler.eax, 8u);
+    EXPECT_EQ(handler.ecx, 4u);
+    EXPECT_EQ(reg_eax, 7u);
+    EXPECT_EQ(reg_eip, Code);
+    EXPECT_EQ(CPU_Cycles, 0);
+
+    // Replacing the destination must restore the incoming EAX store.
+    mem_writeb(Code + 11, 0x5e); // mov ebx,[esi+4]
+    RunLinkedLoop(70);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+
+    EXPECT_EQ(handler.eax, 10u);
+    EXPECT_EQ(handler.ecx, 20u);
+    EXPECT_EQ(reg_eax, 10u);
+    EXPECT_EQ(reg_ebx, 7u);
+    EXPECT_EQ(reg_eip, Code);
+    EXPECT_EQ(CPU_Cycles, 0);
 }
 
 TEST_F(PagedDynrecTest, LinkedHandlerSeesBlockIpAndResumesAtTheCorrectBranch)
 {
-    struct Observe : PageHandler {
-        uint32_t ip = 0, eax = 0;
-        unsigned reads = 0;
-        uint32_t readd(PhysPt) override
-        {
-            ip = reg_eip;
-            eax = reg_eax;
-            ++reads;
-            return 7;
-        }
-    } handler;
-
+    LinkedReadObserver handler;
     Write(Code, LinkedLoop);
     Write(Code + 7, {0x8b, 0x5e, 4}); // mov ebx,[esi+4]
     reg_esi = 0x50000;

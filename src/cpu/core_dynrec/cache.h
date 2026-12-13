@@ -63,11 +63,13 @@ public:
 		CacheBlockDynRec * to;		// this block can transfer control to the to-block
 		CacheBlockDynRec * next;
 		CacheBlockDynRec * from;	// the from-block can transfer control to this block
-		uint8_t * site;			// jump to patch with the to-block's code, or nullptr
+		uint8_t * site;			// last word reserved for the link, or nullptr
 		uint8_t * unlinked;		// where site jumps while not linked
 	} link[2];	// maximum two links (conditional jumps)
 	CacheBlockDynRec * crossblock;
-	Bitu lookup_slot;	// dyn_block_lookup slot plus one, or 0
+	uint16_t lookup_slot;     // dyn_block_lookup slot plus one, or 0
+	uint8_t link_registers;   // Pinned guest registers published by both exits.
+	uint8_t link_store_bytes; // Full writeback space before each branch.
 };
 
 static struct {
@@ -106,6 +108,7 @@ struct DynBlockLookup {
 	uint8_t *xstart;
 };
 static const Bitu DYN_LOOKUP_BITS = 12;
+static_assert((1u << DYN_LOOKUP_BITS) <= UINT16_MAX, "lookup_slot must hold the slot plus one");
 static DynBlockLookup dyn_block_lookup[1 << DYN_LOOKUP_BITS];
 static CacheBlockDynRec *dyn_block_lookup_block[1 << DYN_LOOKUP_BITS];
 static uint8_t *dyn_block_lookup_miss = nullptr;

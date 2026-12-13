@@ -247,6 +247,8 @@ static CacheBlockDynRec *CreateCacheBlock(CodePageHandlerDynRec *const codepage,
 	dyn_fpu_stack_unchecked();
 #ifdef DRC_LINK_BUDGET
 	decode.block->page.carries_budget = false;
+	decode.block->link_registers = 0;
+	decode.block->link_store_bytes = 0;
 	gen_mov_word_to_reg(DRC_LINK_BUDGET, &CPU_Cycles, true);
 	dyn_add_save_info(cycle_check, gen_create_branch_long_leqzero(DRC_LINK_BUDGET));
 #else

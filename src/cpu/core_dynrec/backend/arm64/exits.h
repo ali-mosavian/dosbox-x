@@ -59,7 +59,10 @@ struct RegionStub {
 static const Bitu REGION_FLAG_WORDS =
     10; // a partial update saves the two memory arguments around its call
 static const Bitu REGION_REFILL_WORDS = 10;
-static const Bitu REGION_LINK_IP_WORDS = 2; // publish before the helper and reload after BLR
+
+// Publish EIP and reload it after BLR. At most four store pairs publish
+// the eight pinned registers inherited from the preceding block.
+static constexpr Bitu REGION_LINK_STATE_WORDS = 2 + 4;
 
 // Bytes of a slow path that saves regs around its call.
 static Bitu region_stub_size(const RegionStub &stub)
@@ -71,7 +74,7 @@ static Bitu region_stub_size(const RegionStub &stub)
 	if (stub.budget != REGION_NO_REG)
 		words += 2;
 	if (decode.block->page.carries_budget)
-		words += REGION_LINK_IP_WORDS;
+		words += REGION_LINK_STATE_WORDS;
 	words += stub.streams + (stub.stream == REGION_NONE ? 0 : REGION_REFILL_WORDS);
 	for (uint32_t regs = stub.saved; regs; regs &= regs - 1)
 		words += 2;
@@ -121,7 +124,7 @@ static Bitu region_size_bound(void)
 	const Bitu pages = region.accesses >= 2
 	                       ? region_page_count * (1 + REGION_REFILL_WORDS + region.accesses) * 4
 	                       : 0;
-	const Bitu link = region_at_block_entry() ? REGION_LINK_IP_WORDS * 4 : 0;
+	const Bitu link = region_at_block_entry() ? REGION_LINK_STATE_WORDS * 4 : 0;
 	return guard + mmx + body + flags + pages + region.x87 * REGION_X87_MAX + region_tail.reserved +
 	       region.accesses * (REGION_STUB_MAX + link + DYN_SAVE_INFO_MAX + writeback);
 }
@@ -268,10 +271,14 @@ static void region_restore_fault_flags(const RegionStub &stub)
 // starting budget. A returning device handler can change that budget.
 static void region_call_memory_helper(const RegionStub &stub)
 {
-	if (decode.block->page.carries_budget)
+	if (decode.block->page.carries_budget) {
 		gen_publish_link_state();
-	else if (stub.budget != REGION_NO_REG)
+		// A load can fault or call a device before it overwrites its destination.
+		gen_sync_pinned_regs(true);
+	} else if (stub.budget != REGION_NO_REG) {
 		gen_mov_word_from_reg(stub.budget, &CPU_Cycles, true);
+	}
+
 	region_protect(stub.saved, true);
 	DYN_CALLS_PURE;
 	if (stub.store && !stub.single && stub.size != 8)

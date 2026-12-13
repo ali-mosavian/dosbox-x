@@ -411,10 +411,9 @@ static void gen_mov_dword_to_reg_imm(HostReg dest_reg,uint32_t imm) {
 	}
 }
 
-// Pinned registers written since the block began; cpu_regs holds the others,
-// as every exit from a block stores the ones written in it. Of those, the ones
-// not stored since on every path to the code being generated are unsaved.
-// Code off the block's main path (gen_pinned_out_of_line) only knows dirty.
+// A linked entry can inherit unpublished values for registers this block
+// writes. The pinned registers remain authoritative until a helper or exit.
+// Out-of-line exits use the full dirty set, even after an unconditional save.
 static uint8_t gen_pinned_dirty = 0xff;
 static uint8_t gen_pinned_unsaved = 0xff;
 static bool gen_pinned_out_of_line = false;
@@ -875,21 +874,42 @@ static INLINE void gen_lea(HostReg dest_reg,Bitu scale,Bits imm) {
 	gen_add_imm(dest_reg, imm);
 }
 
-// Moves the pinned guest registers to (store) or from cpu_regs; a store moves
-// only those cpu_regs may lack unless all.
-static void gen_sync_pinned_regs(bool store, bool all = false) {
-	const uint8_t mask = !store || all ? 0xff : gen_pinned_out_of_line ? gen_pinned_dirty : gen_pinned_unsaved;
-	const auto needed = [mask](Bitu i) { return (mask & (1u << i)) && pinned_guest_reg[i] != HOST_zr; };
-	for (Bitu i = 0; i < 8; i++) {
-		if (!needed(i)) continue;
-		if (i+1 < 8 && needed(i+1)) {
-			// STP/LDP Wt,Wt2,[cpu_regs,#4*i]
-			cache_addd( (store ? 0x29000000 : 0x29400000) + (i << 15) +
-			            (pinned_guest_reg[i+1] << 10) + (FC_REGS_ADDR << 5) + pinned_guest_reg[i] );
-			i++;
-		} else if (store) cache_addd( STR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) );
-		else cache_addd( LDR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) );
+// Link patching and initial emission must use the same pairing rules.
+static uint8_t *gen_transfer_pinned(uint8_t *pos, const bool store, const uint8_t mask)
+{
+	if (!mask)
+		return pos;
+
+	const auto needed = [mask](const Bitu index) {
+		return (mask & (1u << index)) && pinned_guest_reg[index] != HOST_zr;
+	};
+
+	for (Bitu i = 0; i < 8; ++i) {
+		if (!needed(i))
+			continue;
+
+		const HostReg reg = pinned_guest_reg[i];
+		const Bitu offset = i * sizeof(uint32_t);
+		if (i + 1 < 8 && needed(i + 1)) {
+			// STP/LDP Wt, Wt2, [cpu_regs, #offset]
+			const uint32_t opcode = store ? 0x29000000 : 0x29400000;
+			cache_addd(opcode + (i << 15) + (pinned_guest_reg[i + 1] << 10) +
+			           (FC_REGS_ADDR << 5) + reg, pos);
+			++i;
+		} else if (store) {
+			cache_addd(STR_IMM(reg, FC_REGS_ADDR, offset), pos);
+		} else {
+			cache_addd(LDR_IMM(reg, FC_REGS_ADDR, offset), pos);
+		}
+		pos += sizeof(uint32_t);
 	}
+	return pos;
+}
+
+static void gen_sync_pinned_regs(const bool store, const bool all = false)
+{
+	const uint8_t dirty = gen_pinned_out_of_line ? gen_pinned_dirty : gen_pinned_unsaved;
+	cache.pos = gen_transfer_pinned(cache.pos, store, !store || all ? 0xff : dirty);
 }
 
 // What a call to C needs of the pinned guest registers, see DynCallSync.
@@ -1208,7 +1228,6 @@ static void gen_return_function(void) {
 	cache_addd( RET );                                                  // ret
 }
 
-static void gen_patch_jmp(uint8_t * site, const uint8_t * target);
 static void cache_block_closing(uint8_t* block_start,Bitu block_size);
 
 static void gen_publish_link_state()
@@ -1234,19 +1253,55 @@ static void gen_budget_entry(CacheBlockDynRec *const block, const uint8_t *const
 	gen_branch_to(body);
 }
 
-// Emits a branch to target that gen_patch_jmp can redirect; returns its address.
-static uint8_t * gen_jmp_patchable(const uint8_t * target) {
-	gen_sync_pinned_regs(true);
-	uint8_t * const site = cache.pos;
-	cache_addd( 0x14000000 );                                          // b target
-	gen_patch_jmp(site, target);
-	return site;
+static void gen_patch_jmp(uint8_t *const site, const uint8_t *const target,
+                          uint8_t *const first_store = nullptr)
+{
+	const intptr_t offset = (target - static_cast<const uint8_t *>(cache_rwtox(site))) >> 2;
+	cache_addd(0x14000000 | static_cast<uint32_t>(offset & 0x03ffffff), site);
+
+	auto *const start = first_store ? first_store : site;
+	cache_block_closing(static_cast<uint8_t *>(cache_rwtox(start)),
+	                    site - start + sizeof(uint32_t));
 }
 
-static void gen_patch_jmp(uint8_t * site, const uint8_t * target) {
-	const intptr_t offset = (target - (const uint8_t *)cache_rwtox(site)) >> 2;
-	*(uint32_t *)site = 0x14000000 | (uint32_t)(offset & 0x03ffffff);
-	cache_block_closing((uint8_t *)cache_rwtox(site), 4);
+static void gen_patch_link(const CacheBlockDynRec &source, const Bitu index,
+                           const uint8_t *const target, const CacheBlockDynRec *const successor)
+{
+	auto *const site = source.link[index].site;
+	if (!source.page.carries_budget) {
+		gen_patch_jmp(site, target);
+		return;
+	}
+
+	// A compatible successor publishes its own writes on every exit and
+	// before checked accesses. It can inherit those registers already dirty.
+	const Bitu offset = successor ? successor->page.budget_entry : 0;
+	const bool compatible = successor && successor->page.carries_budget;
+	const uint8_t inherited = compatible ? successor->link_registers : 0;
+	const uint8_t stores = source.link_registers & ~inherited;
+
+	// Removing registers cannot increase the number of transfers. Rebuild
+	// from the original mask on unlink, even if a pair became a single store.
+	auto *const start = site - source.link_store_bytes;
+	auto *const branch = gen_transfer_pinned(start, true, stores);
+	assert(branch <= site);
+	gen_patch_jmp(branch, target + offset, start);
+}
+
+static uint8_t *gen_jmp_patchable(CacheBlockDynRec &block, const uint8_t *const target)
+{
+	const auto *const start = cache.pos;
+	gen_sync_pinned_regs(true);
+	if (block.page.carries_budget) {
+		// A whole-region Jcc has the same guest writes on both edges.
+		block.link_registers = gen_pinned_unsaved;
+		block.link_store_bytes = static_cast<uint8_t>(cache.pos - start);
+	}
+
+	auto *const site = cache.pos;
+	cache_addd(0x14000000);
+	gen_patch_jmp(site, target);
+	return site;
 }
 
 // Jumps to the block dyn_block_lookup holds for CS:EIP, if any.
