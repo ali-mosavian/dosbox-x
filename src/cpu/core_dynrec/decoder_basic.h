@@ -537,10 +537,15 @@ static void dyn_skip_ea(void) {
 
 
 
+// The cycles the block takes up to here, at least one.
+static uint32_t dyn_block_cycles(void) {
+	if (!decode.cycles) decode.cycles++;
+	return (uint32_t)decode.cycles;
+}
+
 // adjust CPU_Cycles value
 static void dyn_reduce_cycles(void) {
-	if (!decode.cycles) decode.cycles++;
-	gen_sub_direct_word(&CPU_Cycles,(uint32_t)decode.cycles,true);
+	gen_sub_direct_word(&CPU_Cycles,dyn_block_cycles(),true);
 }
 
 
@@ -848,11 +853,14 @@ static const Bitu DYN_LINK_STUB_MAX=32;
 
 static void dyn_return_via_lookup(void);
 
-// A relative jump within a page follows the source mapping. A different
-// page can be remapped independently, and a 16-bit IP can wrap within a page.
+// Ends the block, reducing the cycles, with a jump along link index, which
+// returns BR_Link1/2 until linked. A relative jump within a page follows the
+// source mapping. A different page can be remapped independently, and a
+// 16-bit IP can wrap within a page.
 static void dyn_jmp_link(Bitu index,uint32_t delta) {
 #ifdef DRC_USE_BLOCK_LOOKUP
 	if (delta && (!cpu.code.big || !decode.big_op || (decode.code_start>>12)!=((uint32_t)(decode.code_start+delta)>>12))) {
+		dyn_reduce_cycles();
 		dyn_return_via_lookup();
 		return;
 	}
@@ -860,9 +868,12 @@ static void dyn_jmp_link(Bitu index,uint32_t delta) {
 	(void)delta;
 #endif
 #ifdef DRC_USE_PATCHED_LINKS
-	decode.block->link[index].site=gen_jmp_patchable(link_blocks[index].cache.xstart);
+	DRC_PTR_SIZE_IM no_cycles;
+	decode.block->link[index].site=gen_jmp_patchable(dyn_block_cycles(),link_blocks[index].cache.xstart,no_cycles);
+	dyn_add_save_info(cycle_check,no_cycles);
 	dyn_tail_reserved+=DYN_LINK_STUB_MAX;
 #else
+	dyn_reduce_cycles();
 	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
 #endif
 }

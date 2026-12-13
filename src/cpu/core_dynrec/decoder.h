@@ -230,11 +230,13 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
 #endif
 
-	// start with the cycles check
 	dyn_fpu_stack_reset();
 	dyn_fpu_stack_unchecked();
+#ifndef DRC_USE_PATCHED_LINKS
+	// start with the cycles check
 	gen_mov_word_to_reg(FC_RETOP,&CPU_Cycles,true);
 	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(FC_RETOP));
+#endif
 
 	decode.cycles=0;
 	decode.fpu_cr0_checked=false;
@@ -783,7 +785,6 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	RetireDeadFlags();
 	dyn_fpu_stack_flush();
 	dyn_set_eip_end();
-	dyn_reduce_cycles();
 	dyn_jmp_link(0,(uint32_t)(decode.code-decode.code_start));
 	dyn_closeblock();
     goto finish_block;

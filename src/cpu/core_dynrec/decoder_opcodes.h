@@ -1404,7 +1404,6 @@ static void dyn_sahf(void) {
 
 static void dyn_exit_link(int32_t eip_change) {
 	gen_add_direct_word(&reg_eip,(decode.code-decode.code_start)+eip_change,decode.big_op);
-	dyn_reduce_cycles();
 	dyn_jmp_link(0,(uint32_t)(decode.code-decode.code_start)+eip_change);
 	dyn_closeblock();
 }
@@ -1415,7 +1414,6 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	DRC_PTR_SIZE_IM data;
 	const bool fused=region_branch(btype,data,eip_base+eip_add==0);
 	if (!fused) {
-		dyn_reduce_cycles();
 		bool taken_if_zero=false;
 		if (dyn_branchflag_from_result(btype,taken_if_zero)) {
 			data=taken_if_zero ? gen_create_branch_on_zero(FC_RETOP,true)
@@ -1453,7 +1451,6 @@ static void dyn_set_byte_on_condition(BranchTypes btype) {
 */
 
 static void dyn_loop(LoopTypes type) {
-	dyn_reduce_cycles();
 	int8_t eip_add=(int8_t)decode_fetchb();
 	uint32_t eip_base=decode.code-decode.code_start;
 	DRC_PTR_SIZE_IM branch1=0;
@@ -1533,7 +1530,6 @@ static void dyn_call_near_imm(void) {
 		gen_mov_word_from_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
 	}
 
-	dyn_reduce_cycles();
 	dyn_jmp_link(0,(uint32_t)(decode.code-decode.code_start)+imm);
 	dyn_closeblock();
 }

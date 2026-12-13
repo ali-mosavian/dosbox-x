@@ -1752,8 +1752,10 @@ TEST_F(MmxTest, MovqResetsTopBetweenX87OperationsAndEmmsEmptiesTags)
 
 TEST_F(PagedDynrecTest, NarrowBranchesAvoidRedundantFlagAndMemoryTraffic)
 {
-    // Include both links and the entry and cycle checks in each budget.
+    // Include both links and the cycle checks in each budget. Each link
+    // checks the cycles itself, for two words more than one entry check.
     const auto check = [](PhysPt at, std::vector<uint8_t> code, unsigned limit) {
+        limit += 2;
         code.insert(code.end(), {0x9c, 0x5b, 0xeb, 0xfe});
         Write(at, code);
         uint32_t words[96] = {};
@@ -1910,7 +1912,7 @@ TEST_F(PagedDynrecTest, FaultOnlyFlagsStayOffTheRamHitPath)
     uint32_t words[64] = {};
     const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 64);
     ASSERT_GT(count, 0u);
-    EXPECT_LE(count, 33u);
+    EXPECT_LE(count, 35u);  // both links check the cycles
     Write(Handler, {0xeb, 0xfe});
     reg_edi = Missing - 4;
     RunFrom(Code);
@@ -1928,7 +1930,7 @@ TEST_F(PagedDynrecTest, EnablingPagingRestoresFlagsOmittedByUnpagedCode)
     uint32_t words[64] = {};
     const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 64);
     ASSERT_GT(count, 0u);
-    EXPECT_LE(count, 31u);
+    EXPECT_LE(count, 33u);  // both links check the cycles
 
     CPU_SET_CRX(0, cpu.cr0 | CR0_PAGING);
     use_dynamic_core_with_paging = true;
@@ -3402,6 +3404,69 @@ TEST_F(PagedDynrecTest, LongRegionDoesNotEndBlock)
     code.insert(code.end(), {0xeb, 0xfe});
     Write(Code, code);
     EXPECT_EQ(CPU_Core_Dynrec_TranslateAt(Code), code.size());
+}
+
+/* Blocks check no cycles on entry: the links, the lookup and loop backedges
+   that enter them do. A block of n ops entered with c cycles left runs
+   ceil(c/n) times, however it is entered. */
+TEST_F(PagedDynrecTest, BlocksRunWhileCyclesAreLeft)
+{
+    const std::vector<uint8_t> push_code = {0x68, uint8_t(Code), uint8_t(Code >> 8), uint8_t(Code >> 16), 0x00};
+    struct Loop {
+        std::vector<uint8_t> code;
+        Bits ops;
+    } loops[] = {
+        {{0x41, 0xeb, 0xfd}, 2},                                       // inc ecx; jmp Code
+        {{0x41, push_code[0], push_code[1], push_code[2], push_code[3], push_code[4], 0xc3}, 3},  // inc ecx; push Code; ret
+        {{0x8b, 0x15, 0x00, 0x00, 0x05, 0x00, 0x01, 0xd1, 0x39, 0xd8, 0x75, 0xf4}, 4},  // mov edx,[0x50000]; add ecx,edx; cmp eax,ebx; jne Code
+    };
+    mem_writed(0x50000, 1);
+    reg_eax = 0;
+    reg_ebx = 1;
+    for (const Loop &loop : loops) {
+        CPU_Core_Dynrec_Cache_Reset();
+        Write(Code, loop.code);
+        for (Bits cycles = 1; cycles <= 10; cycles++) {
+            reg_eip = Code;
+            reg_ecx = 0;
+            reg_esp = Stack;
+            CPU_Cycles = cycles;
+            CPU_Core_Dynrec_Run();
+            EXPECT_EQ(Bits(reg_ecx), (cycles + loop.ops - 1) / loop.ops) << loop.ops << " ops, " << cycles << " cycles";
+        }
+    }
+}
+
+/* A link reaches a block on its page translated more than 1 MiB of code
+   later, through a branch of its own. */
+TEST_F(PagedDynrecTest, LinkReachesFarBlock)
+{
+    const PhysPt far = Code + 0x800, fill = 0x60000;
+    Write(Code, {0x41, 0xe9, 0, 0, 0, 0});  // inc ecx; jmp far
+    mem_writed(Code + 2, far - (Code + 6));
+    Write(far, {0x42, 0xeb, 0xfe});          // inc edx; jmp $
+    CPU_Core_Dynrec_Cache_Reset();
+    CPU_Core_Dynrec_TranslateAt(Code);
+    std::vector<uint8_t> block;
+    for (unsigned k = 0; k < 31; k++) {  // add eax,[0x50000+4k+4096k]: a page check each
+        const uint32_t at = 0x50000 + 4 * k + 4096 * k;
+        block.insert(block.end(), {0x03, 0x05, uint8_t(at), uint8_t(at >> 8), uint8_t(at >> 16), 0x00});
+    }
+    block.insert(block.end(), {0xeb, 0xfe});
+    for (PhysPt at = fill; at < fill + 600 * 256; at += 256) {
+        Write(at, block);
+        CPU_Core_Dynrec_TranslateAt(at);
+    }
+    CPU_Core_Dynrec_TranslateAt(far);
+    reg_ecx = reg_edx = 0;
+    for (int run = 1; run <= 2; run++) {  // the first links
+        reg_eip = Code;
+        CPU_Cycles = 4;
+        CPU_Core_Dynrec_Run();
+        EXPECT_EQ(reg_ecx, uint32_t(run));
+        EXPECT_EQ(reg_edx, uint32_t(run));
+        EXPECT_EQ(reg_eip, far + 1);
+    }
 }
 
 /* In 32-bit code x87 ops are lifted into regions with the integer ops around

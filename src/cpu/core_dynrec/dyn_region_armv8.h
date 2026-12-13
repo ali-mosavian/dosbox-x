@@ -1000,17 +1000,23 @@ static void region_emit_flags(const RegionFlagStores &s) {
 static const uint8_t *region_loop_body;
 static HostReg region_loop_entry;
 
-// dyn_reduce_cycles left the new cycle count in temp3. On exhaustion
-// or after a handler use the ordinary link and all block entry checks.
+// Runs the loop body again while cycles are left; once none are, leaves
+// the block with them charged. After a handler call cleared the mapping it
+// takes the ordinary link.
 static void region_loop_backedge(void) {
 	if (region_loop_body) {
 #ifdef DRC_REGION_PROFILE
-		region_profile_start().words[RK_BRANCH]=3+(region.loop_cmp_end!=0);
+		region_profile_start().words[RK_BRANCH]=5+(region.loop_cmp_end!=0);
 #endif
+		const DRC_PTR_SIZE_IM unmapped=(DRC_PTR_SIZE_IM)cache.pos;
+		cache_addd( CBZ64_FWD(region_loop_entry,0) );
+		gen_reduce_cycles(dyn_block_cycles());
 		if (region.loop_cmp_end) gen_mov_regs(loop_cmp_pending,temp3);
-		cache_addd( CBZ64_FWD(region_loop_entry,12) );
-		cache_addd( CMP_IMM(temp3,0,0) );
 		cache_addd( BGT_FWD((uint32_t)(region_loop_body-cache.pos)&0x1ffffc) );
+		if (region.exit_flags) region_emit_flags(region_flag_stores(region.node[region.exit_flags]));
+		cache_addd( BLE_FWD(0) );	// the flag stores keep the flags
+		dyn_add_save_info(cycle_check,(DRC_PTR_SIZE_IM)cache.pos-4);
+		gen_fill_branch(unmapped);
 	}
 	if (region.exit_flags) {
 #ifdef DRC_REGION_PROFILE
@@ -1347,7 +1353,6 @@ static void region_emit(void) {
 		case RK_BRANCH: {
 			if (n.b==REGION_NONE && (n.imm==ARM_EQ || n.imm==ARM_NE)) {
 				const HostReg result=region_alloc.home[n.a];
-				dyn_reduce_cycles();
 				region.branch_site=(DRC_PTR_SIZE_IM)cache.pos;
 				cache_addd( n.imm==ARM_EQ ? CBZ_FWD(result,0) : CBNZ_FWD(result,0) );
 				break;
@@ -1360,7 +1365,6 @@ static void region_emit(void) {
 					cache_addd( 0x3100001f + (a << 5) + (((uint32_t)-imm) << 10) );	// cmn a, #-imm
 				else cache_addd( 0x6b00001f + (region_reg(n.b,temp3) << 16) + (a << 5) );	// cmp a, b
 			}
-			dyn_reduce_cycles();	// leaves the host flags
 			region.branch_site=(DRC_PTR_SIZE_IM)cache.pos;
 			cache_addd( 0x54000000 + n.imm );	// b.cond, which gen_fill_branch points at its target
 			break;
