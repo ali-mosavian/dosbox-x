@@ -2754,6 +2754,56 @@ TEST_F(PagedDynrecTest, FaultAfterRegisterReusePreservesPartialAndShiftFlags)
     }
 }
 
+TEST_F(PagedDynrecTest, IndexedStoreKeptTheOldIndexOnlyForFaultFlags)
+{
+    const auto translate = [](const PhysPt at, const uint8_t opcode, const uint8_t modrm,
+                              const uint32_t immediate) {
+        Write(at, {
+            opcode, modrm,
+            uint8_t(immediate), uint8_t(immediate >> 8),
+            uint8_t(immediate >> 16), uint8_t(immediate >> 24),
+            0x89, 0x14, 0x86, // mov [esi+eax*4],edx
+            0x31, 0xc9,       // xor ecx,ecx
+            0x9c, 0x5b,       // pushfd; pop ebx
+            0xeb, 0xfe,
+        });
+        return CPU_Core_Dynrec_RegionBytesAt(at);
+    };
+
+    Write(Handler, {0xeb, 0xfe});
+    const struct {
+        bool subtract;
+        uint32_t input, immediate, result, flags;
+    } cases[] = {
+        {false, 0x7fffffff, 1, 0x80000000, FLAG_OF | FLAG_SF | FLAG_AF | FLAG_PF},
+        {true, 0x80000000, 1, 0x7fffffff, FLAG_OF | FLAG_AF | FLAG_PF},
+        {false, 0xedcba988, 0x12345678, 0, FLAG_CF | FLAG_AF | FLAG_ZF | FLAG_PF},
+        {true, 0x12345678, 0x12345678, 0, FLAG_ZF | FLAG_PF},
+        {false, 0, 0, 0, FLAG_ZF | FLAG_PF},
+    };
+    PhysPt at = Code;
+    for (const auto &test : cases) {
+        // The hit path should cost no more than LEA, which leaves flags untouched.
+        const uint32_t delta = test.subtract ? -test.immediate : test.immediate;
+        const auto lea = translate(at + 32, 0x8d, 0x80, delta);
+        const auto arithmetic = translate(at, 0x81, test.subtract ? 0xe8 : 0xc0, test.immediate);
+        ASSERT_GT(lea, 0u);
+        ASSERT_GT(arithmetic, 0u);
+        EXPECT_LE(arithmetic, lea);
+
+        reg_esp = Stack;
+        reg_eax = test.input;
+        reg_esi = Missing - test.result * 4;
+        RunFrom(at);
+        ASSERT_EQ(reg_eip, Handler);
+        EXPECT_EQ(paging.cr2, Missing);
+        EXPECT_EQ(mem_readd(reg_esp + 4), at + 6);
+        EXPECT_EQ(reg_eax, test.result);
+        EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, test.flags);
+        at += 64;
+    }
+}
+
 TEST_F(PagedDynrecTest, FaultingStoreKeepsOverflowAfterSourceRegisterReuse)
 {
     Write(Handler, {0xeb, 0xfe});

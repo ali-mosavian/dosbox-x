@@ -129,7 +129,24 @@ static Bitu region_size_bound(void)
 	       region.accesses * (REGION_STUB_MAX + link + DYN_SAVE_INFO_MAX + writeback);
 }
 
-static void region_emit_flags(const RegionFlagStores &flags_record)
+static void region_prepare_flag_operands(RegionFlagStores &record)
+{
+	// A zero immediate already uses WZR. Load any other constant once
+	// for both the inverse operation and the lazy flags record.
+	if (record.imm) {
+		gen_mov_dword_to_reg_imm(temp3, record.imm);
+		record.b = temp3;
+	}
+
+	// A fault-only ADD or SUB can omit its original left operand.
+	if (record.a == REGION_NO_REG && (record.type == t_ADDd || record.type == t_SUBd)) {
+		const RegionAlu inverse = record.type == t_ADDd ? RA_SUB : RA_ADD;
+		record.a = temp2;
+		cache_addd(region_alu_code(inverse, record.a, record.c, record.b));
+	}
+}
+
+static void region_emit_flags(RegionFlagStores flags_record)
 {
 	uint32_t var1, var2, res, type;
 	if (!gen_flags_field_offset(&lflags.var1, 4, var1) ||
@@ -137,6 +154,8 @@ static void region_emit_flags(const RegionFlagStores &flags_record)
 	    !gen_flags_field_offset(&lflags.res, 4, res) ||
 	    !gen_flags_field_offset(&lflags.type, 8, type))
 		IllegalOptionDynrec("region_emit");
+
+	region_prepare_flag_operands(flags_record);
 	if (flags_record.a != REGION_NO_REG)
 		cache_addd(gen_flags_store(flags_record.a, var1, 4));
 	if (flags_record.type == t_ADCd || flags_record.type == t_SBBd) {
@@ -153,9 +172,7 @@ static void region_emit_flags(const RegionFlagStores &flags_record)
 		cache_addd(BFI(temp1, flags_record.b, 0, 1));
 		cache_addd(STR_IMM(temp1, FC_REGS_ADDR, flags));
 	} else if (flags_record.a != REGION_NO_REG) {
-		if (flags_record.imm)
-			gen_mov_dword_to_reg_imm(temp3, flags_record.imm);
-		cache_addd(gen_flags_store(flags_record.imm ? temp3 : flags_record.b, var2, 4));
+		cache_addd(gen_flags_store(flags_record.b, var2, 4));
 	}
 	if (flags_record.c != REGION_NO_REG)
 		cache_addd(gen_flags_store(flags_record.c, res, 4));
@@ -254,13 +271,6 @@ static void region_restore_fault_flags(const RegionStub &stub)
 		cache_addd(SUB_REG_LSL_IMM(temp2, stub.flags.a, stub.flags.b, 0));
 		region_emit_flags(stub.flags);
 		gen_fill_branch(first);
-	} else if ((stub.flags.type == t_ADDd || stub.flags.type == t_SUBd) &&
-	           stub.flags.a == REGION_NO_REG) {
-		auto flags = stub.flags;
-		flags.a = temp2;
-		cache_addd(
-		    region_alu_code(flags.type == t_ADDd ? RA_SUB : RA_ADD, flags.a, flags.c, flags.b));
-		region_emit_flags(flags);
 	} else if (stub.flags.partial)
 		gen_mov_regs(temp2, stub.flags.c);
 	else if (stub.flags.type)

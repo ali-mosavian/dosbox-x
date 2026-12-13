@@ -35,7 +35,7 @@ static inline void region_attach_fault_flags(DynRegion &ir, const int16_t first,
 
 	// On a miss, undo a wrapping add or subtract to recover the original register.
 	const bool reversible = record.imm == t_ADDd || record.imm == t_SUBd;
-	if (reversible && ir.node[record.a].kind == RK_GUEST && !ir.is_const(record.b))
+	if (reversible && ir.node[record.a].kind == RK_GUEST)
 		record.a = REGION_NONE;
 
 	inputs.kind = RK_NOP;
