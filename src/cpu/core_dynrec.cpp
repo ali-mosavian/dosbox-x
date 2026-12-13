@@ -488,6 +488,14 @@ Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
 	return decode.code-lin;
 }
 
+#if C_DEBUG && defined(DRC_REGION_IR)
+Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin) {
+	region_bytes=0;
+	CPU_Core_Dynrec_TranslateAt(lin);
+	return region_bytes;
+}
+#endif
+
 void CPU_Core_Dynrec_PagingChanged(void) {
 	DynBlockLookupNewGeneration();
 }

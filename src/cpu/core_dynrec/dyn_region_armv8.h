@@ -110,6 +110,9 @@ static void region_cse(bool values) {
 		map[i]=(int16_t)i;
 		const auto remap=[&](int16_t &x) { if (x!=REGION_NONE) x=map[x]; };
 		remap(n.a); remap(n.b); remap(n.c);
+		// The segment was selected before any exchange of base and index.
+		if (n.kind==RK_LEA && !n.scale && n.b!=REGION_NONE && n.a>n.b)
+			std::swap(n.a,n.b);
 		if (n.kind==RK_SEGBASE) {
 			if (seg[n.g]!=REGION_NONE) map[i]=seg[n.g];
 			else seg[n.g]=(int16_t)i;
@@ -239,6 +242,73 @@ static uint32_t region_alu_code(uint8_t alu,HostReg d,HostReg a,HostReg b,Bitu s
 // one read and one write mapping.
 static const HostReg region_entry[2]={HOST_x13,HOST_x9};
 
+// Specialize one segment per region. Its base is checked before any guest
+// effects. Only the linear address is constant, never the TLB contents.
+static int16_t region_fold_segment(void) {
+	if (!decode.entry_assumed || !region.accesses) return REGION_NONE;
+	unsigned uses[REGION_STACK_MASK]={};
+	unsigned best=0;
+	int16_t seg=REGION_NONE;
+	for (Bitu i=0;i<region.nodes;i++) {
+		const RegionNode &n=region.node[i];
+		if ((n.kind!=RK_LOAD && n.kind!=RK_STORE) || n.size==1) continue;
+		const RegionNode &addr=region.node[n.a];
+		if (addr.kind!=RK_LEA || addr.b!=REGION_NONE || addr.a==REGION_NONE) continue;
+		const RegionNode &base=region.node[addr.a];
+		if (base.kind!=RK_SEGBASE || base.g>=REGION_STACK_MASK) continue;
+		if ((Segs.phys[base.g]+addr.imm) & (n.size-1)) continue;
+		if (++uses[base.g]>best) {
+			best=uses[base.g];
+			seg=base.g;
+		}
+	}
+	if (seg==REGION_NONE) return seg;
+	for (Bitu i=0;i<region.nodes;i++) {
+		RegionNode &n=region.node[i];
+		if (n.kind!=RK_LEA || n.b!=REGION_NONE || n.a==REGION_NONE) continue;
+		const RegionNode &base=region.node[n.a];
+		if (base.kind!=RK_SEGBASE || base.g!=seg) continue;
+		n.imm+=Segs.phys[seg];
+		n.a=REGION_NONE;
+	}
+	return seg;
+}
+
+static void region_guard_segment(int16_t seg) {
+	gen_mov_word_to_reg(temp2,region_var(seg),true);
+	const uint32_t base=Segs.phys[seg];
+	if (base && !(base & (base-1))) {
+		unsigned shift=0;
+		while ((1u<<shift)!=base) ++shift;
+		cache_addd( 0x52000000 + (((32-shift)&31) << 16) + (temp2 << 5) + temp2 ); // eor wTmp, wTmp, #base
+	} else if (base) region_add_imm(temp2,temp2,-base);
+	const Bitu e=dyn_add_save_info(retranslate,gen_create_branch_long_nonzero(temp2,true));
+	save_info_dynrec[e].cycles=region.insn[0].cycles-1;
+	save_info_dynrec[e].eip_change=dyn_eip_change(region.insn[0].op_start);
+}
+
+static bool region_absolute(const RegionNode &addr) {
+	return addr.kind==RK_LEA && addr.a==REGION_NONE && addr.b==REGION_NONE;
+}
+
+static void region_tlb_entry(const RegionNode &access,HostReg entry) {
+	const RegionNode &addr=region.node[access.a];
+	const bool write=access.kind==RK_STORE;
+	if (!region_absolute(addr) || (addr.imm & (access.size-1))) {
+		gen_tlb_entry(write,region_alloc.home[access.a],access.size,entry);
+		return;
+	}
+	constexpr uint32_t write_offset=offsetof(PagingBlock,tlb.write)-offsetof(PagingBlock,tlb.read);
+	uint32_t slot=(addr.imm>>12)*sizeof(HostPt)+(write ? write_offset : 0);
+	HostReg base=tlb_read_addr;
+	if (slot>=32768) {
+		cache_addd( 0x91400000 + entry + (base << 5) + ((slot >> 12) << 10) ); // add xEntry, xBase, #hi, lsl #12
+		base=entry;
+		slot&=4095;
+	}
+	cache_addd( LDR64_IMM(entry,base,slot) );
+}
+
 // One host pointer covers accesses with the same base and alignment.
 // LDUR/STUR use a signed nine-bit byte displacement.
 struct RegionRange {
@@ -252,6 +322,13 @@ struct RegionRange {
 		delta=(int32_t)(addr.imm-base.imm);
 		return addr.kind==RK_LEA && addr.a==base.a && addr.b==base.b && addr.scale==base.scale &&
 		       n.size==start.size && delta>=-256 && delta<=255 && !(delta & (n.size-1));
+	}
+
+	bool within_page() const {
+		const auto &access=region.node[first];
+		const auto &addr=region.node[access.a];
+		const int offset=addr.imm&4095;
+		return region_absolute(addr) && offset+low>=0 && offset+high+access.size<=4096;
 	}
 };
 
@@ -276,7 +353,7 @@ struct RegionMappings {
 // addresses before liveness so unused LEAs disappear and the first guest
 // address stays available to every slow path.
 static void region_plan_ranges(RegionMappings &m) {
-	if (region.self || region.accesses<3) return;
+	if (region.self || region.accesses<2) return;
 	RegionRange candidates[2][8];
 	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -296,7 +373,7 @@ static void region_plan_ranges(RegionMappings &m) {
 	for (unsigned j=0;j<2;j++) {
 		for (const auto &r:candidates[j]) {
 			if (r.low==r.high || r.count<=m.range[j].count) continue;
-			if (r.count<(region.node[r.first].size==1 ? 4 : 3)) continue;
+			if (r.count<(region.node[r.first].size==1 ? 4 : 3) && !r.within_page()) continue;
 			m.range[j]=r;
 		}
 		const auto &r=m.range[j];
@@ -316,7 +393,12 @@ static void region_plan_ranges(RegionMappings &m) {
 }
 
 static bool region_same_access(const RegionNode &n,int16_t prev) {
-	return prev!=REGION_NONE && n.a==region.node[prev].a && n.size==region.node[prev].size;
+	if (prev==REGION_NONE) return false;
+	const auto &p=region.node[prev];
+	if (n.a==p.a && n.size==p.size) return true;
+	const auto &a=region.node[n.a], &b=region.node[p.a];
+	return region_absolute(a) && region_absolute(b) && (a.imm>>12)==(b.imm>>12) &&
+	       !(a.imm & (n.size-1)) && !(b.imm & (p.size-1));
 }
 
 // Only move a pure prefix. Its inputs must be unchanged throughout the
@@ -410,7 +492,8 @@ static bool region_tail_full(void) {
 static Bitu region_size_bound(void) {
 	// an x87 step changes the stack a slow path writes back
 	const Bitu writeback=region.x87 ? gen_fpu_writeback_size(0xff,0,1) : dyn_fpu_stack_writeback_size(decode.fpu_stack);
-	return region.nodes*40+region.x87*REGION_X87_MAX+region_tail.reserved+
+	const Bitu guard=decode.entry_assumed && region.accesses ? 36+DYN_SAVE_INFO_MAX+writeback : 0;
+	return guard+region.nodes*40+region.x87*REGION_X87_MAX+region_tail.reserved+
 	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
 }
 
@@ -646,6 +729,7 @@ static void region_emit(void) {
 	// are, the region is emitted unmerged.
 	static RegionNode unmerged[REGION_MAX_NODES];
 	std::copy(region.node,region.node+region.nodes,unmerged);
+	int16_t segment=region_fold_segment();
 	region_cse(true);
 	RegionMappings mappings;
 	region_plan_ranges(mappings);
@@ -653,6 +737,7 @@ static void region_emit(void) {
 	region_loop_body=nullptr;
 	region_loop_prefix(mappings);
 	if (!region_allocate()) {
+		segment=REGION_NONE;
 		mappings=RegionMappings();
 		std::copy(unmerged,unmerged+region.nodes,region.node);
 		region_cse(false);
@@ -666,6 +751,11 @@ static void region_emit(void) {
 #ifdef DRC_REGION_PROFILE
 	RegionProfile *profile=&region_profile_start();
 	if (mappings.first==REGION_NONE) profile->guest=(uint32_t)region.insns;
+	const auto guard_start=cache.pos;
+#endif
+	if (segment!=REGION_NONE) region_guard_segment(segment);
+#ifdef DRC_REGION_PROFILE
+	profile->words[RK_GUARD]+=(uint32_t)(cache.pos-guard_start)/4;
 #endif
 	for (Bitu i=0;i<region.nodes;i++) {
 		if (!region_alloc.live[i]) continue;
@@ -678,7 +768,7 @@ static void region_emit(void) {
 #ifdef DRC_REGION_PROFILE
 				const auto before=cache.pos;
 #endif
-				gen_tlb_entry(j!=0,region_alloc.home[n.a],access.size,region_entry[j]);
+				region_tlb_entry(access,region_entry[j]);
 #ifdef DRC_REGION_PROFILE
 				const auto count=(uint32_t)(cache.pos-before)/4;
 				profile->words[access.kind]+=count;
@@ -772,8 +862,8 @@ static void region_emit(void) {
 			const bool grouped=range.first!=REGION_NONE && mappings.reuse[i];
 			const bool first=range.first==(int16_t)i;
 			s.offset=mappings.offset[i];
-			if (!mappings.reuse[i] || first) gen_tlb_entry(s.store,addr,n.size,entry);
-			if (first) {
+			if (!mappings.reuse[i] || first) region_tlb_entry(n,entry);
+			if (first && !range.within_page()) {
 				// Unsigned underflow also rejects a range starting on the previous page.
 				cache_addd( UBFM(temp1,addr,0,11) );
 				if (range.low) cache_addd( SUB_IMM(temp1,temp1,-range.low,0) );

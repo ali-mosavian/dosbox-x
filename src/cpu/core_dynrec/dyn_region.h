@@ -225,10 +225,12 @@ static int16_t region_ea(bool addseg=true) {
 		}
 		addseg=false;
 	}
-	const int16_t off=region_add(RK_LEA,base,index,disp);
+	// Keep the displacement on the outer address so different fields
+	// of one indexed element can share the scaled sum and page guard.
+	const int16_t off=region_add(RK_LEA,base,index,addseg ? 0 : disp);
 	region.node[off].scale=(uint8_t)scale;
 	if (!addseg) return off;
-	return region_alu(RA_ADD,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg),off);
+	return region_add(RK_LEA,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg),off,disp);
 }
 
 // res = a alu b with the lazy flags of flags_type, stored only when code after
@@ -639,9 +641,21 @@ static void region_emit(void);
 static Bitu region_size_bound(void);
 static bool region_tail_full(void);
 
+#if C_DEBUG
+static Bitu region_bytes=0;
+#endif
+
 // Emits the open region, if any, and starts a new one.
 static void region_flush(void) {
-	if (region.nodes) region_emit();
+	if (region.nodes) {
+#if C_DEBUG
+		const auto start=cache.pos;
+#endif
+		region_emit();
+#if C_DEBUG
+		region_bytes+=cache.pos-start;
+#endif
+	}
 	decode.stack_checked=false;
 	region.nodes=0;
 	region.insns=0;

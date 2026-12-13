@@ -38,6 +38,7 @@
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
 void CPU_Core_Dynrec_Cache_Reset(void);
+Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin);
 extern bool use_dynamic_core_with_paging;
 
 void VGAMEM_USEC_write_delay();
@@ -1340,6 +1341,152 @@ protected:
     bool saved_with_paging = false;
     CPU_Decoder * saved_decoder = nullptr;
 };
+
+#if C_DEBUG && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(DRC_REGION_PROFILE)
+TEST_F(PagedDynrecTest, FixedPageCopiesFitFourArmInstructionsPerGuest)
+{
+    Write(Code, {
+        0xa1, 0x20, 0, 5, 0, 0xa3, 0x20, 0, 6, 0,
+        0xa1, 0x24, 0, 5, 0, 0xa3, 0x24, 0, 6, 0,
+        0xa1, 0x28, 0, 5, 0, 0xa3, 0x28, 0, 6, 0,
+        0xeb, 0xfe,
+    });
+    const auto bytes = CPU_Core_Dynrec_RegionBytesAt(Code);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_LE(bytes, 6u * 4 * 4);
+}
+
+TEST_F(PagedDynrecTest, IndexedLoadsFitFiveArmInstructionsPerGuest)
+{
+    Write(Code, {
+        0x8b, 0x04, 0x33,    // mov eax,[ebx+esi]
+        0x8b, 0x4c, 0x1e, 4, // mov ecx,[esi+ebx+4]
+        0x8b, 0x54, 0x33, 8, // mov edx,[ebx+esi+8]
+        0x8b, 0x7c, 0x1e, 12, // mov edi,[esi+ebx+12]
+        0xeb, 0xfe,
+    });
+    const auto bytes = CPU_Core_Dynrec_RegionBytesAt(Code);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_LE(bytes, 4u * 5 * 4);
+}
+#endif
+
+TEST_F(PagedDynrecTest, ChangingDataSegmentDoesNotConsumeAnExtraCycle)
+{
+    Write(Code, {
+        0xa1, 0, 0, 5, 0, // mov eax,[50000h]
+        0xa3, 4, 0, 5, 0, // mov [50004h],eax
+        0xeb, 0xfe,
+    });
+    for (uint32_t base : {0x10000u, 0u, 0x1000u}) {
+        Segs.phys[ds] = base;
+        mem_writed(0x50000 + base, 42 + base);
+        mem_writed(0x50004 + base, 0);
+        reg_eip = Code;
+        CPU_Cycles = 3;
+        CPU_Core_Dynrec_Run();
+        EXPECT_EQ(reg_eip, Code + 10);
+        EXPECT_EQ(CPU_Cycles, 0);
+        EXPECT_EQ(mem_readd(0x50004 + base), 42 + base);
+    }
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+TEST_F(PagedDynrecTest, SegmentGuardResumesAtFullCodeOffset)
+{
+    // Keep the 64 KiB boundary inside one translation page.
+    Segs.phys[cs] = 0x100;
+    const uint32_t start = 0x2fffc;
+    const uint32_t linear = SegPhys(cs) + start;
+    Write(linear, {
+        0x66, 0xb9, 7, 0, // mov cx,7
+        0xa1, 0, 0, 5, 0, // mov eax,[50000h]
+        0x66, 0xeb, 0xfe, // operand size differs from the code size
+    });
+    reg_eip = start;
+    ASSERT_EQ(CPU_Core_Dynrec_TranslateAt(linear), 12u);
+    Segs.phys[ds] = 0x10000;
+    CPU_Cycles = 1;
+    CPU_Core_Dynrec_Run();
+    EXPECT_EQ(reg_cx, 7);
+    EXPECT_EQ(reg_eip, start + 4);
+    EXPECT_EQ(CPU_Cycles, 0);
+}
+#endif
+
+TEST_F(PagedDynrecTest, IndexedRangeKeepsOriginalSegmentAndFaultOrder)
+{
+    Write(Code, {
+        0x8b, 0x44, 0x35, 0,  // mov eax,[ebp+esi] (SS)
+        0x8b, 0x0c, 0x2e,     // mov ecx,[esi+ebp] (DS)
+        0x8b, 0x54, 0x2e, 4,  // mov edx,[esi+ebp+4]
+        0x8b, 0x7c, 0x2e, 8,  // mov edi,[esi+ebp+8]
+        0xeb, 0xfe,
+    });
+    Write(Handler, {0xeb, 0xfe});
+    Segs.phys[ds] = 0x10000;
+    reg_esi = Missing - 0x10000 - 16;
+    reg_ebp = 8;
+    reg_edi = 99;
+    mem_writed(Missing - 0x10000 - 8, 11);
+    mem_writed(Missing - 8, 22);
+    mem_writed(Missing - 4, 33);
+    RunFrom(Code);
+    EXPECT_EQ(reg_eax, 11u);
+    EXPECT_EQ(reg_ecx, 22u);
+    EXPECT_EQ(reg_edx, 33u);
+    EXPECT_EQ(reg_edi, 99u);
+    EXPECT_EQ(reg_eip, Handler);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 11);
+}
+
+TEST_F(PagedDynrecTest, FixedAddressesUseCurrentHighPageAndWrapAt32Bits)
+{
+    const uint32_t base = 0x10000000;
+    Segs.phys[ds] = base;
+    phys_writed(PageDir + (base >> 22) * 4, PageTable | 3);
+    Write(Code, {
+        0xa1, 0x20, 0, 5, 0,      // mov eax,[50020h]
+        0xa3, 0x24, 0, 5, 0,      // mov [50024h],eax
+        0xa1, 0x28, 0, 5, 0xf0,   // mov eax,[f0050028h]
+        0xeb, 0xfe,
+    });
+    phys_writed(0x50028, 91);
+    for (uint32_t page : {0x60000u, 0x70000u}) {
+        PAGING_ClearTLB();
+        PAGING_LinkPage((base + 0x50000) >> 12, page >> 12);
+        phys_writed(page + 0x20, page + 1);
+        phys_writed(page + 0x24, 0);
+        RunFrom(Code);
+        EXPECT_EQ(phys_readd(page + 0x24), page + 1);
+        EXPECT_EQ(reg_eax, 91u);
+    }
+}
+
+TEST_F(PagedDynrecTest, FixedPageLoadsSeeRemapBetweenDifferentOffsets)
+{
+    struct Remap : PageHandler {
+        void writed(PhysPt, uint32_t) override { PAGING_LinkPage(0x50, 0x60); }
+    } handler;
+    Write(Code, {
+        0xa1, 0, 0, 5, 0,          // mov eax,[50000h]
+        0xa3, 0, 0, 7, 0,          // mov [70000h],eax
+        0x8b, 0x0d, 0, 8, 5, 0,    // mov ecx,[50800h]
+        0xeb, 0xfe,
+    });
+    mem_writed(0x50000, 17);
+    mem_writed(0x50800, 19);
+    phys_writed(0x60800, 23);
+    auto *old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    RunFrom(Code);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+    EXPECT_EQ(reg_eax, 17u);
+    EXPECT_EQ(reg_ecx, 23u);
+}
 
 TEST_F(PagedDynrecTest, ResetFromPortWriteReachesMachineLoopInsteadOfAborting)
 {

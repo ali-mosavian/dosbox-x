@@ -919,17 +919,22 @@ static void dyn_fill_blocks(void) {
 				break;
 			case normal:
 			case fpu_resume:
-			case retranslate:
+			case retranslate: {
+				const bool retry=save_info_dynrec[sct].type==retranslate;
 #ifdef DRC_USE_PATCHED_LINKS
-				if (save_info_dynrec[sct].type==retranslate)	// the core clears it
+				if (retry)	// the core clears it
 					gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
 #endif
 				decode.cycles=save_info_dynrec[sct].cycles;
-				dyn_reduce_cycles();
-				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
-				dyn_return(save_info_dynrec[sct].type==retranslate ? BR_Retranslate :
+				// Retranslating at entry has executed no guest instructions.
+				if (decode.cycles || !retry) dyn_reduce_cycles();
+				// Retry at the guarded instruction, independent of the last
+				// instruction's operand-size prefix.
+				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,retry ? cpu.code.big : decode.big_op);
+				dyn_return(retry ? BR_Retranslate :
 				           save_info_dynrec[sct].type==fpu_resume ? BR_Normal : BR_Cycles);
 				break;
+			}
 		}
 		const Bitu entry_size=(Bitu)(cache.pos-entry_start);
 		if (entry_size>dyn_save_info_largest) dyn_save_info_largest=entry_size;
