@@ -95,6 +95,7 @@ static struct {
 		int16_t before,behind;	// its flags nodes, ahead of and behind its ALU node
 	} flags;
 	Bitu exit_flags;		// deferred flags node at a cycle exit, zero if none
+	Bitu loop_cmp_end;	// accesses before this node may need the last iteration's CMP
 	bool self;			// this region is the entire body of a self-loop
 	DRC_PTR_SIZE_IM branch_site;	// the branch RK_BRANCH emitted
 	Bitu code_ptr[REGION_MAX_INSNS];	// see RK_CODE
@@ -795,6 +796,25 @@ static bool region_flags_read_at(Bitu off) {
 	return (ir_flags_live_in(off) & FLG_ALL)!=0;
 }
 
+// On a direct backedge, the preceding CMP can be reconstructed at a
+// memory exit until either operand changes. Stop at a full flag write.
+static Bitu region_loop_cmp_end(void) {
+	if (!region.self || region.mmx || region.flags.type!=t_CMPd ||
+	    region.flags.after!=region.insns) return 0;
+	const auto &a=region.node[region.flags.a], &b=region.node[region.flags.b];
+	if (a.kind!=RK_GUEST || b.kind!=RK_GUEST) return 0;
+	bool changed=false;
+	for (Bitu i=0;i<region.nodes;i++) {
+		const auto &n=region.node[i];
+		if (n.kind==RK_PUT && (n.g==a.g || n.g==b.g)) changed=true;
+		if (changed && (n.kind==RK_LOAD || n.kind==RK_STORE)) return 0;
+		if (n.kind==RK_GUARD || n.kind==RK_X87) return 0;
+		if (n.kind==RK_FLAGS)
+			return n.op || n.imm==t_INCd || n.imm==t_DECd ? 0 : i;
+	}
+	return 0;
+}
+
 // Emits the open region, and when it ends in a compare the jcc of btype can
 // branch on, the cycles and that branch too, returning it in site.
 static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
@@ -806,8 +826,11 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	// the flags record moves behind the branch when only the fall-through may read it
 	const DynIrOp* jcc=decode.ir_op;
 	// A partial update also publishes the previous instruction's carry.
-	const bool taken_reads=region.flags.after!=region.insns || region.flags.type==t_INCd || region.flags.type==t_DECd ||
-	                       !jcc || jcc->target==IR_OFF_PAGE || region_flags_read_at((Bitu)jcc->target);
+	region.self=self && cpu.code.big && decode.big_op && region.insn[0].op_start==decode.code_start;
+	const bool reads=region.flags.after!=region.insns || region.flags.type==t_INCd || region.flags.type==t_DECd ||
+	                 !jcc || jcc->target==IR_OFF_PAGE || region_flags_read_at((Bitu)jcc->target);
+	region.loop_cmp_end=reads ? region_loop_cmp_end() : 0;
+	const bool taken_reads=reads && !region.loop_cmp_end;
 	RegionNode record=region.node[region.flags.before];
 	if (!taken_reads) {
 		record.c=region.node[region.flags.behind].c;
@@ -820,7 +843,6 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	// next iteration overwrites the flags.
 	region.exit_flags=self && !taken_reads ? region.nodes : 0;
 	if (!taken_reads && (self || region_flags_read_at(jcc->off+jcc->len))) region.node[region.nodes++]=record;
-	region.self=self && cpu.code.big && decode.big_op && region.insn[0].op_start==decode.code_start;
 	region_flush();
 	region.self=false;
 	site=region.branch_site;

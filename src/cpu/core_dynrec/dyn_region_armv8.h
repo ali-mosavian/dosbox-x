@@ -155,6 +155,11 @@ static void region_defer_flags(void) {
 				record.b=region.node[first].b;
 				record.oldcf=region.node[first].oldcf;
 				record.imm=region.node[first].imm;
+				// Undo a wrapping add or subtract on a miss instead of
+				// copying the original register on every RAM hit.
+				if ((record.imm==t_ADDd || record.imm==t_SUBd) &&
+				    region.node[record.a].kind==RK_GUEST && !region_is_const(record.b))
+					record.a=REGION_NONE;
 				record.kind=region.node[first].kind=RK_NOP;
 				for (int16_t j=last+1;j<i;j++) {
 					auto &access=region.node[j];
@@ -237,11 +242,14 @@ static void region_coalesce(void) {
 
 // MOVQ runs keep the x87 file and the exponent of an MMX result handy.
 static const HostReg mmx_base=HOST_x14, mmx_exponent=HOST_x15;
+// Zero on block entry. A positive budget marks a direct backedge.
+static const HostReg loop_cmp_pending=HOST_x15;
 
 static bool region_allocate(void) {
 	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
 	region_coalesce();
-	const uint32_t reserved=region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) : 0;
+	const uint32_t reserved=region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) :
+	                        region.loop_cmp_end ? 1u<<loop_cmp_pending : 0;
 	uint32_t used=reserved;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -330,12 +338,12 @@ static int16_t region_fold_segment(void) {
 	return seg;
 }
 
-static void region_guard_segment(int16_t seg) {
+static void region_guard_segment(int16_t seg,bool repeat) {
 	// Reuse the guard load if the allocated register is free at entry
 	// and no intervening helper can clobber it.
 	HostReg value=temp2;
 	uint32_t used=0;
-	for (Bitu i=0;i<region.nodes;i++) {
+	for (Bitu i=0;!repeat && i<region.nodes;i++) {
 		if (!region_alloc.live[i]) continue;
 		const RegionNode &n=region.node[i];
 		if (region_has_effect(n.kind)) break;
@@ -408,6 +416,7 @@ struct RegionRange {
 
 struct RegionMappings {
 	RegionRange range[2];
+	int16_t repeat=REGION_NONE;	// range to check again at the top of the loop
 	int16_t offset[REGION_MAX_NODES]={};
 	int16_t first=REGION_NONE;	// loop's first access
 	int16_t fixed[2]={REGION_NONE,REGION_NONE};
@@ -449,7 +458,7 @@ static void region_fold_range_base(RegionMappings &m,bool write) {
 // Limit the number of candidates independently of region length. Rewrite
 // addresses before liveness so unused LEAs disappear.
 static void region_plan_ranges(RegionMappings &m) {
-	if ((region.self && !region.mmx) || region.accesses<2) return;
+	if (region.accesses<2) return;
 	RegionRange candidates[2][8];
 	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -501,13 +510,27 @@ static bool region_same_access(const RegionNode &n,int16_t prev) {
 // Only move a pure prefix. Its inputs must be unchanged throughout the
 // loop, and everything the body reads from it must survive the backedge.
 static void region_loop_prefix(RegionMappings &m) {
-	if (!region.self || region.mmx) return;
+	if (!region.self) return;
 	uint8_t written=0;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
 		if (n.kind==RK_PUT) written|=1u<<n.g;
 		if (n.kind==RK_X87 && n.op!=RX_FLUSH) return;
 	}
+	// A range entry holds a host pointer, not a TLB offset. Repeat
+	// its page check each iteration. No earlier access may invoke a
+	// handler before the entry is set, and any later miss clears it.
+	if (m.range[0].first!=REGION_NONE || m.range[1].first!=REGION_NONE) {
+		for (int16_t i=0;i<(int16_t)region.nodes;i++) {
+			const RegionNode &n=region.node[i];
+			if (n.kind!=RK_LOAD && n.kind!=RK_STORE) continue;
+			const int16_t write=n.kind==RK_STORE;
+			if (m.range[write].first==i) m.repeat=write;
+			break;
+		}
+		return;
+	}
+	if (region.mmx) return;
 	for (Bitu i=0;i<region.nodes;i++) {
 		if (!region_alloc.live[i]) continue;
 		const RegionNode &n=region.node[i];
@@ -574,7 +597,7 @@ struct RegionStub {
 	uint32_t imm;				// the store's value when value is HOST_zr
 	int16_t offset;
 	uint8_t size;
-	bool store, sign, single;
+	bool store, sign, single, loop_cmp;
 	uint8_t mmx_reg;
 	uint8_t invalidate;
 	RegionFlagStores flags;
@@ -735,7 +758,17 @@ static void region_emit_partial(HostReg result,uint32_t type) {
 
 static void region_emit_stub(const RegionStub &s) {
 	if (s.branch) gen_fill_branch(s.branch);
-	if (s.flags.partial) gen_mov_regs(temp2,s.flags.c);
+	if (s.loop_cmp) {
+		const auto first=gen_create_branch_on_zero(loop_cmp_pending,true);
+		cache_addd( SUB_REG_LSL_IMM(temp2,s.flags.a,s.flags.b,0) );
+		region_emit_flags(s.flags);
+		gen_fill_branch(first);
+	} else if ((s.flags.type==t_ADDd || s.flags.type==t_SUBd) && s.flags.a==REGION_NO_REG) {
+		auto flags=s.flags;
+		flags.a=temp2;
+		cache_addd( region_alu_code(flags.type==t_ADDd ? RA_SUB : RA_ADD,flags.a,flags.c,flags.b) );
+		region_emit_flags(flags);
+	} else if (s.flags.partial) gen_mov_regs(temp2,s.flags.c);
 	else if (s.flags.type) region_emit_flags(s.flags);
 	region_protect(s.saved,true);
 	DYN_CALLS_PURE;
@@ -779,6 +812,8 @@ static void region_emit_stub(const RegionStub &s) {
 		region_extend(s.value,s.value,s.size,s.sign);
 	}
 	region_protect(s.saved,false);
+	// Any later miss this iteration sees the flags already in memory.
+	if (s.loop_cmp) cache_addd( MOVZ(loop_cmp_pending,0,0) );
 	// A handler may change either mapping. Never restore a host pointer.
 	for (unsigned j=0;j<2;j++)
 		if (s.invalidate & (1u<<j)) cache_addd( MOVZ(region_entry[j],0,0) );
@@ -894,8 +929,9 @@ static HostReg region_loop_entry;
 static void region_loop_backedge(void) {
 	if (region_loop_body) {
 #ifdef DRC_REGION_PROFILE
-		region_profile_start().words[RK_BRANCH]=3;
+		region_profile_start().words[RK_BRANCH]=3+(region.loop_cmp_end!=0);
 #endif
+		if (region.loop_cmp_end) gen_mov_regs(loop_cmp_pending,temp3);
 		cache_addd( CBZ64_FWD(region_loop_entry,12) );
 		cache_addd( CMP_IMM(temp3,0,0) );
 		cache_addd( BGT_FWD((uint32_t)(region_loop_body-cache.pos)&0x1ffffc) );
@@ -907,6 +943,7 @@ static void region_loop_backedge(void) {
 #endif
 		region_emit_flags(region_flag_stores(region.node[region.exit_flags]));
 		region.exit_flags=0;
+		region.loop_cmp_end=0;
 #ifdef DRC_REGION_PROFILE
 		profile.words[RK_FLAGS]=(uint32_t)(cache.pos-start)/4;
 #endif
@@ -957,8 +994,10 @@ static void region_emit(void) {
 	region_liveness();
 	region_loop_body=nullptr;
 	region_loop_prefix(mappings);
+	if (mappings.first==REGION_NONE && mappings.repeat==REGION_NONE) region.loop_cmp_end=0;
 	if (!region_allocate()) {
 		segment=REGION_NONE;
+		region.loop_cmp_end=0;
 		mappings=RegionMappings();
 		std::copy(unmerged,unmerged+region.nodes,region.node);
 		region_cse(false);
@@ -975,27 +1014,20 @@ static void region_emit(void) {
 	if (mappings.first==REGION_NONE) profile->guest=(uint32_t)region.insns;
 	const auto guard_start=cache.pos;
 #endif
-	if (segment!=REGION_NONE) region_guard_segment(segment);
+	if (segment!=REGION_NONE) region_guard_segment(segment,mappings.repeat!=REGION_NONE);
+	if (region.loop_cmp_end) cache_addd( MOVZ(loop_cmp_pending,0,0) );
 	if (region.mmx) region_mmx_enter();
 #ifdef DRC_REGION_PROFILE
 	profile->words[RK_GUARD]+=(uint32_t)(cache.pos-guard_start)/4;
 #endif
-	// A handler clears the first range's entry, forcing the normal
-	// block link. Otherwise only the MMX setup is invariant. Repeat
-	// address generation and all page checks on every iteration.
-	if (region.mmx && region.self) {
-		for (unsigned j=0;j<2;j++) {
-			const int16_t first=mappings.range[j].first;
-			if (first==REGION_NONE || region.node[first].insn!=0) continue;
-			region_loop_entry=region_entry[j];
-			region_loop_body=cache.pos;
+	if (mappings.repeat!=REGION_NONE) {
+		region_loop_entry=region_entry[mappings.repeat];
+		region_loop_body=cache.pos;
 #ifdef DRC_REGION_PROFILE
-			profile->guest=0;
-			profile=&region_profile_start();
-			profile->guest=(uint32_t)region.insns;
+		profile->guest=0;
+		profile=&region_profile_start();
+		profile->guest=(uint32_t)region.insns;
 #endif
-			break;
-		}
 	}
 	for (Bitu i=0;i<region.nodes;i++) {
 		if (!region_alloc.live[i]) continue;
@@ -1099,6 +1131,12 @@ static void region_emit(void) {
 			s.imm=s.store && region_is_const(n.b) ? region.node[n.b].imm : 0;
 			s.invalidate=mappings.invalidate;
 			s.flags=n.c==REGION_NONE ? RegionFlagStores{} : region_flag_stores(region.node[n.c]);
+			s.loop_cmp=i<region.loop_cmp_end;
+			if (s.loop_cmp) {
+				const auto a=pinned_guest_reg[region.node[region.flags.a].g];
+				const auto b=pinned_guest_reg[region.node[region.flags.b].g];
+				s.flags={t_CMPd,0,a,b,temp2,REGION_NO_REG,false};
+			}
 			region_tail.reserved+=region_stub_size(s)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
 			const HostReg entry=mappings.entry(i,s.store);
 			const auto &range=mappings.range[s.store];
