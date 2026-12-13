@@ -38,8 +38,8 @@ enum RegionKind : uint8_t {
 	RK_EXTR,		// the low half of a:b shifted right by imm (1-31): rotates, shld, shrd
 	RK_LEA,			// a + (b << scale) + imm; a, b or both may be absent
 	RK_EXT,			// size bytes of a from bit scale, zero- or sign-extended
-	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended
-	RK_STORE,		// size bytes of b to linear address a
+	RK_LOAD,		// size bytes at linear address a, zero- or sign-extended; c: flags on a miss
+	RK_STORE,		// size bytes of b to linear address a; c: flags on a miss
 	RK_PUT,			// guest register g = a, or its size bytes from bit scale
 	RK_SETVAR,		// the cpu variable g = a; the region's last node when g is REGION_EIP
 	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b (kept CF for inc/dec), res c and type imm, each if present
@@ -66,6 +66,7 @@ struct RegionNode {
 	uint8_t scale;
 	uint8_t insn;		// the guest instruction it belongs to, see region.insn
 	int16_t a,b,c;		// operand nodes, or -1
+	int16_t oldcf;		// incoming carry for an ADC or SBB flags record
 	uint32_t imm;
 };
 
@@ -105,7 +106,7 @@ static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION
 	if (kind==RK_GUEST || kind==RK_CONST) region.inputs++;
 	n.kind=kind; n.op=0; n.size=4; n.g=0; n.scale=0;
 	n.insn=(uint8_t)(region.insns-1);
-	n.a=a; n.b=b; n.c=REGION_NONE; n.imm=imm;
+	n.a=a; n.b=b; n.c=n.oldcf=REGION_NONE; n.imm=imm;
 	return (int16_t)region.nodes++;
 }
 
@@ -135,6 +136,15 @@ static int16_t region_guest(Bitu g) {
 	return n;
 }
 
+static int16_t region_reg_operand(Bitu r,Bitu size,bool sign=false) {
+	if (size==4) return region_guest(r);
+	const int16_t n=region_add(RK_EXT,region_guest(size==1 ? r&3 : r));
+	region.node[n].size=(uint8_t)size;
+	region.node[n].op=sign;
+	region.node[n].scale=(uint8_t)(size==1 && r>=4 ? 8 : 0);
+	return n;
+}
+
 static void region_put(Bitu g,int16_t v) {
 	const int16_t n=region_add(RK_PUT,v);
 	region.node[n].g=(uint8_t)g;
@@ -142,11 +152,7 @@ static void region_put(Bitu g,int16_t v) {
 
 // Byte register r (al..bh): its value in the low byte, and writing it.
 static int16_t region_byte_reg(Bitu r) {
-	if (r<4) return region_guest(r);
-	const int16_t n=region_add(RK_EXT,region_guest(r&3));
-	region.node[n].size=1;
-	region.node[n].scale=8;
-	return n;
+	return r<4 ? region_guest(r) : region_reg_operand(r,1);
 }
 
 // size bytes of guest register g, from bit at, = v.
@@ -222,7 +228,16 @@ static int16_t region_ea(bool addseg=true) {
 	// A segment base can fill either unused input of the shifted add.
 	// Keep the default segment selected by the original ModR/M base.
 	if (addseg && (base==REGION_NONE || index==REGION_NONE)) {
-		const int16_t segment=region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg);
+		int16_t segment=region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg);
+		// Share the upper displacement across indices. Both parts fit
+		// ADD/SUB immediates and the final address still gets a page check.
+		const uint32_t high=disp&~4095u;
+		if ((base!=REGION_NONE || index!=REGION_NONE) && high && high!=~4095u &&
+		    (disp&4095) && (high<(1u<<24) || -high<(1u<<24))) {
+			segment=region_add(RK_ALUI,segment,REGION_NONE,high);
+			region.node[segment].op=RA_ADD;
+			disp-=high;
+		}
 		if (base==REGION_NONE) base=segment;
 		else {
 			index=segment;
@@ -238,27 +253,39 @@ static int16_t region_ea(bool addseg=true) {
 	return region_add(RK_LEA,region_segbase(decode.seg_prefix_used ? decode.seg_prefix : seg),off,disp);
 }
 
-// res = a alu b with the lazy flags of flags_type, stored only when code after
-// it reads them. The operands are stored before the result is computed, so
-// the result can go straight to a guest register an operand came from.
-static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b) {
-	InvalidateFlags();
-	const bool live=(decode.flags_live & FLG_ALL)!=0;
-	const int16_t before=live ? region_add(RK_FLAGS,a,b,(uint32_t)flags_type) : REGION_NONE;
-	const int16_t res=region_alu(alu,a,b);
-	if (live) {
-		region.flags.before=before;
-		region.flags.behind=region_add(RK_FLAGS);
+static void region_finish_flags(Bitu flags_type,int16_t before,int16_t a,int16_t b,int16_t res) {
+	if (decode.flags_live & FLG_ALL) {
+		const bool logic=before==REGION_NONE; // only the result is needed
+		region.flags.behind=region_add(RK_FLAGS,REGION_NONE,REGION_NONE,logic ? (uint32_t)flags_type : 0);
+		region.flags.before=logic ? region.flags.behind : before;
 		region.node[region.flags.behind].c=res;
 		RecordFlagsType(flags_type);
 		region.flags.a=a; region.flags.b=b; region.flags.res=res;
 		region.flags.type=flags_type;
 		region.flags.after=region.insns;
-	}
+	} else region.flags.after=0;
+}
+
+// res = a alu b with the lazy flags of flags_type, stored only when code after
+// it reads them. The operands are stored before the result is computed, so
+// the result can go straight to a guest register an operand came from.
+static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b,int16_t cf=REGION_NONE) {
+	InvalidateFlags();
+	const bool live=(decode.flags_live & FLG_ALL)!=0;
+	const bool logic=alu==RA_AND || alu==RA_OR || alu==RA_XOR;
+	const int16_t before=live && !logic ? region_add(RK_FLAGS,a,b,(uint32_t)flags_type) : REGION_NONE;
+	if (before!=REGION_NONE) region.node[before].oldcf=cf;
+	// SBB of a register from itself computes -CF. Keep the original
+	// operands in the lazy record for the arithmetic flags.
+	const bool cancel=alu==RA_SUB && cf!=REGION_NONE && region.node[a].kind==RK_GUEST &&
+	                  region.node[b].kind==RK_GUEST && region.node[a].g==region.node[b].g;
+	int16_t res=cancel ? region_const(0) : region_alu(alu,a,b);
+	if (cf!=REGION_NONE) res=region_alu(alu,res,cf);
+	region_finish_flags(flags_type,before,a,b,res);
 	return res;
 }
 
-static const Bitu region_alu_flags[8]={t_ADDd,t_ORd,0,0,t_ANDd,t_SUBd,t_XORd,t_CMPd};
+static const Bitu region_alu_flags[8]={t_ADDd,t_ORd,t_ADCd,t_SBBd,t_ANDd,t_SUBd,t_XORd,t_CMPd};
 static const RegionAlu region_alu_op[8]={RA_ADD,RA_OR,RA_ADD,RA_SUB,RA_AND,RA_SUB,RA_XOR,RA_SUB};
 
 // CF as the region's last flags op left it, when its type gives it.
@@ -310,22 +337,16 @@ static int16_t region_inc_dec(int16_t a,bool dec) {
 	return n;
 }
 
-// adc and sbb whose own flags are dead, from a carry region_carry_known gives.
-static bool region_adc_lifts(void) {
-	return !(decode.flags_live & FLG_ALL) && region_carry_known();
+// A read-modify-write must not publish the new flags before the write succeeds.
+static bool region_adc_lifts(bool memory_dst) {
+	return region_carry_known() && (!memory_dst || !(decode.flags_live & FLG_ALL));
 }
 
 // a = a alu b for ALU instruction which (0-7), writing back through put
 // unless it is cmp.
 template <typename Put> static void region_alu_insn(Bitu which,int16_t a,int16_t b,Put put) {
-	if (which==2 || which==3) {	// adc, sbb, see region_adc_lifts
-		InvalidateFlags();
-		const RegionAlu alu=region_alu_op[which];
-		put(region_alu(alu,region_alu(alu,a,b),region_carry()));
-		region.flags.after=0;
-		return;
-	}
-	const int16_t res=region_flags_op(region_alu_op[which],region_alu_flags[which],a,b);
+	const int16_t cf=which==2 || which==3 ? region_carry() : REGION_NONE;
+	const int16_t res=region_flags_op(region_alu_op[which],region_alu_flags[which],a,b,cf);
 	if (which!=7) put(res);
 }
 
@@ -339,7 +360,7 @@ static RegionRm region_rm(Bitu size=4,bool sign=false) {
 	RegionRm rm;
 	if (decode.modrm.mod==3) {
 		rm.addr=REGION_NONE;
-		rm.value=region_guest(decode.modrm.rm);
+		rm.value=region_reg_operand(decode.modrm.rm,size,sign);
 	} else {
 		rm.addr=region_ea();
 		rm.value=region_load(rm.addr,size,sign ? RM_SIGNED : RM_PLAIN);
@@ -406,33 +427,40 @@ static bool region_x87_lifts(const DynIrOp &h) {
 	return decode.fpu_cr0_checked && decode.fpu_masks_checked && !dyn_fpu_loads_cw(h);
 }
 
-// Whether the instruction in decode.head can be lifted: 32-bit operands and
-// addresses, no rep or lock, and flags code after it does not need from an
-// instruction lifted without them.
-static bool region_can_lift(void) {
+// Regions require 32-bit addressing and exclude REP and LOCK.
+static bool region_can_lift(bool &partial) {
 	const DynIrOp &h=decode.head;
 	if (!decode.ir_op) return false;	// liveness unknown: trap flag, or off the page
 	if (!h.big_addr || h.rep || h.lock_next) return false;
 	if (!dyn_fpu_stack_keeps(h)) return false;
 	const Bitu o=h.opcode, mod=h.modrm>>6, which=(h.modrm>>3)&7;
-	// byte moves, whatever the operand size
 	switch (o) {
-		case 0x88: case 0x8a: case 0xa0: case 0xa2: return true;
+		case 0x38: case 0x3a: case 0x3c: return true;
+		case 0x80: return which==7;
+		case 0x84: case 0x85: case 0xa8: case 0xa9: return true;
+		case 0xf6: case 0xf7: return which==0;
+		case 0x88: case 0x8a: case 0x8b: case 0xa0: case 0xa2: return true;
 		case 0xc6: return which==0;
 	}
 	if (o>=0xb0 && o<=0xb7) return true;
 	if (o>=0xd8 && o<=0xdf) return region_x87_lifts(h);
 	if (!h.big_op) return false;
-	if (o<0x40 && (o&7)<6) return (o&1) && (((o>>3)!=2 && (o>>3)!=3) || region_adc_lifts());	// 32-bit forms
+	const bool incdec=(o>=0x40 && o<=0x4f) || (o==0xff && which<=1 && mod==3);
+	const bool rotate=(o==0xc1 || o==0xd1) && which<=1 && mod==3;
+	if ((incdec && !region_inc_dec_lifts(true)) || (rotate && (decode.flags_live & FLG_ALL))) {
+		partial=true;
+		return true;
+	}
+	if (o<0x40 && (o&7)<6) return (o&1) && (((o>>3)!=2 && (o>>3)!=3) || region_adc_lifts((o&7)==1 && mod!=3));
 	switch (o) {
-		case 0x81: case 0x83: return (which!=2 && which!=3) || region_adc_lifts();
-		case 0x85: case 0x89: case 0x8b: case 0x90: case 0xa1: case 0xa3: case 0xa9: return true;
+		case 0x81: case 0x83: return (which!=2 && which!=3) || region_adc_lifts(mod!=3);
+		case 0x89: case 0x90: case 0xa1: case 0xa3: return true;
 		case 0x68: case 0x6a: return true;
 		case 0x8d: return mod!=3;
 		case 0xc7: return which==0;
-		case 0xc1:
-			// rol, ror, shl, shr, sar of a register whose flags nothing reads
-			return mod==3 && which!=2 && which!=3 && which!=6 && !(decode.flags_live & FLG_ALL);
+		case 0xc1: case 0xd1:
+			return mod==3 && (which==4 || which==5 || which==7 ||
+			                  (which<=1 && !(decode.flags_live & FLG_ALL)));
 		case 0x0fa4: case 0x0fac: return mod==3 && !(decode.flags_live & FLG_ALL);	// shld, shrd
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: return true;
 		case 0xff: return which<=1 && region_inc_dec_lifts(mod==3);
@@ -484,6 +512,38 @@ static void region_x87(void) {
 	if (reg==3) region_x87_step(RX_POP);
 }
 
+// A partial update needs the incoming lazy flags. Start a region so
+// its helper, if still needed inline, has no live temporaries to save.
+static void region_lift_partial(void) {
+	const Bitu o=decode.head.opcode;
+	region_begin_insn();
+	if (decode.head.has_modrm) dyn_get_modrm();
+	const Bitu dst=decode.head.has_modrm ? decode.modrm.rm : o&7;
+	const bool rotate=o==0xc1 || o==0xd1;
+	const uint8_t count=o==0xc1 ? decode_fetchb()&31 : 1;
+	if (!count) return;
+	AcquireFlags(FMASK_TEST);
+	decode.flags_type=t_UNKNOWN;
+	const int16_t a=region_guest(dst);
+	const bool right=decode.head.has_modrm ? decode.modrm.reg!=0 : o>=0x48;
+	const Bitu type=rotate ? (right ? t_RORd : t_ROLd) : (right ? t_DECd : t_INCd);
+	const int16_t result=rotate ? region_add(RK_EXTR,a,a,right ? count : 32-count)
+	                            : region_add(RK_ALUI,a,REGION_NONE,1);
+	if (!rotate) region.node[result].op=right ? RA_SUB : RA_ADD;
+	region_put(dst,result);
+	const int16_t record=region_add(RK_FLAGS,REGION_NONE,REGION_NONE,(uint32_t)type);
+	region.node[record].c=result;
+	region.node[record].op=1; // merge with incoming flags
+	if (!rotate) {
+		// Read the committed register after any helper clobbers.
+		region.flags.res=region_guest(dst);
+		region.flags.before=region.flags.behind=record;
+		region.flags.type=type;
+		region.flags.after=region.insns;
+		RecordFlagsType(type);
+	}
+}
+
 // Lifts the instruction region_can_lift accepted.
 static void region_lift(void) {
 	region_begin_insn();
@@ -494,6 +554,12 @@ static void region_lift(void) {
 		return;
 	}
 	const Bitu reg=decode.modrm.reg;
+	if (o==0x38 || o==0x3a || o==0x3c || o==0x80) {
+		const int16_t a=o==0x3c ? region_reg_operand(DRC_REG_EAX,1) : region_rm(1).value;
+		const int16_t b=o==0x3c || o==0x80 ? region_imm(1) : region_reg_operand(reg,1);
+		region_flags_op(RA_SUB,t_CMPb,o==0x3a ? b : a,o==0x3a ? a : b);
+		return;
+	}
 	if (o<0x40) {
 		const Bitu which=o>>3;
 		switch (o&7) {
@@ -543,13 +609,11 @@ static void region_lift(void) {
 			region_alu_insn(reg,rm.value,imm,[&](int16_t v) { region_rm_write(rm,v); });
 			return;
 		}
-		case 0x85: {	// test r/m32,r32
-			region_flags_op(RA_AND,t_TESTd,region_rm().value,region_guest(reg));
-			return;
-		}
-		case 0xa9: {	// test eax,imm32
-			const int16_t a=region_guest(DRC_REG_EAX);
-			region_flags_op(RA_AND,t_TESTd,a,region_imm(4));
+		case 0x84: case 0x85: case 0xa8: case 0xa9: case 0xf6: case 0xf7: {
+			const Bitu size=!(o&1) ? 1 : decode.big_op ? 4 : 2;
+			const int16_t a=decode.head.has_modrm ? region_rm(size).value : region_reg_operand(DRC_REG_EAX,size);
+			const int16_t b=o==0x84 || o==0x85 ? region_reg_operand(reg,size) : region_imm(size);
+			region_flags_op(RA_AND,size==1 ? t_TESTb : size==2 ? t_TESTw : t_TESTd,a,b);
 			return;
 		}
 		case 0x89: {
@@ -561,7 +625,8 @@ static void region_lift(void) {
 			return;
 		}
 		case 0x8b:
-			region_put(reg,region_rm().value);
+			if (decode.big_op) region_put(reg,region_rm().value);
+			else region_put_part(reg,region_rm(2).value,2,0);
 			return;
 		case 0x68:
 			region_push(region_imm(4));
@@ -620,16 +685,22 @@ static void region_lift(void) {
 			}
 			return;
 		}
-		case 0xc1: {	// rol, ror, shl, shr, sar r32,imm8 with dead flags
-			const uint8_t count=decode_fetchb()&0x1f;
+		case 0xc1: case 0xd1: {	// rol, ror, shl, shr, sar r32,imm8 or 1
+			const uint8_t count=o==0xd1 ? 1 : decode_fetchb()&0x1f;
 			if (!count) return;
 			InvalidateFlags();
 			const int16_t r=region_guest(decode.modrm.rm);
 			int16_t n;
-			if (reg<=1) n=region_add(RK_EXTR,r,r,reg ? count : 32-count);
-			else {
+			if (reg<=1) {
+				n=region_add(RK_EXTR,r,r,reg ? count : 32-count);
+				region.flags.after=0;
+			} else {
+				const Bitu type=reg==4 ? t_SHLd : reg==5 ? t_SHRd : t_SARd;
+				const int16_t b=(decode.flags_live & FLG_ALL) ? region_const(count) : REGION_NONE;
+				const int16_t before=b==REGION_NONE ? REGION_NONE : region_add(RK_FLAGS,r,b,(uint32_t)type);
 				n=region_add(RK_SHIFTI,r,REGION_NONE,count);
 				region.node[n].op=reg==4 ? RS_SHL : reg==5 ? RS_SHR : RS_SAR;
+				region_finish_flags(type,before,r,b,n);
 			}
 			region_put(decode.modrm.rm,n);
 			return;
@@ -645,17 +716,7 @@ static void region_lift(void) {
 		}
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: {
 			const Bitu size=(o&1) ? 2 : 1;
-			const bool sign=o>=0x0fbe;
-			int16_t v;
-			if (decode.modrm.mod<3) v=region_load(region_ea(),size,sign ? RM_SIGNED : RM_PLAIN);
-			else {
-				const Bitu rm=decode.modrm.rm;
-				v=region_add(RK_EXT,region_guest(size==1 ? rm&3 : rm));
-				region.node[v].size=(uint8_t)size;
-				region.node[v].op=sign;
-				region.node[v].scale=(uint8_t)(size==1 && rm>=4 ? 8 : 0);
-			}
-			region_put(reg,v);
+			region_put(reg,region_rm(size,o>=0x0fbe).value);
 			return;
 		}
 	}
@@ -698,8 +759,20 @@ static void region_flush(void) {
 enum RegionCompare { RC_NONE, RC_OPERANDS, RC_RESULT };
 
 static RegionCompare region_branch_compare(BranchTypes btype) {
-	if (!region.flags.after || region.flags.after!=region.insns || btype==BR_P || btype==BR_NP) return RC_NONE;
+	if (!region.flags.after || btype==BR_P || btype==BR_NP) return RC_NONE;
+	if (region.flags.after!=region.insns) {
+		// The decoder forwards the producer across flag-neutral instructions.
+		if (decode.flags_type!=region.flags.type || decode.flags_op_start!=decode.prev_op_start) return RC_NONE;
+		if (btype!=BR_Z && btype!=BR_NZ) return RC_NONE;
+		return RC_RESULT;
+	}
 	switch (region.flags.type) {
+		// Zero-extended operands preserve equality and unsigned order.
+		// Signed conditions must use the guest operand width.
+		case t_CMPb:
+			return btype>=BR_B && btype<=BR_NBE ? RC_OPERANDS : RC_NONE;
+		case t_TESTb: case t_TESTw:
+			return btype==BR_Z || btype==BR_NZ ? RC_RESULT : RC_NONE;
 		case t_SUBd: case t_CMPd:
 			return RC_OPERANDS;
 		case t_ANDd: case t_ORd: case t_XORd: case t_TESTd:
@@ -733,7 +806,7 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	// the flags record moves behind the branch when only the fall-through may read it
 	const DynIrOp* jcc=decode.ir_op;
 	// A partial update also publishes the previous instruction's carry.
-	const bool taken_reads=region.flags.type==t_INCd || region.flags.type==t_DECd ||
+	const bool taken_reads=region.flags.after!=region.insns || region.flags.type==t_INCd || region.flags.type==t_DECd ||
 	                       !jcc || jcc->target==IR_OFF_PAGE || region_flags_read_at((Bitu)jcc->target);
 	RegionNode record=region.node[region.flags.before];
 	if (!taken_reads) {
@@ -846,11 +919,15 @@ static bool region_take(void) {
 		if (!reg) region_flush();
 	}
 	if (region_takes_call()) return false;
-	if (!region_has_room() || !region_can_lift()) {
+	bool partial=false;
+	if (!region_has_room() || !region_can_lift(partial)) {
 		region_flush();
 		return false;
 	}
-	region_lift();
+	if (partial) {
+		region_flush();
+		region_lift_partial();
+	} else region_lift();
 	return true;
 }
 

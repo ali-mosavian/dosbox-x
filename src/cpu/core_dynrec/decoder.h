@@ -204,6 +204,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	decode.page.first=start >> 12;
 	decode.active_block=decode.block=cache_openblock();
 	decode.block->page.start=(uint16_t)decode.page.index;
+	decode.block->page.paged=paging.enabled;
 	codepage->AddCacheBlock(decode.block);
 
 	if (GETFLAG(TF)) ir_clear(start&4095);	// a #DB after each instruction shows all flags
@@ -275,6 +276,8 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		if (decode.head.lock_next && CPU_ArchitectureType>=CPU_ARCHTYPE_80186 &&
 			!CPU_LockPrefixValid(decode.op_start+decode.head.lock_next,LockPrefixRead)) goto illegalopcode;
 		decode.keeps_flags=dyn_keeps_flags(decode.head);
+		// A later overwrite must not patch out flags saved by a page fault.
+		if (ir_may_page_fault(decode.head)) AcquireFlags(FMASK_TEST);
 		if (region_take()) continue;
 		if (!dyn_fpu_stack_keeps(decode.head)) region_fpu_flush();
 		const Bitu opcode=decode.head.opcode>0xff ? 0x0f : decode.head.opcode;

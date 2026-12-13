@@ -39,6 +39,7 @@ public:
 	void ForgetLookup();
 	struct {
 		uint16_t start,end;		// where in the page is the original code
+		bool paged;			// unpaged translations can omit flags needed on a page fault
 		CodePageHandlerDynRec * handler;			// page containing this code
 	} page;
 	struct {
@@ -453,7 +454,7 @@ public:
 		CacheBlockDynRec * block=hash_map[1+(start>>DYN_HASH_SHIFT)];
 		// see if there's a cache block present at the start address
 		while (block) {
-			if (block->page.start==start) return block;	// found
+			if (block->page.start==start && block->page.paged==paging.enabled) return block;
 			block=block->hash.next;
 		}
 		return nullptr;	// none found

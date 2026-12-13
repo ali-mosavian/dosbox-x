@@ -33,11 +33,20 @@ static struct {
 
 static bool region_is_const(int16_t n) { return n!=REGION_NONE && region.node[n].kind==RK_CONST; }
 
-// Calls f(operand) for each operand of node n.
-template <typename F> static void region_operands(const RegionNode &n,F f) {
+template <typename F> static void region_inputs(const RegionNode &n,F f) {
 	if (n.a!=REGION_NONE) f(n.a);
 	if (n.b!=REGION_NONE) f(n.b);
 	if (n.c!=REGION_NONE) f(n.c);
+	if (n.oldcf!=REGION_NONE) f(n.oldcf);
+}
+
+// On a miss the stub needs the flag operands before calling the helper.
+template <typename F> static void region_operands(const RegionNode &n,F f) {
+	if ((n.kind==RK_LOAD || n.kind==RK_STORE) && n.c!=REGION_NONE) {
+		f(n.a);
+		if (n.b!=REGION_NONE) f(n.b);
+		region_inputs(region.node[n.c],f);
+	} else region_inputs(n,f);
 }
 
 static bool region_has_effect(RegionKind k) {
@@ -111,7 +120,7 @@ static void region_cse(bool values) {
 		RegionNode &n=region.node[i];
 		map[i]=(int16_t)i;
 		const auto remap=[&](int16_t &x) { if (x!=REGION_NONE) x=map[x]; };
-		remap(n.a); remap(n.b); remap(n.c);
+		remap(n.a); remap(n.b); remap(n.c); remap(n.oldcf);
 		// The segment was selected before any exchange of base and index.
 		if (n.kind==RK_LEA && !n.scale && n.b!=REGION_NONE && n.a>n.b)
 			std::swap(n.a,n.b);
@@ -123,6 +132,42 @@ static void region_cse(bool values) {
 			else guest[n.g]=(int16_t)i;
 		} else if (n.kind==RK_PUT) guest[n.g]=REGION_NONE;
 		else if (values && region_is_pure(n.kind)) map[i]=pure.intern((int16_t)i);
+	}
+}
+
+// In-region carry consumers use values directly. Between two complete
+// flag writes only memory exits need the old record. The intervals are
+// disjoint. The unmerged allocation retry keeps the shorter live ranges.
+static void region_defer_flags(void) {
+	int16_t first=REGION_NONE,last=REGION_NONE;
+	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
+		RegionNode &n=region.node[i];
+		if (n.kind==RK_FLAGS && n.op) {
+			first=last=i;
+		} else if (n.kind==RK_FLAGS && !n.imm) {
+			last=i;
+		} else if ((n.kind==RK_FLAGS && n.imm!=t_INCd && n.imm!=t_DECd) ||
+		           (n.kind==RK_BRANCH && last!=region.flags.behind)) {
+			// A fused branch can move its producer's record to fall-through.
+			if (last!=REGION_NONE) {
+				RegionNode &record=region.node[last];
+				record.a=region.node[first].a;
+				record.b=region.node[first].b;
+				record.oldcf=region.node[first].oldcf;
+				record.imm=region.node[first].imm;
+				record.kind=region.node[first].kind=RK_NOP;
+				for (int16_t j=last+1;j<i;j++) {
+					auto &access=region.node[j];
+					if (access.kind==RK_LOAD || access.kind==RK_STORE) access.c=last;
+				}
+			}
+			if (n.kind==RK_BRANCH) break;
+			first=i;
+			last=n.c==REGION_NONE ? REGION_NONE : i;
+		} else if (n.kind==RK_GUARD || n.kind==RK_BRANCH || n.kind==RK_FLAGS ||
+		           (n.kind==RK_STORE && last!=REGION_NONE && n.insn==region.node[last].insn)) {
+			first=last=REGION_NONE;
+		}
 	}
 }
 
@@ -140,42 +185,47 @@ static void region_liveness(void) {
 	}
 }
 
-// A value can be computed in a guest register only if its final use
-// is a full put and the old register value is dead at the definition.
+// A later consumer (including a fault stub) may still use the value
+// in its guest register up to that register's next write.
 static void region_coalesce(void) {
-	int16_t read_until[8]={};
-	int16_t last_write[8];
-	std::fill_n(last_write,8,REGION_NONE);
+	int16_t next_write[8],next_put[REGION_MAX_NODES];
+	std::fill_n(next_write,8,(int16_t)region.nodes);
+	for (Bitu i=region.nodes;i-->0;) {
+		const RegionNode &n=region.node[i];
+		if (n.kind!=RK_PUT) continue;
+		next_put[i]=next_write[n.g];
+		next_write[n.g]=(int16_t)i;
+	}
+
+	int16_t available[8]={};
 	int16_t fault=REGION_NONE;
-	bool candidate[REGION_MAX_NODES];
 	int8_t writes[REGION_MAX_NODES];
 	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
 		const RegionNode &n=region.node[i];
 		writes[i]=-1;
-		const int16_t end=region_alloc.last_use[i];
-		candidate[i]=end<(int16_t)region.nodes && region.node[end].kind==RK_PUT &&
-		             n.kind!=RK_CONST && n.kind!=RK_GUEST && n.kind!=RK_SEGBASE &&
-		             read_until[region.node[end].g]<=i;
 		if (n.kind==RK_GUEST && region_alloc.live[i])
-			read_until[n.g]=std::max(read_until[n.g],end);
+			available[n.g]=std::max(available[n.g],i);
 		if (n.kind==RK_LOAD || n.kind==RK_STORE) fault=i;
 		if (n.kind!=RK_PUT) continue;
 
 		// Moving a write past a fault would expose the wrong register
 		// on restart. A fault at the defining load itself is safe.
 		const int16_t v=n.a;
+		const RegionKind kind=region.node[v].kind;
 		int16_t at=i;
-		if (n.size==4 && region_alloc.last_use[v]==i && candidate[v] &&
-		    last_write[n.g]<=v && fault<=v) {
+		if (n.size==4 && kind!=RK_CONST && kind!=RK_GUEST && kind!=RK_SEGBASE &&
+		    region_alloc.home[v]==REGION_NO_REG && region_alloc.last_use[v]<next_put[i] &&
+		    available[n.g]<=v && fault<=v) {
 			region_alloc.home[v]=pinned_guest_reg[n.g];
 			at=v;
+			available[n.g]=region_alloc.last_use[v];
+		} else {
+			available[n.g]=i;
 		}
-		last_write[n.g]=at;
 		writes[at]=(int8_t)n.g;
 	}
 
 	// Reads can stay pinned unless the next write precedes their final use.
-	int16_t next_write[8];
 	std::fill_n(next_write,8,(int16_t)region.nodes);
 	for (Bitu i=region.nodes;i-->0;) {
 		const RegionNode &n=region.node[i];
@@ -281,14 +331,30 @@ static int16_t region_fold_segment(void) {
 }
 
 static void region_guard_segment(int16_t seg) {
-	gen_mov_word_to_reg(temp2,region_var(seg),true);
+	// Reuse the guard load if the allocated register is free at entry
+	// and no intervening helper can clobber it.
+	HostReg value=temp2;
+	uint32_t used=0;
+	for (Bitu i=0;i<region.nodes;i++) {
+		if (!region_alloc.live[i]) continue;
+		const RegionNode &n=region.node[i];
+		if (region_has_effect(n.kind)) break;
+		const HostReg r=region_alloc.home[i];
+		if (n.kind==RK_SEGBASE && n.g==seg && !(used & (1u<<r))) {
+			value=r;
+			region_alloc.live[i]=false;
+			break;
+		}
+		used|=1u<<r;
+	}
+	gen_mov_word_to_reg(value,region_var(seg),true);
 	const uint32_t base=Segs.phys[seg];
 	if (base && !(base & (base-1))) {
 		unsigned shift=0;
 		while ((1u<<shift)!=base) ++shift;
-		cache_addd( 0x52000000 + (((32-shift)&31) << 16) + (temp2 << 5) + temp2 ); // eor wTmp, wTmp, #base
-	} else if (base) region_add_imm(temp2,temp2,-base);
-	const Bitu e=dyn_add_save_info(retranslate,gen_create_branch_long_nonzero(temp2,true));
+		cache_addd( 0x52000000 + (((32-shift)&31) << 16) + (value << 5) + temp2 ); // eor wTmp, value, #base
+	} else if (base) region_add_imm(temp2,value,-base);
+	const Bitu e=dyn_add_save_info(retranslate,gen_create_branch_long_nonzero(base ? temp2 : value,true));
 	save_info_dynrec[e].cycles=region.insn[0].cycles-1;
 	save_info_dynrec[e].eip_change=dyn_eip_change(region.insn[0].op_start);
 }
@@ -483,6 +549,20 @@ static void region_plan_mappings(RegionMappings &m) {
 	}
 }
 
+// The block tail is emitted after the region's allocation has gone away.
+struct RegionFlagStores {
+	uint32_t type,imm;
+	HostReg a,b,c,oldcf;
+	bool partial;
+};
+
+static RegionFlagStores region_flag_stores(const RegionNode &n) {
+	const auto reg=[](int16_t v) { return v==REGION_NONE ? REGION_NO_REG : region_alloc.home[v]; };
+	return {n.imm,region_is_const(n.b) ? region.node[n.b].imm : 0,reg(n.a),reg(n.b),reg(n.c),reg(n.oldcf),n.op!=0};
+}
+
+static void region_emit_flags(const RegionFlagStores &s);
+
 // The slow path of a load or store, emitted in the block's tail.
 struct RegionStub {
 	DRC_PTR_SIZE_IM branch;		// the fast path's branch to the stub
@@ -497,11 +577,15 @@ struct RegionStub {
 	bool store, sign, single;
 	uint8_t mmx_reg;
 	uint8_t invalidate;
+	RegionFlagStores flags;
 };
+
+static const Bitu REGION_FLAG_WORDS=10; // a partial update saves the two memory arguments around its call
 
 // Bytes of a slow path that saves regs around its call.
 static Bitu region_stub_size(const RegionStub &s) {
 	Bitu n=17+(s.invalidate&1)+(s.invalidate>>1)+s.single+(s.size==8 ? 5 : 0);
+	if (s.flags.type) n+=REGION_FLAG_WORDS;
 	for (uint32_t regs=s.saved;regs;regs&=regs-1) n+=2;
 	return n*4;
 }
@@ -529,7 +613,8 @@ static Bitu region_size_bound(void) {
 	// A guest register needs at most one move. Constants are emitted
 	// by their consumers. Count both as one word to keep the bound cheap.
 	const Bitu body=region.inputs*4+(region.nodes-region.inputs)*40;
-	return guard+mmx+body+region.x87*REGION_X87_MAX+region_tail.reserved+
+	const Bitu flags=region.mmx ? 0 : region.accesses*REGION_FLAG_WORDS*4;
+	return guard+mmx+body+flags+region.x87*REGION_X87_MAX+region_tail.reserved+
 	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
 }
 
@@ -628,8 +713,30 @@ static bool region_mmx_write(PhysPt addr,Bitu reg) {
 	return mem_writed_checked(addr,(uint32_t)value) || mem_writed_checked(addr+4,(uint32_t)(value>>32));
 }
 
+static void region_partial_flags(uint32_t result,uint32_t type) {
+	if (type==t_INCd || type==t_DECd) {
+		LoadCF;
+		lf_resd=result;
+		lflags.type=type;
+	} else {
+		FillFlagsNoCFOF();
+		const uint32_t carry=type==t_ROLd ? result&1 : result>>31;
+		SETFLAGBIT(CF,carry);
+		SETFLAGBIT(OF,(result>>31) ^ (type==t_ROLd ? carry : (result>>30)&1));
+	}
+}
+
+static void region_emit_partial(HostReg result,uint32_t type) {
+	DYN_CALLS_PURE;
+	gen_mov_regs(FC_OP1,result);
+	gen_mov_dword_to_reg_imm(FC_OP2,type);
+	gen_call_function_raw(region_partial_flags);
+}
+
 static void region_emit_stub(const RegionStub &s) {
 	if (s.branch) gen_fill_branch(s.branch);
+	if (s.flags.partial) gen_mov_regs(temp2,s.flags.c);
+	else if (s.flags.type) region_emit_flags(s.flags);
 	region_protect(s.saved,true);
 	DYN_CALLS_PURE;
 	if (s.store && !s.single && s.size!=8) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
@@ -640,6 +747,13 @@ static void region_emit_stub(const RegionStub &s) {
 		if (s.single) cache_addd( 0x1e260000 + FC_OP2 + (fpu_d0 << 5) ); // fmov w1, s16
 		else if (s.value==HOST_zr) gen_mov_dword_to_reg_imm(FC_OP2,s.imm);
 		else gen_mov_regs(FC_OP2,HOST_x9);
+	}
+	if (s.flags.partial) {
+		// All live temporaries are saved. Preserve the checked access
+		// arguments too, including a possible single-precision store.
+		cache_addd( 0xa9bf07e0 ); // stp x0, x1, [sp, #-16]!
+		region_emit_partial(temp2,s.flags.type);
+		cache_addd( 0xa8c107e0 ); // ldp x0, x1, [sp], #16
 	}
 	switch (s.size*2+s.store) {
 		case 2: gen_call_function_raw(mem_readb_checked_drc); break;
@@ -744,22 +858,30 @@ static RegionProfile& region_profile_start(bool trace=false) {
 }
 #endif
 
-static void region_emit_flags(const RegionNode &n) {
+static void region_emit_flags(const RegionFlagStores &s) {
 	uint32_t var1,var2,res,type;
 	if (!gen_flags_field_offset(&lflags.var1,4,var1) || !gen_flags_field_offset(&lflags.var2,4,var2) ||
 	    !gen_flags_field_offset(&lflags.res,4,res) || !gen_flags_field_offset(&lflags.type,8,type))
 		IllegalOptionDynrec("region_emit");
-	if (n.a!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.a,temp2), var1, 4) );
-	if (n.imm==t_INCd || n.imm==t_DECd) {
+	if (s.a!=REGION_NO_REG) cache_addd( gen_flags_store(s.a, var1, 4) );
+	if (s.type==t_ADCd || s.type==t_SBBd) {
+		uint32_t oldcf;
+		if (!gen_flags_field_offset(&lflags.oldcf,1,oldcf)) IllegalOptionDynrec("region_emit_flags");
+		cache_addd( gen_flags_store(s.oldcf,oldcf,1) );
+	}
+	if (s.type==t_INCd || s.type==t_DECd) {
 		uint32_t flags;
 		if (!gen_flags_field_offset(&reg_flags,4,flags)) IllegalOptionDynrec("region_emit_flags");
 		cache_addd( LDR_IMM(temp1,FC_REGS_ADDR,flags) );
-		cache_addd( BFI(temp1,region_reg(n.b,temp2),0,1) );
+		cache_addd( BFI(temp1,s.b,0,1) );
 		cache_addd( STR_IMM(temp1,FC_REGS_ADDR,flags) );
-	} else if (n.b!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.b,temp3), var2, 4) );
-	if (n.c!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.c,temp2), res, 4) );
-	if (n.imm) {
-		cache_addd( MOVZ64(temp3, n.imm, 0) );
+	} else if (s.a!=REGION_NO_REG) {
+		if (s.imm) gen_mov_dword_to_reg_imm(temp3,s.imm);
+		cache_addd( gen_flags_store(s.imm ? temp3 : s.b, var2, 4) );
+	}
+	if (s.c!=REGION_NO_REG) cache_addd( gen_flags_store(s.c, res, 4) );
+	if (s.type) {
+		cache_addd( MOVZ64(temp3, s.type, 0) );
 		cache_addd( gen_flags_store(temp3, type, 8) );
 	}
 }
@@ -783,7 +905,7 @@ static void region_loop_backedge(void) {
 		auto &profile=region_profile_start();
 		const auto start=cache.pos;
 #endif
-		region_emit_flags(region.node[region.exit_flags]);
+		region_emit_flags(region_flag_stores(region.node[region.exit_flags]));
 		region.exit_flags=0;
 #ifdef DRC_REGION_PROFILE
 		profile.words[RK_FLAGS]=(uint32_t)(cache.pos-start)/4;
@@ -831,6 +953,7 @@ static void region_emit(void) {
 	region_cse(true);
 	RegionMappings mappings;
 	region_plan_ranges(mappings);
+	region_defer_flags();
 	region_liveness();
 	region_loop_body=nullptr;
 	region_loop_prefix(mappings);
@@ -920,7 +1043,7 @@ static void region_emit(void) {
 			if (n.op==RA_BELOW) {
 				cache_addd( 0x6b00001f + (region_reg(n.b,temp3) << 16) + (region_reg(n.a,temp2) << 5) );	// cmp a, b
 				cache_addd( 0x1a9f27e0 + d );	// cset d, lo
-			} else if (region_is_const(n.b) && (n.op==RA_ADD || n.op==RA_SUB))
+			} else if (region_is_const(n.b) && !region_is_const(n.a) && (n.op==RA_ADD || n.op==RA_SUB))
 				region_add_imm(d,region_alloc.home[n.a],n.op==RA_ADD ? region.node[n.b].imm : (uint32_t)-region.node[n.b].imm);
 			else {
 				const uint32_t op=region_alu_code(n.op,d,region_reg(n.a,temp2),region_reg(n.b,temp3));
@@ -975,6 +1098,7 @@ static void region_emit(void) {
 			s.value=s.store && n.b!=REGION_NONE ? (region_is_const(n.b) ? HOST_zr : region_alloc.home[n.b]) : d;
 			s.imm=s.store && region_is_const(n.b) ? region.node[n.b].imm : 0;
 			s.invalidate=mappings.invalidate;
+			s.flags=n.c==REGION_NONE ? RegionFlagStores{} : region_flag_stores(region.node[n.c]);
 			region_tail.reserved+=region_stub_size(s)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
 			const HostReg entry=mappings.entry(i,s.store);
 			const auto &range=mappings.range[s.store];
@@ -1111,9 +1235,17 @@ static void region_emit(void) {
 		}
 		case RK_NOP:
 			break;
-		case RK_FLAGS:
-			region_emit_flags(n);
+		case RK_FLAGS: {
+			if (n.op) {
+				region_emit_partial(region_alloc.home[n.c],n.imm);
+				break;
+			}
+			// Storing the lazy result leaves SUBS conditions intact.
+			const bool adjacent=after_sub==cache.pos;
+			region_emit_flags(region_flag_stores(n));
+			if (adjacent) after_sub=cache.pos;
 			break;
+		}
 		}
 #ifdef DRC_REGION_PROFILE
 		profile->words[n.kind]+=(uint32_t)(cache.pos-start)/4;

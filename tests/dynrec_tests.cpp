@@ -1634,6 +1634,195 @@ TEST_F(MmxTest, MovqResetsTopBetweenX87OperationsAndEmmsEmptiesTags)
     for (unsigned i = 0; i < 8; ++i) EXPECT_EQ(fpu.regvalid[i], i == 7);
 }
 
+TEST_F(PagedDynrecTest, NarrowBranchesAvoidRedundantFlagAndMemoryTraffic)
+{
+    // Include both links and the entry and cycle checks in each budget.
+    const auto check = [](PhysPt at, std::vector<uint8_t> code, unsigned limit) {
+        code.insert(code.end(), {0x9c, 0x5b, 0xeb, 0xfe});
+        Write(at, code);
+        uint32_t words[96] = {};
+        const auto count = CPU_Core_Dynrec_BranchWordsAt(at, words, 96);
+        ASSERT_GT(count, 0u);
+        EXPECT_LE(count, limit);
+    };
+    check(Code, {0xf6, 0xc4, 0x41, 0x74, 2}, 21); // test ah,41h; jz
+    check(Code + 32, {0x38, 0x1c, 0x07, 0x75, 2}, 32); // cmp [edi+eax],bl; jnz
+    check(Code + 64, {0x66, 0x8b, 0x2c, 0x5f, // mov bp,[edi+ebx*2]
+                      0x3b, 0x6c, 0x24, 0x1c, 0x76, 2}, 44); // cmp ebp,[esp+1ch]; jbe
+    check(Code + 96, {0xf6, 0xc2, 1, 0x8b, 0x6e, 4, 0x74, 2}, 32); // test dl,1; mov ebp,[esi+4]; jz
+    check(Code + 128, {0x83, 0xe2, 1, 0x74, 2}, 24); // and edx,1; jz
+    check(Code + 160, {0x38, 0xdc, 0x75, 1, 0x90}, 23); // cmp ah,bl; jnz over nop
+}
+
+TEST_F(PagedDynrecTest, MixedAddressesLoadedTheGuardedSegmentTwice)
+{
+    Segs.phys[ds] = 0x10000;
+    Write(Code, {
+        0x8b, 0x07,                  // mov eax,[edi]
+        0x3b, 0x05, 0, 0, 2, 0,     // cmp eax,[20000h]
+        0x75, 2, 0x9c, 0x59, 0xeb, 0xfe,
+    });
+    uint32_t words[64] = {};
+    const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 64);
+    ASSERT_GT(count, 0u);
+    unsigned reads = 0;
+    const auto offset = uintptr_t(&Segs.phys[ds]) - uintptr_t(&cpu_regs);
+    for (Bitu i = 0; i < count; ++i)
+        reads += (words[i] & ~31u) == (0xb9400280u | (offset << 8)); // ldr wN,[x20,#offset]
+    EXPECT_EQ(reads, 1u);
+}
+
+TEST_F(PagedDynrecTest, IndexedAccessesRebuiltTheSameLargeDisplacement)
+{
+    const auto cost = [](PhysPt at, uint8_t high) {
+        Write(at, {
+            0x8a, 0x86, 0x55, 0, high, 0, // mov al,[esi+disp]
+            0x8a, 0x8f, 0x59, 0, high, 0, // mov cl,[edi+disp+4]
+            0x8a, 0x93, 0x5d, 0, high, 0, // mov dl,[ebx+disp+8]
+            0x39, 0xf7, 0x75, 2, 0x9c, 0x59, 0xeb, 0xfe,
+        });
+        uint32_t words[96] = {};
+        return CPU_Core_Dynrec_BranchWordsAt(at, words, 96);
+    };
+    const auto small = cost(Code, 0);
+    const auto large = cost(Code + 32, 0x31);
+    ASSERT_GT(small, 0u);
+    ASSERT_GT(large, 0u);
+    EXPECT_LE(large, small + 1);
+}
+
+TEST_F(PagedDynrecTest, BranchExitsWroteAdjacentGuestRegistersOneAtATime)
+{
+    Write(Code, {
+        0x89, 0xf0, 0x89, 0xf9, // mov eax,esi; mov ecx,edi
+        0x89, 0xea, 0x89, 0xe3, // mov edx,ebp; mov ebx,esp
+        0x39, 0xd8, 0x75, 2,    // cmp eax,ebx; jne
+        0x9c, 0x59, 0xeb, 0xfe,
+    });
+    uint32_t words[64] = {};
+    const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 64);
+    ASSERT_GT(count, 0u);
+    // Both exits write four consecutive GPRs. Allow two stores per exit.
+    unsigned stores = 0;
+    for (Bitu i = 0; i < count; ++i) {
+        const auto w = words[i];
+        if ((w & 0xffffe3e0u) == 0xb9000280u || // str wN,[x20,#0..28]
+            (w & 0xfffc03e0u) == 0x29000280u)   // stp wN,wM,[x20,#0..28]
+            ++stores;
+    }
+    EXPECT_EQ(stores, 4u);
+}
+
+TEST_F(PagedDynrecTest, CounterBranchesNeedAtMostOneCallToPreserveCarry)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        const PhysPt at = Code + i * 32;
+        Write(at, {uint8_t(i ? 0x49 : 0x41), 0x75, 2, 0x9c, 0x59, 0xeb, 0xfe});
+        uint32_t words[64] = {};
+        const auto count = CPU_Core_Dynrec_BranchWordsAt(at, words, 64);
+        ASSERT_GT(count, 0u);
+        unsigned calls = 0;
+        for (Bitu j = 0; j < count; ++j)
+            calls += (words[j] & 0xfffffc1fu) == 0xd63f0000u;
+        EXPECT_LE(calls, 1u);
+    }
+}
+
+TEST_F(PagedDynrecTest, PartialFlagsBeforePagedTransfersCalledHelpersOnRamHits)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        const PhysPt at = Code + i * 32;
+        Write(at, {
+            uint8_t(i < 2 ? 0xff : 0xd1), uint8_t(i & 1 ? 0xc8 : 0xc0), // inc, dec, rol, ror eax
+            0x89, 0x07,             // mov [edi],eax
+            0x8b, 0x0e,             // mov ecx,[esi]
+            0x39, 0xd1, 0x75, 2,    // cmp ecx,edx; jne
+            0x9c, 0x59, 0xeb, 0xfe,
+        });
+        uint32_t words[128] = {};
+        const auto count = CPU_Core_Dynrec_BranchWordsAt(at, words, 128);
+        ASSERT_GT(count, 0u);
+        for (Bitu j = 0; j < count; ++j)
+            EXPECT_NE(words[j] & 0xfffffc1fu, 0xd63f0000u) << i; // blr
+    }
+}
+
+TEST_F(PagedDynrecTest, ShiftsBeforePagedTransfersAvoidFlagRoundTrips)
+{
+    Write(Code, {
+        0xc1, 0xea, 4,          // shr edx,4
+        0x8b, 0x07,             // mov eax,[edi]
+        0xc1, 0xe0, 8,          // shl eax,8
+        0x89, 0x06,             // mov [esi],eax
+        0xc1, 0xf9, 3,          // sar ecx,3
+        0x8a, 0x1e,             // mov bl,[esi]
+        0x39, 0xea, 0x75, 2,    // cmp edx,ebp; jne
+        0x9c, 0x59, 0xeb, 0xfe,
+    });
+    uint32_t words[128] = {};
+    const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 128);
+    ASSERT_GT(count, 0u);
+    EXPECT_LE(count, 56u);
+}
+
+TEST_F(PagedDynrecTest, CarryChainsAcrossPagedTransfersAvoidFlagRoundTrips)
+{
+    Write(Code, {
+        0x03, 0x16,             // add edx,[esi]
+        0x19, 0xc9,             // sbb ecx,ecx
+        0x88, 0x47, 3,          // mov [edi+3],al
+        0x03, 0xdd,             // add ebx,ebp
+        0x8a, 0x06,             // mov al,[esi]
+        0x13, 0x74, 0x8f, 4,    // adc esi,[edi+ecx*4+4]
+        0x8b, 0x17,             // mov edx,[edi]
+        0x39, 0xea, 0x75, 2,    // cmp edx,ebp; jne
+        0x9c, 0x59, 0xeb, 0xfe,
+    });
+    uint32_t words[192] = {};
+    const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 192);
+    ASSERT_GT(count, 0u);
+    // Five checked transfers, two carry chains and both block exits.
+    EXPECT_LE(count, 80u);
+}
+
+TEST_F(PagedDynrecTest, FaultOnlyFlagsStayOffTheRamHitPath)
+{
+    // Both paths replace ADD's flags. Only a failed load needs them.
+    Write(Code, {0x83, 0xc7, 4,       // add edi,4
+                 0x38, 0x1f,          // cmp [edi],bl
+                 0x75, 2, 0x9c, 0x5a, 0xeb, 0xfe});
+    uint32_t words[64] = {};
+    const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 64);
+    ASSERT_GT(count, 0u);
+    EXPECT_LE(count, 33u);
+    Write(Handler, {0xeb, 0xfe});
+    reg_edi = Missing - 4;
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 3);
+    EXPECT_EQ(reg_edi, Missing);
+    EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, FLAG_AF | FLAG_PF);
+}
+
+TEST_F(PagedDynrecTest, EnablingPagingRestoresFlagsOmittedByUnpagedCode)
+{
+    Write(Code, {0x83, 0xc7, 4, 0x38, 0x1f, 0x75, 2, 0x9c, 0x5a, 0xeb, 0xfe});
+    Write(Handler, {0xeb, 0xfe});
+    CPU_SET_CRX(0, cpu.cr0 & ~CR0_PAGING);
+    uint32_t words[64] = {};
+    const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 64);
+    ASSERT_GT(count, 0u);
+    EXPECT_LE(count, 31u);
+
+    CPU_SET_CRX(0, cpu.cr0 | CR0_PAGING);
+    use_dynamic_core_with_paging = true;
+    reg_edi = Missing - 4;
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 3);
+    EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, FLAG_AF | FLAG_PF);
+}
+
 TEST_F(PagedDynrecTest, FixedPageCopiesFitFourArmInstructionsPerGuest)
 {
     Write(Code, {
@@ -1762,6 +1951,195 @@ TEST_F(PagedDynrecTest, X87CompareForwardsStatusToAx)
     }
 }
 #endif
+
+TEST_F(PagedDynrecTest, NarrowBranchesAndSavedFlagsMatchNormalCore)
+{
+    const std::vector<std::vector<uint8_t>> ops = {
+        {0x38, 0x1f},             // cmp [edi],bl
+        {0x3a, 0x27},             // cmp ah,[edi]
+        {0x3c, 0x80},             // cmp al,80h
+        {0x80, 0xfc, 0xff},       // cmp ah,0ffh
+        {0x84, 0xdc},             // test ah,bl
+        {0xa8, 0x81},             // test al,81h
+        {0xf6, 0xc4, 0x41},       // test ah,41h
+        {0x66, 0x85, 0xd8},       // test ax,bx
+        {0x66, 0xa9, 0, 0x80},    // test ax,8000h
+        {0x66, 0xf7, 0x07, 1, 0x80}, // test word [edi],8001h
+        {0xf7, 0xc0, 1, 0, 0, 0x80}, // test eax,80000001h
+    };
+    PhysPt at = Code;
+    for (const auto &op : ops) {
+        for (unsigned cc = 0; cc < 16; ++cc, at += 16) {
+            auto code = op;
+            // Jcc skips MOV CL,1. Both paths save the comparison flags.
+            code.insert(code.end(), {uint8_t(0x70 + cc), 2, 0xb1, 1, 0x9c, 0x5a, 0xeb, 0xfe});
+            Write(at, code);
+            for (const uint32_t v : {0x81000000u, 0x00808080u, 0xffff7fffu, 0x12ff0181u}) {
+                SCOPED_TRACE(testing::Message() << std::hex << at << " input " << v);
+                const auto run = [&](Bits (*core)(void)) {
+                    reg_eax = v;
+                    reg_ebx = 0x23450080;
+                    reg_ecx = 0;
+                    reg_edi = 0x50fff;
+                    mem_writew(reg_edi, 0x8080);
+                    RunFrom(at, core);
+                    EXPECT_EQ(reg_eip, at + code.size() - 2);
+                    EXPECT_EQ(reg_eax, v);
+                    return (reg_edx & FMASK_TEST) | (reg_ecx << 16);
+                };
+                const auto expected = run(CPU_Core_Normal_Run);
+                ASSERT_EQ(run(CPU_Core_Dynrec_Run), expected);
+            }
+        }
+    }
+}
+
+TEST_F(PagedDynrecTest, NarrowLoadFaultKeepsEarlierByteFlagsAndFullDestination)
+{
+    Write(Code, {0x38, 0xdc,             // cmp ah,bl
+                 0x66, 0x8b, 0x2f,       // mov bp,[edi]
+                 0x85, 0xed, 0xeb, 0xfe}); // test ebp,ebp
+    Write(Handler, {0xeb, 0xfe});
+    reg_eax = 0x12348000;
+    reg_ebx = 1;
+    reg_ebp = 0x56789abc;
+    reg_edi = Missing - 1;
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 2);
+    EXPECT_EQ(reg_ebp, 0x56789abcu);
+    EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, FLAG_OF | FLAG_AF);
+}
+
+TEST_F(PagedDynrecTest, SecondLoadFaultSeesCompletedWordMoveAndEarlierFlags)
+{
+    Write(Code, {0x31, 0xc0,       // xor eax,eax
+                 0x66, 0x8b, 0x2e, // mov bp,[esi]
+                 0x3b, 0x2f,       // cmp ebp,[edi]
+                 0x76, 2, 0x9c, 0x5a, 0xeb, 0xfe});
+    Write(Handler, {0xeb, 0xfe});
+    reg_ebp = 0x56789abc;
+    reg_esi = 0x50fff;
+    reg_edi = Missing;
+    mem_writew(reg_esi, 0x1234);
+    PAGING_ClearTLB();
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 5);
+    EXPECT_EQ(reg_ebp, 0x56781234u);
+    EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, FLAG_ZF | FLAG_PF);
+}
+
+TEST_F(PagedDynrecTest, ByteTestBranchSurvivesLoadIntoTestedRegister)
+{
+    Write(Code, {0xf6, 0xc2, 1, // test dl,1
+                 0x8b, 0x16,    // mov edx,[esi]
+                 0x74, 2, 0xb1, 1, 0x9c, 0x58, 0xeb, 0xfe});
+    for (const uint32_t bit : {0u, 1u}) {
+        reg_ecx = 0;
+        reg_edx = 0xffffff00u | bit;
+        reg_esi = 0x50000;
+        mem_writed(reg_esi, 1 - bit);
+        PAGING_ClearTLB();
+        RunFrom(Code);
+        EXPECT_EQ(reg_edx, 1 - bit);
+        EXPECT_EQ(reg_ecx, bit);
+        EXPECT_EQ(bool(reg_eax & FLAG_ZF), !bit);
+    }
+}
+
+TEST_F(PagedDynrecTest, IncKeepsCarryWhenAdcLeavesItsOperandUnchanged)
+{
+    Write(Code, {0xf9,                   // stc
+                 0x83, 0xd0, 0xff,       // adc eax,-1
+                 0x41,                   // inc ecx
+                 0x9c, 0x5a, 0xeb, 0xfe}); // pushfd; pop edx
+    reg_eax = 42;
+    reg_ecx = 0xffffffff;
+    RunFrom(Code);
+    EXPECT_EQ(reg_eax, 42u);
+    EXPECT_EQ(reg_ecx, 0u);
+    EXPECT_EQ(reg_edx & (FLAG_CF | FLAG_ZF), FLAG_CF | FLAG_ZF);
+}
+
+TEST_F(PagedDynrecTest, FaultBeforeFlagOverwriteKeepsWordComparison)
+{
+    Write(Code, {0x66, 0x39, 0xd8,       // cmp ax,bx
+                 0x8b, 0x2f,             // mov ebp,[edi]
+                 0x85, 0xed, 0xeb, 0xfe}); // test ebp,ebp
+    Write(Handler, {0xeb, 0xfe});
+    reg_eax = 0x8000;
+    reg_ebx = 1;
+    reg_edi = Missing;
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 3);
+    EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, FLAG_OF | FLAG_AF | FLAG_PF);
+}
+
+TEST_F(PagedDynrecTest, FaultAfterRegisterReusePreservesPartialAndShiftFlags)
+{
+    Write(Handler, {0xeb, 0xfe});
+    const uint32_t kept = FLAG_ZF | FLAG_AF | FLAG_PF;
+    struct Case {
+        uint8_t opcode, modrm;
+        uint32_t input, flags;
+    };
+    const Case cases[] = {
+        {0xff, 0xc0, 0xffffffff, FLAG_CF | kept}, // inc
+        {0xff, 0xc8, 0x80000000, FLAG_CF | FLAG_OF | FLAG_AF | FLAG_PF}, // dec
+        {0xd1, 0xc0, 0x80000000, kept | FLAG_CF | FLAG_OF}, // rol
+        {0xd1, 0xc8, 0x40000000, kept}, // ror
+        {0xd1, 0xe0, 0x80000000, FLAG_CF | FLAG_OF | kept}, // shl
+        {0xd1, 0xe8, 0x80000001, FLAG_CF | FLAG_OF | FLAG_AF | FLAG_PF}, // shr
+        {0xd1, 0xf8, 0xffffffff, FLAG_CF | FLAG_SF | FLAG_AF | FLAG_PF}, // sar
+    };
+    PhysPt at = Code;
+    for (const auto &c : cases) {
+        Write(at, {0x83, 0xc2, 1,           // add edx,1 sets CF, ZF, AF, PF
+                   c.opcode, c.modrm,
+                   0x89, 0xd8,             // mov eax,ebx
+                   0x89, 0x07,             // mov [edi],eax
+                   0x31, 0xc9, 0xeb, 0xfe}); // xor ecx,ecx
+        reg_esp = Stack;
+        reg_edi = Missing;
+        reg_edx = 0xffffffff;
+        reg_ebx = 42;
+        reg_eax = c.input;
+        RunFrom(at);
+        ASSERT_EQ(reg_eip, Handler);
+        EXPECT_EQ(mem_readd(reg_esp + 4), at + 7);
+        EXPECT_EQ(reg_eax, 42u);
+        EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, c.flags) << unsigned(c.modrm);
+        at += 32;
+    }
+}
+
+TEST_F(PagedDynrecTest, FaultingStorePreservesCarryArithmeticFlags)
+{
+    Write(Handler, {0xeb, 0xfe});
+    for (unsigned sub = 0; sub < 2; ++sub) {
+        const PhysPt at = Code + sub * 32;
+        Write(at, {0x83, 0xc0, 1,           // add eax,1
+                   uint8_t(sub ? 0x19 : 0x11), 0xd9, // sbb/adc ecx,ebx
+                   0x89, 0x0f,             // mov [edi],ecx
+                   0x31, 0xd2, 0xeb, 0xfe}); // xor edx,edx
+        for (const uint32_t carry : {0u, 1u}) {
+            reg_esp = Stack;
+            reg_edi = Missing;
+            reg_eax = 0u - carry;
+            reg_ecx = 0;
+            reg_ebx = 0xffffffff;
+            RunFrom(at);
+            ASSERT_EQ(reg_eip, Handler);
+            EXPECT_EQ(mem_readd(reg_esp + 4), at + 5);
+            EXPECT_EQ(reg_ecx, carry ? 0u : sub ? 1u : 0xffffffffu);
+            const uint32_t expected = carry ? FLAG_ZF | FLAG_CF | FLAG_PF | FLAG_AF :
+                                      sub ? FLAG_CF | FLAG_AF : FLAG_SF | FLAG_PF;
+            EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, expected);
+        }
+    }
+}
 
 TEST_F(PagedDynrecTest, X87RangeSurvivesComparisonAndDoubleLoad)
 {

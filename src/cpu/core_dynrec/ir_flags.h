@@ -19,9 +19,6 @@
 // Flag liveness over the instruction list: for each instruction, the
 // arithmetic flags code after it may read. An instruction "kills" a flag when
 // it replaces the lazy flags record the flag comes from.
-//
-// As with the existing invalidation of dead flags, a fault or interrupt between
-// a dropped record and the instruction that kills it sees stale flags.
 
 enum {
 	FLG_CF=0x01,FLG_PF=0x02,FLG_AF=0x04,FLG_ZF=0x08,FLG_SF=0x10,FLG_OF=0x20,
@@ -55,6 +52,23 @@ static bool ir_flags_neutral(Bitu o) {
 static void ir_flags_alu(Bitu which,uint8_t &reads,uint8_t &kills) {
 	kills=FLG_ALL;
 	reads=(which==2 || which==3) ? FLG_CF : 0;      // adc, sbb
+}
+
+// A page fault saves the flags from before the memory instruction, even
+// when the instruction would replace them on success. LEA never accesses RAM.
+static bool ir_may_page_fault(const DynIrOp &op) {
+	if (!paging.enabled) return false;
+	const Bitu o=op.opcode;
+	if (op.has_modrm && op.modrm<0xc0 && o!=0x8d) return true;
+	if ((o>=0x50 && o<=0x61) || (o>=0x6c && o<=0x6f) ||
+	    (o>=0xa0 && o<=0xaf && o!=0xa8 && o!=0xa9)) return true;
+	switch (o) {
+		case 0x06: case 0x07: case 0x0e: case 0x16: case 0x17: case 0x1e: case 0x1f:
+		case 0x68: case 0x6a: case 0x8f: case 0xc8: case 0xc9: case 0xd7: case 0xe8:
+		case 0x0fa0: case 0x0fa1: case 0x0fa8: case 0x0fa9: return true;
+		case 0xff: return ((op.modrm>>3)&7)==6;
+		default: return false;
+	}
 }
 
 // What op reads and kills; anything not known reads all and kills none.
@@ -92,6 +106,7 @@ static void ir_flags_effect(const DynIrOp &op,uint8_t &reads,uint8_t &kills) {
 		// fcmov and fcomi read or set EFLAGS; the rest leave them
 		reads=(op.modrm>=0xc0 && (o==0xda || o==0xdb || o==0xdf)) ? FLG_ALL : 0;
 	}
+	if (ir_may_page_fault(op)) reads=FLG_ALL;
 }
 
 static inline uint8_t ir_flags_live_in(Bitu off) {

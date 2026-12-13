@@ -872,16 +872,20 @@ static INLINE void gen_lea(HostReg dest_reg,Bitu scale,Bits imm) {
 	gen_add_imm(dest_reg, imm);
 }
 
-// generate a call to a parameterless function
 // Moves the pinned guest registers to (store) or from cpu_regs; a store moves
 // only those cpu_regs may lack unless all.
 static void gen_sync_pinned_regs(bool store, bool all = false) {
-	const uint8_t stale = all ? 0xff : gen_pinned_out_of_line ? gen_pinned_dirty : gen_pinned_unsaved;
+	const uint8_t mask = !store || all ? 0xff : gen_pinned_out_of_line ? gen_pinned_dirty : gen_pinned_unsaved;
+	const auto needed = [mask](Bitu i) { return (mask & (1u << i)) && pinned_guest_reg[i] != HOST_zr; };
 	for (Bitu i = 0; i < 8; i++) {
-		if (pinned_guest_reg[i] == HOST_zr) continue;
-		if (store && !(stale & (1 << i))) continue;
-		if (store) cache_addd( STR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) ); // str pinned, [cpu_regs.regs[i]]
-		else cache_addd( LDR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) );     // ldr pinned, [cpu_regs.regs[i]]
+		if (!needed(i)) continue;
+		if (i+1 < 8 && needed(i+1)) {
+			// STP/LDP Wt,Wt2,[cpu_regs,#4*i]
+			cache_addd( (store ? 0x29000000 : 0x29400000) + (i << 15) +
+			            (pinned_guest_reg[i+1] << 10) + (FC_REGS_ADDR << 5) + pinned_guest_reg[i] );
+			i++;
+		} else if (store) cache_addd( STR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) );
+		else cache_addd( LDR_IMM(pinned_guest_reg[i], FC_REGS_ADDR, i * 4) );
 	}
 }
 
@@ -1410,11 +1414,10 @@ static bool gen_cf_to_reg(Bitu prev_type,HostReg reg) {
 			const bool adc=kind==CF_ADC;
 			cache_addd( gen_flags_load(temp2, adc ? res : var1, 4) );
 			cache_addd( gen_flags_load(temp3, adc ? var1 : res, 4) );
-			cache_addd( 0xcb000000 + reg + (temp2 << 5) + (temp3 << 16) );  // sub reg, temp2, temp3 (64-bit)
-			cache_addd( UBFM64(reg, reg, 63, 63) );                    // lsr reg, reg, #63
-			if (adc) {
-				cache_addd( 0x6b00001f + (temp3 << 16) + (temp2 << 5) );        // cmp temp2, temp3
-			} else {
+			// reg may be temp2. Capture both LO and EQ before overwriting it.
+			cache_addd( 0x6b00001f + (temp3 << 16) + (temp2 << 5) ); // cmp temp2, temp3
+			cache_addd( 0x1a9f27e0 + reg );                           // cset reg, lo
+			if (!adc) {
 				cache_addd( gen_flags_load(temp3, var2, 4) );
 				cache_addd( 0x3100001f + (1 << 10) + (temp3 << 5) );            // cmn temp3, #1
 			}
