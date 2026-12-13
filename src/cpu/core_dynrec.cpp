@@ -489,6 +489,16 @@ Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
 }
 
 #if C_DEBUG && defined(DRC_REGION_IR)
+// Copy the block through the taken link, excluding out-of-line stubs.
+Bitu CPU_Core_Dynrec_BranchWordsAt(PhysPt lin,uint32_t *words,Bitu capacity) {
+	if (!CPU_Core_Dynrec_TranslateAt(lin) || !decode.block->link[1].site) return 0;
+	const auto start=decode.block->cache.start;
+	const Bitu count=(decode.block->link[1].site-start)/4+1;
+	if (count>capacity) return 0;
+	memcpy(words,start,count*4);
+	return count;
+}
+
 Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin) {
 	region_bytes=0;
 	CPU_Core_Dynrec_TranslateAt(lin);

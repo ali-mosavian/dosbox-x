@@ -39,6 +39,7 @@
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
 void CPU_Core_Dynrec_Cache_Reset(void);
 Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin);
+Bitu CPU_Core_Dynrec_BranchWordsAt(PhysPt lin, uint32_t *words, Bitu capacity);
 extern bool use_dynamic_core_with_paging;
 
 void VGAMEM_USEC_write_delay();
@@ -1387,6 +1388,97 @@ TEST_F(MmxTest, MovqStreamsNoLongerExitAtEachInstruction)
     }
 }
 
+// Trace the RAM-hit path with CR0.EM/TS clear, cycles left and JNZ taken.
+// Count from the first instruction revisited, including the backedge.
+TEST_F(MmxTest, CountedTransfersFitFiveArmInstructionsPerGuest)
+{
+    for (unsigned mode = 1; mode <= 3; ++mode) {
+        auto code = Stream(mode & 1, mode & 2);
+        code.resize(code.size() - 2);
+        const auto transfers = code.size()/4;
+        code.insert(code.end(), {0x83, uint8_t(mode == 2 ? 0xc7 : 0xc6), 64, 0x49,
+                                 0x75, uint8_t(-int(code.size()) - 6), 0x9c, 0x5b, 0xeb, 0xfe});
+        const PhysPt at = Code + 128*mode;
+        Write(at, code);
+        uint32_t words[192] = {};
+        const auto count = CPU_Core_Dynrec_BranchWordsAt(at, words, 192);
+        ASSERT_GT(count, 0u);
+        unsigned visited[192] = {}, steps = 0, pc = 0;
+        while (!visited[pc]) {
+            visited[pc] = ++steps;
+            const auto op = words[pc];
+            if (pc + 1 == count) {
+                ASSERT_EQ(op >> 26, 5u); // B to the linked block
+                pc = 0;
+            } else if ((op & 0xff00001f) == 0x34000000 || // CBZ w0, coprocessor available
+                       (op & 0xff000000) == 0x35000000 || // CBNZ counter
+                       (op & 0xff00001f) == 0x54000001 || // B.NE
+                       (op & 0xff00001f) == 0x5400000c) { // B.GT
+                pc += int32_t(op << 8) >> 13;
+            } else {
+                ASSERT_NE(op >> 26, 5u); // fell through to the wrong link
+                ++pc;
+            }
+            ASSERT_LT(pc, count);
+        }
+        // Each transfer needs two instructions plus a share of the
+        // page guard. Allow 31 for setup, address arithmetic and control.
+        EXPECT_LE(steps + 1 - visited[pc], 3*transfers + 31) << mode;
+    }
+}
+
+TEST_F(MmxTest, CountedTransfersKeepCarryAndCounterFlagsOnEveryExit)
+{
+    Write(Code, {
+        0x0f, 0x6f, 0x06,    // movq mm0,[esi]
+        0x0f, 0x6f, 0x4e, 8, // movq mm1,[esi+8]
+        0x83, 0xc7, 64,      // add edi,64
+        0x49,                // dec ecx
+        0x75, 0xf3,          // jnz Code
+        0x9c, 0x5b,          // pushfd; pop ebx
+        0xeb, 0xfe,
+    });
+    Write(Handler, {0x9c, 0x5b, 0xeb, 0xfe});
+    reg_esi = 0x50000;
+    mem_writed(reg_esi, 12);
+    for (int trips = 1; trips <= 4; ++trips) {
+        for (const uint32_t initial : {4u, 0x80000001u}) {
+            reg_ecx = initial;
+            reg_edi = 0xffffff80;
+            reg_eip = Code;
+            CPU_Cycles = 5 * trips - 1;
+            CPU_Core_Dynrec_Run();
+            const uint32_t result = initial - trips;
+            ASSERT_EQ(reg_eip, result ? Code : Code + 13);
+            ASSERT_EQ(CPU_Cycles, -1);
+            EXPECT_EQ(reg_ecx, result);
+            EXPECT_EQ(reg_edi, 0xffffff80u + trips*64);
+            RunFrom(Handler);
+            EXPECT_EQ(bool(reg_ebx & FLAG_CF), trips == 2);
+            EXPECT_EQ(bool(reg_ebx & FLAG_ZF), result == 0);
+            EXPECT_EQ(bool(reg_ebx & FLAG_SF), result >= 0x80000000u);
+            EXPECT_EQ(bool(reg_ebx & FLAG_OF), result == 0x7fffffffu);
+            EXPECT_EQ(bool(reg_ebx & FLAG_AF), (result & 15) == 15);
+        }
+    }
+}
+
+TEST_F(MmxTest, NextIterationFaultSeesCompletedCounterAndCarry)
+{
+    Write(Code, {0x0f, 0x6f, 0x06, 0x0f, 0x6f, 0x4e, 8, // movq mm0,[esi]; movq mm1,[esi+8]
+                 0x83, 0xc6, 16, 0x49, 0x75, 0xf3, 0xeb, 0xfe});
+    Write(Handler, {0xeb, 0xfe});
+    reg_esi = Missing - 16;
+    mem_writed(reg_esi, 42);
+    reg_ecx = 0x80000000;
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code);
+    EXPECT_EQ(reg_ecx, 0x7fffffffu);
+    EXPECT_EQ(reg_esi, Missing);
+    EXPECT_EQ(mem_readd(reg_esp + 12) & FMASK_TEST, FLAG_AF | FLAG_PF | FLAG_OF);
+}
+
 TEST_F(MmxTest, InPlaceReversePreservesBothHalvesAndSetsX87Tags)
 {
     Write(Code, Stream(true, true));
@@ -1537,7 +1629,7 @@ TEST_F(MmxTest, MovqResetsTopBetweenX87OperationsAndEmmsEmptiesTags)
         0xeb, 0xfe,
     });
     RunFrom(Code);
-    EXPECT_EQ(reg_ax & 0x3800, 0u);
+    EXPECT_EQ(reg_ax & 0x3800u, 0u);
     EXPECT_EQ(fpu.sw.top, 7u);
     for (unsigned i = 0; i < 8; ++i) EXPECT_EQ(fpu.regvalid[i], i == 7);
 }

@@ -42,7 +42,7 @@ enum RegionKind : uint8_t {
 	RK_STORE,		// size bytes of b to linear address a
 	RK_PUT,			// guest register g = a, or its size bytes from bit scale
 	RK_SETVAR,		// the cpu variable g = a; the region's last node when g is REGION_EIP
-	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b, res c and type imm, each if present
+	RK_FLAGS,		// lazy flags record fields: var1 a, var2 b (kept CF for inc/dec), res c and type imm, each if present
 	RK_BRANCH,		// compares a with b, or with 0 without b, then reduces the cycles and
 					// branches on host condition imm; only the fall-through's flags follow
 	RK_GUARD,		// require a 32-bit stack mask and, when present, a zero SS base
@@ -81,6 +81,7 @@ enum { REGION_STACK_MASK=6, REGION_STACK_NOTMASK=7, REGION_EIP=8, REGION_VARS=9 
 static struct {
 	RegionNode node[REGION_MAX_NODES];
 	Bitu nodes;
+	Bitu inputs;			// RK_GUEST and RK_CONST
 	RegionInsn insn[REGION_MAX_INSNS];
 	Bitu insns;
 	Bitu accesses;		// loads and stores, each with a slow path
@@ -101,6 +102,7 @@ static struct {
 
 static int16_t region_add(RegionKind kind,int16_t a=REGION_NONE,int16_t b=REGION_NONE,uint32_t imm=0) {
 	RegionNode &n=region.node[region.nodes];
+	if (kind==RK_GUEST || kind==RK_CONST) region.inputs++;
 	n.kind=kind; n.op=0; n.size=4; n.g=0; n.scale=0;
 	n.insn=(uint8_t)(region.insns-1);
 	n.a=a; n.b=b; n.c=REGION_NONE; n.imm=imm;
@@ -256,21 +258,6 @@ static int16_t region_flags_op(RegionAlu alu,Bitu flags_type,int16_t a,int16_t b
 	return res;
 }
 
-// inc and dec set the flags add and sub of 1 do, but keep CF: they are
-// lifted when CF or all the others are dead.
-static bool region_inc_dec_lifts(void) {
-	const uint8_t live=decode.flags_live & FLG_ALL;
-	return !(live & FLG_CF) || !(live & ~FLG_CF);
-}
-
-static int16_t region_inc_dec(int16_t a,bool dec) {
-	if (decode.flags_live & (FLG_ALL & ~FLG_CF))	// CF is dead
-		return region_flags_op(dec ? RA_SUB : RA_ADD,dec ? t_SUBd : t_ADDd,a,region_const(1));
-	const int16_t n=region_add(RK_ALUI,a,REGION_NONE,1);
-	region.node[n].op=dec ? RA_SUB : RA_ADD;
-	return n;
-}
-
 static const Bitu region_alu_flags[8]={t_ADDd,t_ORd,0,0,t_ANDd,t_SUBd,t_XORd,t_CMPd};
 static const RegionAlu region_alu_op[8]={RA_ADD,RA_OR,RA_ADD,RA_SUB,RA_AND,RA_SUB,RA_XOR,RA_SUB};
 
@@ -289,6 +276,38 @@ static int16_t region_carry(void) {
 		case t_SUBd: case t_CMPd: return region_alu(RA_BELOW,region.flags.a,region.flags.b);
 		default: return region_const(0);
 	}
+}
+
+// INC and DEC keep CF. When both CF and the result flags are live,
+// replace the producer's record only across a fault-free boundary.
+static bool region_inc_dec_lifts(bool reg) {
+	const uint8_t live=decode.flags_live & FLG_ALL;
+	if (!(live & FLG_CF) || !(live & ~FLG_CF)) return true;
+	return reg && region_carry_known() && region.flags.after==region.insns &&
+	       region.node[region.nodes-1].kind!=RK_STORE;
+}
+
+static int16_t region_inc_dec(int16_t a,bool dec) {
+	const RegionAlu op=dec ? RA_SUB : RA_ADD;
+	const bool sets=decode.flags_live & (FLG_ALL & ~FLG_CF);
+	if (sets && !(decode.flags_live & FLG_CF))
+		return region_flags_op(op,dec ? t_SUBd : t_ADDd,a,region_const(1));
+	const int16_t n=region_add(RK_ALUI,a,REGION_NONE,1);
+	region.node[n].op=op;
+	if (sets) {
+		const int16_t cf=region_carry();
+		region.node[region.flags.before].kind=region.node[region.flags.behind].kind=RK_NOP;
+		// INC/DEC derive all other flags from the result alone.
+		const Bitu type=dec ? t_DECd : t_INCd;
+		const int16_t record=region_add(RK_FLAGS,REGION_NONE,cf,(uint32_t)type);
+		region.node[record].c=n;
+		region.flags.before=region.flags.behind=record;
+		region.flags.type=type;
+		region.flags.res=n;
+		region.flags.after=region.insns;
+		RecordFlagsType(type);
+	}
+	return n;
 }
 
 // adc and sbb whose own flags are dead, from a carry region_carry_known gives.
@@ -416,11 +435,11 @@ static bool region_can_lift(void) {
 			return mod==3 && which!=2 && which!=3 && which!=6 && !(decode.flags_live & FLG_ALL);
 		case 0x0fa4: case 0x0fac: return mod==3 && !(decode.flags_live & FLG_ALL);	// shld, shrd
 		case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf: return true;
-		case 0xff: return which<=1 && region_inc_dec_lifts();
+		case 0xff: return which<=1 && region_inc_dec_lifts(mod==3);
 	}
 	if (o>=0xb8 && o<=0xbf) return true;
 	if (o>=0x50 && o<=0x5f) return true;	// push, pop
-	if (o>=0x40 && o<=0x4f) return region_inc_dec_lifts();
+	if (o>=0x40 && o<=0x4f) return region_inc_dec_lifts(true);
 	return false;
 }
 
@@ -664,6 +683,7 @@ static void region_flush(void) {
 	}
 	decode.stack_checked=false;
 	region.nodes=0;
+	region.inputs=0;
 	region.insns=0;
 	region.accesses=0;
 	region.x87=0;
@@ -684,7 +704,7 @@ static RegionCompare region_branch_compare(BranchTypes btype) {
 			return RC_OPERANDS;
 		case t_ANDd: case t_ORd: case t_XORd: case t_TESTd:
 			return RC_RESULT;
-		case t_ADDd:
+		case t_INCd: case t_DECd: case t_ADDd:
 			return btype==BR_Z || btype==BR_NZ || btype==BR_S || btype==BR_NS ? RC_RESULT : RC_NONE;
 		default:
 			return RC_NONE;
@@ -712,7 +732,9 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	}
 	// the flags record moves behind the branch when only the fall-through may read it
 	const DynIrOp* jcc=decode.ir_op;
-	const bool taken_reads=!jcc || jcc->target==IR_OFF_PAGE || region_flags_read_at((Bitu)jcc->target);
+	// A partial update also publishes the previous instruction's carry.
+	const bool taken_reads=region.flags.type==t_INCd || region.flags.type==t_DECd ||
+	                       !jcc || jcc->target==IR_OFF_PAGE || region_flags_read_at((Bitu)jcc->target);
 	RegionNode record=region.node[region.flags.before];
 	if (!taken_reads) {
 		record.c=region.node[region.flags.behind].c;
@@ -784,11 +806,11 @@ static bool region_ret_near(Bitu bytes) {
 
 static void dyn_check_coprocessor(bool mmx);
 
-// Keep MOVQ runs separate. Entering MMX aliases the entire x87 stack,
+// Start a region at MOVQ. Entering MMX aliases the entire x87 stack,
 // and a later x87 instruction must reload it with TOP reset.
 static bool region_take_movq(const DynIrOp &h) {
 	if (!decode.ir_op || h.modrm>=0xc0) return false;
-	if (!region.mmx || !region_has_room()) {
+	if (!region.mmx || region.insns!=region.accesses || !region_has_room()) {
 		region_flush();
 		dyn_fpu_stack_flush();
 		dyn_fpu_stack_unchecked();
@@ -813,9 +835,16 @@ static bool region_take(void) {
 	if (h.opcode==0x0f6f || h.opcode==0x0f7f) {
 		if (region_take_movq(h)) return true;
 	}
-	if (region.mmx) region_flush();
 	if (region_is_jcc(h) && region.nodes+2<REGION_MAX_NODES &&
 	    region_branch_compare((BranchTypes)(h.opcode&0xf))!=RC_NONE) return false;	// see region_branch
+	// A register-only tail may branch back without re-entering MMX.
+	// Keep other memory operands and x87 operations in their own region.
+	if (region.mmx) {
+		const Bitu o=h.opcode;
+		const bool reg=h.has_modrm ? h.modrm>=0xc0 && (o<0xd8 || o>0xdf)
+		                           : o<0x50 || (o>=0xb0 && o<=0xbf);
+		if (!reg) region_flush();
+	}
 	if (region_takes_call()) return false;
 	if (!region_has_room() || !region_can_lift()) {
 		region_flush();

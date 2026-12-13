@@ -383,7 +383,7 @@ static void region_fold_range_base(RegionMappings &m,bool write) {
 // Limit the number of candidates independently of region length. Rewrite
 // addresses before liveness so unused LEAs disappear.
 static void region_plan_ranges(RegionMappings &m) {
-	if (region.self || region.accesses<2) return;
+	if ((region.self && !region.mmx) || region.accesses<2) return;
 	RegionRange candidates[2][8];
 	for (int16_t i=0;i<(int16_t)region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -435,7 +435,7 @@ static bool region_same_access(const RegionNode &n,int16_t prev) {
 // Only move a pure prefix. Its inputs must be unchanged throughout the
 // loop, and everything the body reads from it must survive the backedge.
 static void region_loop_prefix(RegionMappings &m) {
-	if (!region.self) return;
+	if (!region.self || region.mmx) return;
 	uint8_t written=0;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -526,7 +526,10 @@ static Bitu region_size_bound(void) {
 	const Bitu writeback=region.x87 ? gen_fpu_writeback_size(0xff,0,1) : dyn_fpu_stack_writeback_size(decode.fpu_stack);
 	const Bitu guard=decode.entry_assumed && region.accesses ? 36+DYN_SAVE_INFO_MAX+writeback : 0;
 	const Bitu mmx=region.mmx ? 48+region.accesses*20 : 0;
-	return guard+mmx+region.nodes*40+region.x87*REGION_X87_MAX+region_tail.reserved+
+	// A guest register needs at most one move. Constants are emitted
+	// by their consumers. Count both as one word to keep the bound cheap.
+	const Bitu body=region.inputs*4+(region.nodes-region.inputs)*40;
+	return guard+mmx+body+region.x87*REGION_X87_MAX+region_tail.reserved+
 	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
 }
 
@@ -747,7 +750,13 @@ static void region_emit_flags(const RegionNode &n) {
 	    !gen_flags_field_offset(&lflags.res,4,res) || !gen_flags_field_offset(&lflags.type,8,type))
 		IllegalOptionDynrec("region_emit");
 	if (n.a!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.a,temp2), var1, 4) );
-	if (n.b!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.b,temp3), var2, 4) );
+	if (n.imm==t_INCd || n.imm==t_DECd) {
+		uint32_t flags;
+		if (!gen_flags_field_offset(&reg_flags,4,flags)) IllegalOptionDynrec("region_emit_flags");
+		cache_addd( LDR_IMM(temp1,FC_REGS_ADDR,flags) );
+		cache_addd( BFI(temp1,region_reg(n.b,temp2),0,1) );
+		cache_addd( STR_IMM(temp1,FC_REGS_ADDR,flags) );
+	} else if (n.b!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.b,temp3), var2, 4) );
 	if (n.c!=REGION_NONE) cache_addd( gen_flags_store(region_reg(n.c,temp2), res, 4) );
 	if (n.imm) {
 		cache_addd( MOVZ64(temp3, n.imm, 0) );
@@ -848,6 +857,23 @@ static void region_emit(void) {
 #ifdef DRC_REGION_PROFILE
 	profile->words[RK_GUARD]+=(uint32_t)(cache.pos-guard_start)/4;
 #endif
+	// A handler clears the first range's entry, forcing the normal
+	// block link. Otherwise only the MMX setup is invariant. Repeat
+	// address generation and all page checks on every iteration.
+	if (region.mmx && region.self) {
+		for (unsigned j=0;j<2;j++) {
+			const int16_t first=mappings.range[j].first;
+			if (first==REGION_NONE || region.node[first].insn!=0) continue;
+			region_loop_entry=region_entry[j];
+			region_loop_body=cache.pos;
+#ifdef DRC_REGION_PROFILE
+			profile->guest=0;
+			profile=&region_profile_start();
+			profile->guest=(uint32_t)region.insns;
+#endif
+			break;
+		}
+	}
 	for (Bitu i=0;i<region.nodes;i++) {
 		if (!region_alloc.live[i]) continue;
 		const RegionNode &n=region.node[i];
@@ -1063,6 +1089,13 @@ static void region_emit(void) {
 			break;
 		}
 		case RK_BRANCH: {
+			if (n.b==REGION_NONE && (n.imm==ARM_EQ || n.imm==ARM_NE)) {
+				const HostReg result=region_alloc.home[n.a];
+				dyn_reduce_cycles();
+				region.branch_site=(DRC_PTR_SIZE_IM)cache.pos;
+				cache_addd( n.imm==ARM_EQ ? CBZ_FWD(result,0) : CBNZ_FWD(result,0) );
+				break;
+			}
 			if (!sub || after_sub!=cache.pos || sub->a!=n.a || sub->b!=n.b) {
 				const HostReg a=region_reg(n.a,temp2);
 				const uint32_t imm=region_is_const(n.b) ? region.node[n.b].imm : 0;
