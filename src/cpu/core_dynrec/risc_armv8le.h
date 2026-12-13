@@ -54,6 +54,7 @@
 
 // link blocks by patching a direct branch, see gen_jmp_patchable
 #define DRC_USE_PATCHED_LINKS
+#define DRC_LINK_BUDGET HOST_x8
 
 // find the target of indirect branches in generated code, see gen_block_lookup
 #define DRC_USE_BLOCK_LOOKUP
@@ -1206,6 +1207,19 @@ static void gen_return_function(void) {
 
 static void gen_patch_jmp(uint8_t * site, const uint8_t * target);
 static void cache_block_closing(uint8_t* block_start,Bitu block_size);
+
+// A compatible successor enters at B.LE. Other successors first publish
+// the incoming budget without changing the flags from SUBS.
+static void gen_budget_entry(CacheBlockDynRec *block,DRC_PTR_SIZE_IM branch) {
+	static_assert(CACHE_MAXSIZE<=UINT16_MAX,"linked entry offset");
+	const auto check=(const uint8_t *)branch;
+	const auto entry=block->page.carries_budget ? check : cache.pos;
+	block->page.budget_entry=(uint16_t)(entry-block->cache.start);
+	if (!block->page.carries_budget) {
+		gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+		gen_branch_to(check);
+	}
+}
 
 // Emits a branch to target that gen_patch_jmp can redirect; returns its address.
 static uint8_t * gen_jmp_patchable(const uint8_t * target) {

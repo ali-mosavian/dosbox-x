@@ -40,6 +40,9 @@ public:
 	struct {
 		uint16_t start,end;		// where in the page is the original code
 		bool paged;			// unpaged translations can omit flags needed on a page fault
+		uint8_t carries_budget:1;	// direct exits pass the remaining cycles in a register
+		uint8_t checked_links:2;	// exits that already checked for exhaustion
+		uint16_t budget_entry;		// entry offset for such a link
 		CodePageHandlerDynRec * handler;			// page containing this code
 	} page;
 	struct {

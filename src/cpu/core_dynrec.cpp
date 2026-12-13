@@ -489,6 +489,16 @@ Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
 }
 
 #if C_DEBUG && defined(DRC_REGION_IR)
+// Inspect linked code without retranslating it and losing the links.
+const uint32_t *CPU_Core_Dynrec_LinkedWordsAt(PhysPt lin,Bitu &count) {
+	auto *page=get_tlb_readhandler(lin);
+	if (!(page->flags&PFLAG_HASCODE)) return nullptr;
+	auto *block=static_cast<CodePageHandlerDynRec *>(page)->FindCacheBlock(lin&4095);
+	if (!block || !block->link[1].site) return nullptr;
+	count=(block->link[1].site-block->cache.start)/4+1;
+	return (const uint32_t *)block->cache.start;
+}
+
 // Copy the block through the taken link, excluding out-of-line stubs.
 Bitu CPU_Core_Dynrec_BranchWordsAt(PhysPt lin,uint32_t *words,Bitu capacity) {
 	if (!CPU_Core_Dynrec_TranslateAt(lin) || !decode.block->link[1].site) return 0;

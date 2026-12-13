@@ -233,8 +233,15 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	// start with the cycles check
 	dyn_fpu_stack_reset();
 	dyn_fpu_stack_unchecked();
+#ifdef DRC_LINK_BUDGET
+	decode.block->page.carries_budget=false;
+	decode.block->page.checked_links=0;
+	gen_mov_word_to_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(DRC_LINK_BUDGET));
+#else
 	gen_mov_word_to_reg(FC_RETOP,&CPU_Cycles,true);
 	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(FC_RETOP));
+#endif
 
 	decode.cycles=0;
 	decode.fpu_cr0_checked=false;
@@ -245,6 +252,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	decode.stack_flat=decode.entry_assumed && cpu.stack.big;
 	decode.stack_checked=false;
 	const uint8_t* const code_start=cache.pos;
+#ifdef DRC_LINK_BUDGET
+	decode.body_start=code_start;
+#endif
 	while (max_opcodes--) {
 		// leave room for the longest instruction, the block's exits and the
 		// out-of-line code its checks branch to; an open region, bound far

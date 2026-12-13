@@ -119,6 +119,9 @@ static struct DynDecodeDynRec {
 	DynIrOp head;			// prefixes, opcode and modrm of the instruction at op_start
 	uint8_t flags_live;		// FLG_ flags code after the instruction at op_start may read
 	const uint8_t* op_host_start;	// cache.pos when the instruction at op_start began
+#ifdef DRC_LINK_BUDGET
+	const uint8_t *body_start;
+#endif
 	bool fpu_cr0_checked;	// an x87 op of this block checked CR0, which no later one in it can change
 	bool fpu_masked;		// the block is translated for all x87 exceptions masked
 	bool fpu_masks_checked;	// generated code checked the masks agree with fpu_masked since they last changed
@@ -836,7 +839,16 @@ void CacheBlockDynRec::PatchLink(Bitu index) {
 	const bool was_rx=!cache_rw_mapped;
 	if (was_rx) cache_remap_rw();
 	const bool linked=link[index].to!=&link_blocks[index];
-	gen_patch_jmp(link[index].site,linked || !link[index].unlinked ? link[index].to->cache.xstart : link[index].unlinked);
+	auto target=linked || !link[index].unlinked ? link[index].to->cache.xstart : link[index].unlinked;
+#ifdef DRC_LINK_BUDGET
+	if (linked && page.carries_budget) {
+		const auto &dest=link[index].to->page;
+		target+=dest.budget_entry;
+		// Skip B.LE only if the source performed the same check.
+		if (dest.carries_budget && (page.checked_links & (1u<<index))) target+=4;
+	}
+#endif
+	gen_patch_jmp(link[index].site,target);
 	if (was_rx) cache_remap_rx();
 #else
 	(void)index;
@@ -847,12 +859,22 @@ void CacheBlockDynRec::PatchLink(Bitu index) {
 static const Bitu DYN_LINK_STUB_MAX=32;
 
 static void dyn_return_via_lookup(void);
+#ifdef DRC_LINK_BUDGET
+static void region_charge_link(Bitu index);
+#endif
 
 // A relative jump within a page follows the source mapping. A different
 // page can be remapped independently, and a 16-bit IP can wrap within a page.
 static void dyn_jmp_link(Bitu index,uint32_t delta) {
+#ifdef DRC_LINK_BUDGET
+	const bool budget=decode.block->page.carries_budget;
+	if (budget) region_charge_link(index);
+#endif
 #ifdef DRC_USE_BLOCK_LOOKUP
 	if (delta && (!cpu.code.big || !decode.big_op || (decode.code_start>>12)!=((uint32_t)(decode.code_start+delta)>>12))) {
+#ifdef DRC_LINK_BUDGET
+		if (budget) gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+#endif
 		dyn_return_via_lookup();
 		return;
 	}
@@ -862,6 +884,9 @@ static void dyn_jmp_link(Bitu index,uint32_t delta) {
 #ifdef DRC_USE_PATCHED_LINKS
 	decode.block->link[index].site=gen_jmp_patchable(link_blocks[index].cache.xstart);
 	dyn_tail_reserved+=DYN_LINK_STUB_MAX;
+#ifdef DRC_LINK_BUDGET
+	if (budget) dyn_tail_reserved+=4;
+#endif
 #else
 	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
 #endif
@@ -903,7 +928,14 @@ static void dyn_fill_blocks(void) {
 			}
 			case cycle_check:
 				// cycles are <=0 so exit the core
+#ifdef DRC_LINK_BUDGET
+				if (decode.block->page.carries_budget) gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+#endif
 				dyn_return(BR_Cycles);
+#ifdef DRC_LINK_BUDGET
+				// Include the alternate entry in the cycle exit's size bound.
+				gen_budget_entry(decode.block,save_info_dynrec[sct].branch_pos);
+#endif
 				break;
 			case string_break:
 				// interrupt looped string instruction, can be continued later
@@ -952,6 +984,9 @@ static void dyn_fill_link_stubs(void) {
 		auto &link=decode.block->link[index];
 		if (!link.site) continue;
 		link.unlinked=(uint8_t*)cache_rwtox(cache.pos);
+#ifdef DRC_LINK_BUDGET
+		if (decode.block->page.carries_budget) gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+#endif
 		gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
 		gen_branch_to(link_blocks[index].cache.start);
 		gen_patch_jmp(link.site,link.unlinked);

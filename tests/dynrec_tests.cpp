@@ -40,6 +40,7 @@ void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
 void CPU_Core_Dynrec_Cache_Reset(void);
 Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin);
 Bitu CPU_Core_Dynrec_BranchWordsAt(PhysPt lin, uint32_t *words, Bitu capacity);
+const uint32_t *CPU_Core_Dynrec_LinkedWordsAt(PhysPt lin, Bitu &count);
 extern bool use_dynamic_core_with_paging;
 
 void VGAMEM_USEC_write_delay();
@@ -1413,6 +1414,154 @@ static unsigned TakenLoopWords(const uint32_t *words, Bitu count)
     return steps + 1 - visited[pc];
 }
 
+static const std::vector<uint8_t> LinkedLoop = {
+    0x83, 0xc0, 1,    // add eax,1
+    0x39, 0xd0,       // cmp eax,edx
+    0x74, 7,          // je exit
+    0x83, 0xc3, 2,    // add ebx,2
+    0x39, 0xcb,       // cmp ebx,ecx
+    0x75, 0xf2,       // jne Code
+    0xeb, 0xfe,
+};
+
+static void RunLinkedLoop(int cycles, PhysPt start = Code)
+{
+    reg_eax = reg_ebx = reg_ecx = reg_edx = 0;
+    reg_eip = start;
+    CPU_Cycles = cycles;
+    CPU_Core_Dynrec_Run();
+}
+
+TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAtBothBlockBoundaries)
+{
+    Write(Code, LinkedLoop);
+    RunLinkedLoop(60);
+    ASSERT_EQ(reg_eip, Code);
+    ASSERT_EQ(reg_eax, 10u);
+    ASSERT_EQ(reg_ebx, 20u);
+    ASSERT_EQ(CPU_Cycles, 0);
+
+    // Follow JE untaken, JNE taken and both direct links with cycles left.
+    Bitu sizes[2] = {};
+    const uint32_t *blocks[] = {CPU_Core_Dynrec_LinkedWordsAt(Code, sizes[0]),
+                                CPU_Core_Dynrec_LinkedWordsAt(Code + 7, sizes[1])};
+    ASSERT_NE(blocks[0], nullptr);
+    ASSERT_NE(blocks[1], nullptr);
+    unsigned total = 0, skipped = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        Bitu pc = 0;
+        for (;;) {
+            ASSERT_LT(pc, sizes[i]);
+            ASSERT_LE(++total, 96u);
+            const auto op = blocks[i][pc];
+            if (op >> 26 == 5) { // B
+                const auto target = uintptr_t(blocks[i] + pc) + (int32_t(op << 6) >> 4);
+                const auto next = uintptr_t(blocks[1-i]);
+                ASSERT_GE(target, next);
+                ASSERT_LT(target, next + 4*sizes[1-i]);
+                skipped += unsigned((target - next)/4);
+                break;
+            }
+            if ((op & 0xff00001f) == 0x54000001) pc += int32_t(op << 8) >> 13;
+            else ++pc;
+        }
+    }
+    EXPECT_LE(total - skipped, 25u);
+}
+
+TEST_F(PagedDynrecTest, LinkedBranchesStopAtEveryOriginalCycleBoundary)
+{
+    Write(Code, LinkedLoop);
+    Write(Handler, {0x9c, 0x5e, 0xeb, 0xfe}); // pushfd; pop esi
+    RunLinkedLoop(60);
+    for (int cycles = 1; cycles <= 18; ++cycles) {
+        RunLinkedLoop(cycles);
+        const unsigned blocks = (cycles + 2)/3;
+        EXPECT_EQ(reg_eip, blocks % 2 ? Code + 7 : Code) << cycles;
+        EXPECT_EQ(reg_eax, (blocks + 1)/2);
+        EXPECT_EQ(reg_ebx, (blocks/2)*2);
+        EXPECT_EQ(CPU_Cycles, cycles - 3*int(blocks));
+        RunFrom(Handler);
+        const unsigned result = blocks % 2 ? reg_eax : reg_ebx;
+        EXPECT_EQ(reg_esi & FMASK_TEST, result == 3 || result == 6 ? FLAG_PF : 0u) << cycles;
+    }
+
+    // Take the other edge of the first comparison with no cycles left.
+    reg_eax = 0;
+    reg_edx = 1;
+    reg_eip = Code;
+    CPU_Cycles = 3;
+    CPU_Core_Dynrec_Run();
+    ASSERT_EQ(reg_eip, Code + 14);
+    EXPECT_EQ(CPU_Cycles, 0);
+    RunFrom(Handler);
+    EXPECT_EQ(reg_esi & FMASK_TEST, FLAG_ZF | FLAG_PF);
+}
+
+TEST_F(PagedDynrecTest, LinkedBranchPublishesCyclesWhenItsTargetIsRewritten)
+{
+    Write(Code, LinkedLoop);
+    RunLinkedLoop(60);
+    Bitu count = 0;
+    auto *source = CPU_Core_Dynrec_LinkedWordsAt(Code + 7, count);
+    ASSERT_NE(source, nullptr);
+    mem_writeb(Code + 2, 5); // add eax,5
+    ASSERT_EQ(CPU_Core_Dynrec_LinkedWordsAt(Code + 7, count), source);
+    RunLinkedLoop(3, Code + 7);
+    EXPECT_EQ(reg_eip, Code);
+    EXPECT_EQ(reg_eax, 0u);
+    EXPECT_EQ(CPU_Cycles, 0);
+    RunLinkedLoop(12);
+    EXPECT_EQ(reg_eax, 10u);
+    EXPECT_EQ(reg_ebx, 4u);
+    EXPECT_EQ(CPU_Cycles, 0);
+}
+
+TEST_F(PagedDynrecTest, FaultAtLinkedTargetChargesPrecedingBlockOnce)
+{
+    Write(Code, LinkedLoop);
+    Write(Code + 7, {0x8b, 0x5e, 4}); // mov ebx,[esi+4]
+    Write(Handler, {0x31, 0xff, 0xeb, 0xfe});
+    reg_esi = 0x50000;
+    mem_writed(reg_esi + 4, 1);
+    RunLinkedLoop(60);
+    ASSERT_EQ(reg_eax, 10u);
+    reg_esi = Missing - 4;
+    RunLinkedLoop(4);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 7);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(CPU_Cycles, 0);
+    EXPECT_EQ(reg_eax, 1u);
+    EXPECT_EQ(reg_ebx, 0u);
+}
+
+TEST_F(PagedDynrecTest, LinkedBranchesKeepCycleCheckOnOrdinaryAndRemappedTargets)
+{
+    for (const PhysPt at : {Code, Code + 0xfe0}) {
+        const PhysPt target = at + 32;
+        Write(at, {0x83, 0xc0, 1, 0x39, 0xd0, 0x75, 25, 0xeb, 0xfe});
+        Write(target, {0xbb, 17, 0, 0, 0, 0xeb, 0xfe}); // mov ebx,17; jmp $
+        for (unsigned i = 0; i < 3; ++i) {
+            RunLinkedLoop(5, at);
+            ASSERT_EQ(reg_ebx, 17u);
+            ASSERT_EQ(reg_eip, target + 5);
+        }
+        RunLinkedLoop(2, at);
+        EXPECT_EQ(reg_eip, target);
+        EXPECT_EQ(reg_ebx, 0u);
+        EXPECT_EQ(CPU_Cycles, -1);
+        if (target % 4096 == 0) {
+            Map(target, 0x81000);
+            PAGING_ClearTLB();
+            Write(target, {0xbb, 42, 0, 0, 0, 0xeb, 0xfe});
+            RunLinkedLoop(5, at);
+            EXPECT_EQ(reg_ebx, 42u);
+            EXPECT_EQ(CPU_Cycles, 0);
+        }
+    }
+}
+
 static const std::vector<uint8_t> IndexedLoop = {
     0x8b, 0x03,       // mov eax,[ebx]
     0x03, 0x06,       // add eax,[esi]
@@ -1429,8 +1578,8 @@ TEST_F(PagedDynrecTest, IndexedLoopPublishedCompareFlagsOnEveryRamHit)
     uint32_t words[192] = {};
     const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 192);
     ASSERT_GT(count, 0u);
-    // Both indexed accesses stay on their respective pages.
-    EXPECT_LE(TakenLoopWords(words, count), 23u);
+    // Both pages hit and the cycle budget stays in a register.
+    EXPECT_LE(TakenLoopWords(words, count), 19u);
 }
 
 TEST_F(PagedDynrecTest, IndexedFaultDistinguishesEntryFlagsFromPreviousComparison)
@@ -1485,6 +1634,65 @@ TEST_F(PagedDynrecTest, IndexedLoopPublishesComparisonAtInterruptAndFallthrough)
     EXPECT_EQ(reg_ecx & FMASK_TEST, FLAG_ZF | FLAG_PF);
 }
 
+TEST_F(PagedDynrecTest, IndexedFaultChargesCompletedIterationsBeforeHandlerEntry)
+{
+    Write(Code, IndexedLoop);
+    Write(Handler, {0x31, 0xff, 0xeb, 0xfe}); // xor edi,edi; jmp $
+    reg_ebx = 0x50000;
+    reg_edx = 0x60000;
+    reg_esi = Missing - 8;
+    reg_edi = Missing + 4;
+    mem_writed(reg_ebx, 10);
+    mem_writed(reg_edx, 0);
+    mem_writed(reg_esi, 1);
+    mem_writed(reg_esi + 4, 2);
+    reg_eip = Code;
+    CPU_Cycles = 13; // two six-instruction iterations, then the fault at instruction two
+    CPU_Core_Dynrec_Run();
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(CPU_Cycles, -1);
+    EXPECT_EQ(reg_edi, Missing + 4);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 2);
+    EXPECT_EQ(mem_readd(reg_edx), 12u);
+}
+
+TEST_F(PagedDynrecTest, IndexedLoopHonorsCycleChangesByPageHandlerOnEitherExit)
+{
+    struct Timer : PageHandler {
+        int seen = 0;
+        uint32_t readd(PhysPt) override
+        {
+            seen = CPU_Cycles;
+            CPU_Cycles = 5;
+            return 32;
+        }
+    } timer;
+    Write(Code, IndexedLoop);
+    auto *old = MEM_GetPageHandler(0x71);
+    MEM_SetPageHandler(0x71, 1, &timer);
+    PAGING_LinkPage(0x71, 0x71);
+    for (bool taken : {false, true}) {
+        timer.seen = 0;
+        reg_ebx = 0x50000;
+        reg_edx = 0x60000;
+        reg_esi = 0x70ff8;
+        reg_edi = taken ? 0x71008 : 0x71004;
+        mem_writed(reg_ebx, 10);
+        mem_writed(reg_edx, 0);
+        mem_writed(reg_esi, 1);
+        mem_writed(reg_esi + 4, 2);
+        reg_eip = Code;
+        CPU_Cycles = 24;
+        CPU_Core_Dynrec_Run();
+        EXPECT_EQ(timer.seen, 12);
+        EXPECT_EQ(CPU_Cycles, -1);
+        EXPECT_EQ(reg_eip, taken ? Code : Code + 13);
+        EXPECT_EQ(mem_readd(reg_edx), 42u);
+    }
+    MEM_SetPageHandler(0x71, 1, old);
+    PAGING_ClearTLB();
+}
+
 static const std::vector<uint8_t> IndexedStores = {
     0x89, 0x04, 0xb3,       // mov [ebx+esi*4],eax
     0x89, 0x54, 0xb3, 4,    // mov [ebx+esi*4+4],edx
@@ -1500,7 +1708,7 @@ TEST_F(PagedDynrecTest, AdjacentIndexedStoresRepeatedAddressAndPageChecks)
     uint32_t words[192] = {};
     const auto count = CPU_Core_Dynrec_BranchWordsAt(Code, words, 192);
     ASSERT_GT(count, 0u);
-    EXPECT_LE(TakenLoopWords(words, count), 20u);
+    EXPECT_LE(TakenLoopWords(words, count), 17u);
 }
 
 TEST_F(PagedDynrecTest, IndexedStoresFaultInOrderOnTheNextIteration)

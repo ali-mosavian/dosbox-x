@@ -95,6 +95,7 @@ static struct {
 		int16_t before,behind;	// its flags nodes, ahead of and behind its ALU node
 	} flags;
 	Bitu exit_flags;		// deferred flags node at a cycle exit, zero if none
+	bool fallthrough_flags;
 	Bitu loop_cmp_end;	// accesses before this node may need the last iteration's CMP
 	bool self;			// this region is the entire body of a self-loop
 	DRC_PTR_SIZE_IM branch_site;	// the branch RK_BRANCH emitted
@@ -839,10 +840,11 @@ static bool region_branch(BranchTypes btype,DRC_PTR_SIZE_IM &site,bool self) {
 	const uint32_t cond=region_host_cond(btype);
 	if (how==RC_OPERANDS) region_add(RK_BRANCH,region.flags.a,region.flags.b,cond);
 	else region_add(RK_BRANCH,region.flags.res,REGION_NONE,cond);
-	// A cycle exit on a backedge may deliver an interrupt before the
-	// next iteration overwrites the flags.
-	region.exit_flags=self && !taken_reads ? region.nodes : 0;
-	if (!taken_reads && (self || region_flags_read_at(jcc->off+jcc->len))) region.node[region.nodes++]=record;
+	// Even a successor that overwrites the flags can take an interrupt
+	// before its first instruction. Keep the operands live to that exit.
+	region.exit_flags=taken_reads ? 0 : region.nodes;
+	region.fallthrough_flags=!taken_reads && (self || region_flags_read_at(jcc->off+jcc->len));
+	if (!taken_reads) region.node[region.nodes++]=record;
 	region_flush();
 	region.self=false;
 	site=region.branch_site;

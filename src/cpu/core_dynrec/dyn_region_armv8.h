@@ -245,11 +245,15 @@ static const HostReg mmx_base=HOST_x14, mmx_exponent=HOST_x15;
 // Zero on block entry. A positive budget marks a direct backedge.
 static const HostReg loop_cmp_pending=HOST_x15;
 
+static uint32_t region_reserved(uint32_t pages) {
+	return pages | (region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) :
+	                region.loop_cmp_end ? 1u<<loop_cmp_pending : 0);
+}
+
 static bool region_allocate(uint32_t pages=0) {
 	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
 	region_coalesce();
-	const uint32_t reserved=pages | (region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) :
-	                               region.loop_cmp_end ? 1u<<loop_cmp_pending : 0);
+	const uint32_t reserved=region_reserved(pages);
 	uint32_t used=reserved;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
@@ -636,6 +640,7 @@ struct RegionStub {
 	RegionInsn insn;			// the guest instruction, for its exception exit
 	DynFpuStack fpu;			// the x87 stack there
 	HostReg addr, value;		// value: the load's destination or the store's source
+	HostReg budget;
 	uint32_t imm;				// the store's value when value is HOST_zr
 	int16_t offset;
 	uint8_t size;
@@ -655,16 +660,20 @@ static const Bitu REGION_REFILL_WORDS=10;
 static Bitu region_stub_size(const RegionStub &s) {
 	Bitu n=17+(s.invalidate&1)+(s.invalidate>>1)+s.single+(s.size==8 ? 5 : 0);
 	if (s.flags.type) n+=REGION_FLAG_WORDS;
+	if (s.budget!=REGION_NO_REG) n+=2;
 	n+=s.streams+(s.stream==REGION_NONE ? 0 : REGION_REFILL_WORDS);
 	for (uint32_t regs=s.saved;regs;regs&=regs-1) n+=2;
 	return n*4;
 }
 
+// The budget's store and reload replace a save/restore pair in the pool.
 static const Bitu REGION_STUB_MAX=(20+2*sizeof(region_pool)/sizeof(region_pool[0]))*4;
 static const Bitu REGION_X87_MAX=64*4;	// bytes an x87 step emits at most, a write-back included
 
 static struct {
 	RegionStub stub[128];
+	DRC_PTR_SIZE_IM exhausted[2];
+	RegionFlagStores exit_flags;
 	Bitu stubs;
 	Bitu reserved;		// bytes the stubs not yet emitted take
 } region_tail;
@@ -845,6 +854,9 @@ static void region_emit_stub(const RegionStub &s) {
 		region_emit_flags(flags);
 	} else if (s.flags.partial) gen_mov_regs(temp2,s.flags.c);
 	else if (s.flags.type) region_emit_flags(s.flags);
+	// The fault exit charges the current instruction from this iteration's
+	// starting budget. A returning device handler can change that budget.
+	if (s.budget!=REGION_NO_REG) gen_mov_word_from_reg(s.budget,&CPU_Cycles,true);
 	region_protect(s.saved,true);
 	DYN_CALLS_PURE;
 	if (s.store && !s.single && s.size!=8) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
@@ -887,6 +899,7 @@ static void region_emit_stub(const RegionStub &s) {
 		region_extend(s.value,s.value,s.size,s.sign);
 	}
 	region_protect(s.saved,false);
+	if (s.budget!=REGION_NO_REG) gen_mov_word_to_reg(s.budget,&CPU_Cycles,true);
 	// Any later miss this iteration sees the flags already in memory.
 	if (s.loop_cmp) cache_addd( MOVZ(loop_cmp_pending,0,0) );
 	// A handler may change either mapping. Never restore a host pointer.
@@ -898,6 +911,13 @@ static void region_emit_stub(const RegionStub &s) {
 
 // Emits the slow paths of the block's regions, after its last exit.
 static void region_emit_stubs(void) {
+	if (decode.block->page.checked_links) {
+		for (unsigned j=0;j<2;j++)
+			if (decode.block->page.checked_links & (1u<<j)) gen_fill_branch(region_tail.exhausted[j]);
+		region_emit_flags(region_tail.exit_flags);
+		gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+		dyn_return(BR_Cycles);
+	}
 	for (Bitu i=0;i<region_tail.stubs;i++) region_emit_stub(region_tail.stub[i]);
 	region_tail.stubs=0;
 	region_tail.reserved=0;
@@ -999,30 +1019,81 @@ static void region_emit_flags(const RegionFlagStores &s) {
 
 static const uint8_t *region_loop_body;
 static HostReg region_loop_entry;
+static HostReg region_budget;
 
-// dyn_reduce_cycles left the new cycle count in temp3. On exhaustion
-// or after a handler use the ordinary link and all block entry checks.
+// When only an interrupt needs the flags, both exits can share one
+// cold record. Check here while its operands are still available.
+static void region_charge_link(Bitu index) {
+	cache_addd( SUB_IMM(DRC_LINK_BUDGET,DRC_LINK_BUDGET,decode.cycles,0) | 0x20000000 ); // subs
+	if (!region.exit_flags || (!index && region.fallthrough_flags)) return;
+	if (!decode.block->page.checked_links) {
+		region_tail.exit_flags=region_flag_stores(region.node[region.exit_flags]);
+		region_tail.reserved+=(REGION_FLAG_WORDS+3)*4;
+	}
+	decode.block->page.checked_links|=1u<<index;
+	region_tail.exhausted[index]=(DRC_PTR_SIZE_IM)cache.pos;
+	cache_addd( 0x5400000d ); // b.le
+	if (index) region.exit_flags=0;
+}
+
+// Use a spare register only when every side exit can publish the budget.
+static HostReg region_budget_register(const RegionMappings &m,const RegionStreams &streams,int16_t segment) {
+	const bool loop=m.first!=REGION_NONE || m.repeat!=REGION_NONE;
+	// A linked budget must survive from the entry check to both exits.
+	// Only a single region covering the entire block can prove this.
+	if (!loop && (region.self || !cpu.code.big || !decode.big_op || segment!=REGION_NONE ||
+	              cache.pos!=decode.body_start || region.insn[0].op_start!=decode.code_start ||
+	              !decode.ir_op || !region_is_jcc(*decode.ir_op))) return REGION_NO_REG;
+	uint32_t offset;
+	if (!decode.cycles || decode.cycles>=4096 || !gen_flags_field_offset(&CPU_Cycles,4,offset))
+		return REGION_NO_REG;
+	uint32_t used=region_reserved(streams.registers());
+	bool branch=false;
+	for (Bitu i=0;i<region.nodes;i++) {
+		const auto &n=region.node[i];
+		if (n.kind==RK_GUARD || (n.kind==RK_FLAGS && n.op) ||
+		    (n.kind==RK_X87 && n.op!=RX_FLUSH)) return REGION_NO_REG;
+		if (n.kind==RK_BRANCH) branch=true;
+		used|=1u<<region_alloc.home[i];
+	}
+	if (!loop) {
+		if (!branch || (used & (1u<<DRC_LINK_BUDGET))) return REGION_NO_REG;
+		decode.block->page.carries_budget=true;
+		return DRC_LINK_BUDGET;
+	}
+	for (HostReg r:region_pool) if (!(used & (1u<<r))) return r;
+	return REGION_NO_REG;
+}
+
+// On exhaustion or after a handler use the ordinary link and entry checks.
 static void region_loop_backedge(void) {
+	if (decode.block->page.carries_budget) return;
+	const bool cached=region_budget!=REGION_NO_REG;
 	if (region_loop_body) {
 #ifdef DRC_REGION_PROFILE
 		region_profile_start().words[RK_BRANCH]=3+(region.loop_cmp_end!=0);
 #endif
-		if (region.loop_cmp_end) gen_mov_regs(loop_cmp_pending,temp3);
-		cache_addd( CBZ64_FWD(region_loop_entry,12) );
-		cache_addd( CMP_IMM(temp3,0,0) );
+		if (cached) cache_addd( SUB_IMM(region_budget,region_budget,decode.cycles,0) | 0x20000000 ); // subs
+		else cache_addd( CMP_IMM(temp3,0,0) );
+		if (region.loop_cmp_end) gen_mov_regs(loop_cmp_pending,cached ? region_budget : temp3);
+		cache_addd( CBZ64_FWD(region_loop_entry,8) );
 		cache_addd( BGT_FWD((uint32_t)(region_loop_body-cache.pos)&0x1ffffc) );
 	}
-	if (region.exit_flags) {
+	if (cached || region.exit_flags) {
 #ifdef DRC_REGION_PROFILE
 		auto &profile=region_profile_start();
+		profile.words[RK_BRANCH]=cached;
 		const auto start=cache.pos;
 #endif
-		region_emit_flags(region_flag_stores(region.node[region.exit_flags]));
-		region.exit_flags=0;
-		region.loop_cmp_end=0;
+		if (region.exit_flags) {
+			region_emit_flags(region_flag_stores(region.node[region.exit_flags]));
+			region.exit_flags=0;
+			region.loop_cmp_end=0;
+		}
 #ifdef DRC_REGION_PROFILE
 		profile.words[RK_FLAGS]=(uint32_t)(cache.pos-start)/4;
 #endif
+		if (cached) gen_mov_word_from_reg(region_budget,&CPU_Cycles,true);
 	}
 }
 
@@ -1089,6 +1160,9 @@ static void region_emit(void) {
 		region_plan_mappings(mappings);
 	}
 	const RegionNode *poll=region_poll_branch(mappings);
+	region_budget=poll ? REGION_NO_REG : region_budget_register(mappings,streams,segment);
+	const bool cached=region_budget!=REGION_NO_REG;
+	const bool loop_budget=cached && !decode.block->page.carries_budget;
 	RegionStub *previous_range=nullptr;
 	const RegionNode *sub=nullptr;
 	const uint8_t *after_sub=nullptr;
@@ -1098,6 +1172,7 @@ static void region_emit(void) {
 	const auto guard_start=cache.pos;
 #endif
 	if (segment!=REGION_NONE) region_guard_segment(segment,mappings.repeat!=REGION_NONE);
+	if (loop_budget) gen_mov_word_to_reg(region_budget,&CPU_Cycles,true);
 	if (region.loop_cmp_end) cache_addd( MOVZ(loop_cmp_pending,0,0) );
 	region_forget_pages(streams.count);
 	if (region.mmx) region_mmx_enter();
@@ -1206,6 +1281,7 @@ static void region_emit(void) {
 			s.insn=region.insn[n.insn];
 			s.fpu=decode.fpu_stack;
 			s.addr=addr;
+			s.budget=region_budget;
 			s.size=n.size;
 			s.store=n.kind==RK_STORE;
 			s.sign=n.op==RM_SIGNED;
@@ -1347,7 +1423,7 @@ static void region_emit(void) {
 		case RK_BRANCH: {
 			if (n.b==REGION_NONE && (n.imm==ARM_EQ || n.imm==ARM_NE)) {
 				const HostReg result=region_alloc.home[n.a];
-				dyn_reduce_cycles();
+				if (!cached) dyn_reduce_cycles();
 				region.branch_site=(DRC_PTR_SIZE_IM)cache.pos;
 				cache_addd( n.imm==ARM_EQ ? CBZ_FWD(result,0) : CBNZ_FWD(result,0) );
 				break;
@@ -1360,7 +1436,7 @@ static void region_emit(void) {
 					cache_addd( 0x3100001f + (a << 5) + (((uint32_t)-imm) << 10) );	// cmn a, #-imm
 				else cache_addd( 0x6b00001f + (region_reg(n.b,temp3) << 16) + (a << 5) );	// cmp a, b
 			}
-			dyn_reduce_cycles();	// leaves the host flags
+			if (!cached) dyn_reduce_cycles();	// leaves the host flags
 			region.branch_site=(DRC_PTR_SIZE_IM)cache.pos;
 			cache_addd( 0x54000000 + n.imm );	// b.cond, which gen_fill_branch points at its target
 			break;
@@ -1368,6 +1444,7 @@ static void region_emit(void) {
 		case RK_NOP:
 			break;
 		case RK_FLAGS: {
+			if (decode.block->page.carries_budget && i==region.exit_flags && !region.fallthrough_flags) break;
 			if (n.op) {
 				region_emit_partial(region_alloc.home[n.c],n.imm);
 				break;
@@ -1384,8 +1461,18 @@ static void region_emit(void) {
 		if (n.kind==RK_BRANCH) {
 			// A fused Jcc has no RegionInsn. Only fall-through runs the trailing flags.
 			if (!poll) profile->guest++;
-			if (i+1<region.nodes) profile=&region_profile_start();
+			if (decode.block->page.carries_budget) profile->words[RK_BRANCH]++; // SUBS on either link
+			if (loop_budget || i+1<region.nodes) profile=&region_profile_start();
 		}
 #endif
+		if (loop_budget && n.kind==RK_BRANCH) {
+			// Only the fall-through reaches this charge. The taken edge
+			// combines it with the check for exhaustion.
+			cache_addd( SUB_IMM(region_budget,region_budget,decode.cycles,0) );
+			gen_mov_word_from_reg(region_budget,&CPU_Cycles,true);
+#ifdef DRC_REGION_PROFILE
+			profile->words[RK_BRANCH]=2;
+#endif
+		}
 	}
 }
