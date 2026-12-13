@@ -27,6 +27,8 @@
 */
 
 
+#include "branch.h"
+
 // instructions that use one operand
 enum SingleOps {
 	SOP_INC,SOP_DEC,
@@ -50,14 +52,6 @@ enum ShiftOps {
 	SHIFT_RCL,SHIFT_RCR,
 	SHIFT_SHL,SHIFT_SHR,
 	SHIFT_SAL,SHIFT_SAR
-};
-
-// branch conditions
-enum BranchTypes {
-	BR_O,BR_NO,BR_B,BR_NB,
-	BR_Z,BR_NZ,BR_BE,BR_NBE,
-	BR_S,BR_NS,BR_P,BR_NP,
-	BR_L,BR_NL,BR_LE,BR_NLE
 };
 
 // string instructions

@@ -1,91 +1,3 @@
-// A direct call, a read-only leaf and a register-only conditional backedge.
-// The normal call follows the trace and handles every failed entry guard.
-struct DynCallTrace {
-	uint32_t target,offset;
-	uint64_t code;
-	uint8_t dest,base,seg;
-	struct Move { uint8_t dst,src; } moves[8];
-	unsigned count=0;
-	uint8_t left,right;
-	bool subtract;
-	uint32_t cond,fallthrough;
-};
-
-// Inspect direct code mappings only. Never fault in a page to build a
-// trace. A cold leaf still has to enter through the dispatcher first.
-static bool dyn_trace_leaf(DynCallTrace &t) {
-	const uint32_t pc=t.target;
-	const auto mem=get_tlb_read(pc);
-	if (!mem || (pc&4095)>4096-8 || !(get_tlb_readhandler(pc)->flags & PFLAG_HASCODE)) return false;
-	IrBytes in(pc&~4095u,nullptr,pc&4095);
-	DynIrOp load,ret;
-	if (!ir_decode(in,true,pc,load) || load.opcode_off ||
-	    !ir_decode(in,true,pc+load.len,ret) || ret.opcode!=0xc3 || ret.opcode_off ||
-	    load.len+ret.len>8) return false;
-	t.base=8;
-	t.seg=DRC_SEG_DS;
-	if (load.opcode==0xa1) {
-		t.dest=DRC_REG_EAX;
-		t.offset=load.imm;
-	} else if (load.opcode==0x8b) {
-		const unsigned mod=load.modrm>>6, rm=load.modrm&7;
-		if (mod==3 || rm==4) return false;
-		t.dest=(load.modrm>>3)&7;
-		if (mod || rm!=5) {
-			t.base=(uint8_t)rm;
-			if (rm==DRC_REG_EBP) t.seg=DRC_SEG_SS;
-		}
-		t.offset=0;
-		if (load.len==6) memcpy(&t.offset,mem+pc+2,4);
-		else if (mod==1) t.offset=(uint32_t)(int32_t)(int8_t)mem[pc+2];
-	} else return false;
-	memcpy(&t.code,mem+pc,8);
-	return t.dest!=DRC_REG_ESP;
-}
-
-static bool dyn_trace_analyse(DynCallTrace &t,uint32_t end,uint32_t imm) {
-	const uint32_t start=decode.code_start;
-	if (decode.cycles!=1 || region.insns || !decode.stack_flat || end!=5 ||
-	    !decode.ir_op || decode.ir_op->opcode!=0xe8 || !get_tlb_read(start) ||
-	    (start&4095)+end>=4096) return false;
-	t.target=start+end+imm;
-	if (!dyn_trace_leaf(t)) return false;
-
-	IrBytes in(start&~4095u,decode.page.invmap,(start&4095)+end);
-	uint32_t ip=start-SegPhys(cs)+end;
-	uint32_t written=1u<<t.dest;
-	for (;;) {
-		DynIrOp op;
-		if (!ir_decode(in,true,ip,op) || op.opcode_off || op.modrm<0xc0) return false;
-		ip+=op.len;
-		const uint8_t reg=(op.modrm>>3)&7, rm=op.modrm&7;
-		const uint8_t dst=(op.opcode&2) ? reg : rm, src=(op.opcode&2) ? rm : reg;
-		if (op.opcode==0x89 || op.opcode==0x8b) {
-			if (t.count==sizeof(t.moves)/sizeof(t.moves[0])) return false;
-			t.moves[t.count++]={dst,src};
-			written|=1u<<dst;
-			continue;
-		}
-		t.subtract=op.opcode==0x29 || op.opcode==0x2b;
-		if (!t.subtract && op.opcode!=0x39 && op.opcode!=0x3b) return false;
-		t.left=dst;
-		t.right=src;
-		if (t.subtract) written|=1u<<dst;
-		break;
-	}
-	if (written & ((1u<<DRC_REG_ESP)|(1u<<t.base))) return false;
-	DynIrOp branch;
-	if (!ir_decode(in,true,ip,branch) || branch.opcode_off || !region_is_jcc(branch) ||
-	    branch.target!=(int32_t)(start&4095)) return false;
-	const auto type=(BranchTypes)(branch.opcode&15);
-	if (type==BR_P || type==BR_NP) return false;
-	t.cond=region_host_cond(type);
-	t.fallthrough=(uint32_t)in.pos-(start&4095);
-	// The caller's write map must also cover the continuation and the Jcc.
-	ir.end=std::max(ir.end,in.pos);
-	return true;
-}
-
 struct DynTraceEmitter {
 	static constexpr HostReg budget=HOST_x0,sp=HOST_x1,stack=HOST_x2,addr=HOST_x3,data=HOST_x4;
 	static constexpr HostReg ret=HOST_x5,actual=HOST_x6,left=HOST_x7,right=HOST_x8,result=HOST_x9;
@@ -205,10 +117,11 @@ DRC_PTR_SIZE_IM DynTraceEmitter::repeat(const DynCallTrace &t) {
 
 	// The budget is biased by the three cycles before the continuation.
 	// Force the backedge false when the next trip cannot reach it.
+	const auto cond=region_host_cond(t.condition);
 	static const uint8_t stop_nzcv[]={0,4,0,2,0,8,0,1,0,2,1,0,4,0};
 	cache_addd( SUB_IMM(budget,budget,cycles,0) | 0x20000000 ); // subs
-	cache_addd( 0x7a400000 + (right << 16) + (ARM_GT << 12) + (left << 5) + stop_nzcv[t.cond] );
-	cache_addd( 0x54000000 + (((uint32_t)(loop-cache.pos)&0x1ffffc)<<3) + t.cond );
+	cache_addd( 0x7a400000 + (right << 16) + (ARM_GT << 12) + (left << 5) + stop_nzcv[cond] );
+	cache_addd( 0x54000000 + (((uint32_t)(loop-cache.pos)&0x1ffffc)<<3) + cond );
 #ifdef DRC_REGION_PROFILE
 	body.words[RK_STORE]=1;
 	body.words[RK_LOAD]=2;
@@ -227,7 +140,7 @@ void DynTraceEmitter::finish(const DynCallTrace &t,DRC_PTR_SIZE_IM changed) {
 	cache_addd( ADD_IMM(budget,budget,3,0) );
 	cache_addd( 0x6b00001f + (left << 5) + (right << 16) );
 	const auto taken=(DRC_PTR_SIZE_IM)cache.pos;
-	cache_addd( 0x54000000 + t.cond );
+	cache_addd( 0x54000000 + region_host_cond(t.condition) );
 	gen_add_direct_word(&reg_eip,t.fallthrough,true);
 	gen_fill_branch(taken);
 	const auto publish=cache.pos;

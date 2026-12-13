@@ -900,6 +900,7 @@ static bool gen_call_unconditional = false;
 #define DRC_GUARDED_CALLS
 // runs of instructions are emitted from values, see dyn_region.h
 #define DRC_REGION_IR
+#define DRC_REGION_BACKEND "backend/arm64/emitter.h"
 static bool dyn_call_may_fault(const void * func);
 static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d);
 static void dyn_check_guarded_fault(void);

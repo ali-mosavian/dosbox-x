@@ -35,6 +35,7 @@
 #include "mem.h"
 #include "paging.h"
 #include "regs.h"
+#include "../src/cpu/core_dynrec/pipeline.h"
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache);
 void CPU_Core_Dynrec_Cache_Reset(void);
@@ -48,6 +49,71 @@ extern int vga_memio_delay_ns;
 
 namespace
 {
+
+static DynRegion IndexedReads(uint32_t displacement)
+{
+    DynRegion body = {};
+    body.insns = 1;
+    body.accesses = 2;
+    body.self = true;
+    const auto base = body.add(RK_GUEST);
+    const auto first = body.add(RK_LEA, base);
+    body.add(RK_LOAD, first);
+    ++body.insns;
+    const auto second = body.add(RK_LEA, base, REGION_NONE, displacement);
+    body.add(RK_LOAD, second);
+    return body;
+}
+
+TEST(RegionAnalysis, ReusedPlanRetainedStalePageMappings)
+{
+    RegionPlanner planner;
+    RegionPlan plan;
+    const auto accept = [](const DynRegion &, const RegionPlan &) { return true; };
+    auto body = IndexedReads(16);
+    ASSERT_TRUE(planner.build(body, plan, {true, -32, 31, 1}, nullptr, accept));
+    ASSERT_EQ(body.node[2].a, body.node[4].a);
+    ASSERT_EQ(16, plan.mappings.offset[4]);
+    ASSERT_EQ(1u, plan.streams.count);
+
+    body = IndexedReads(16);
+    ASSERT_TRUE(planner.build(body, plan, {}, nullptr, accept));
+    EXPECT_NE(body.node[2].a, body.node[4].a);
+    EXPECT_TRUE(plan.life.live[3]);
+    EXPECT_FALSE(plan.mappings.shared(4, false));
+    EXPECT_FALSE(plan.mappings.loop());
+    EXPECT_EQ(REGION_NONE, plan.streams.slot(2));
+}
+
+TEST(RegionAnalysis, WideDisplacementsGroupedReadsOnDifferentPages)
+{
+    RegionPlanner planner;
+    RegionPlan plan;
+    auto body = IndexedReads(4096);
+    const auto accept = [](const DynRegion &, const RegionPlan &) { return true; };
+    ASSERT_TRUE(planner.build(body, plan, {true, -8192, 8191, 0}, nullptr, accept));
+    EXPECT_NE(body.node[2].a, body.node[4].a);
+    EXPECT_TRUE(plan.life.live[3]);
+}
+
+TEST(RegionAnalysis, RegisterPressureRestoresIndependentCheckedAddresses)
+{
+    RegionPlanner planner;
+    RegionPlan plan;
+    auto body = IndexedReads(256);
+    bool grouped = false;
+    const auto separate = [&](const DynRegion &ir, const RegionPlan &) {
+        if (ir.node[2].a != ir.node[4].a) return true;
+        grouped = true;
+        return false;
+    };
+    ASSERT_TRUE(planner.build(body, plan, {true, -512, 511, 2}, nullptr, separate));
+    EXPECT_TRUE(grouped);
+    EXPECT_TRUE(plan.life.live[3]);
+    EXPECT_EQ(256u, body.node[body.node[4].a].imm);
+    EXPECT_FALSE(plan.mappings.shared(4, false));
+    EXPECT_EQ(0u, plan.streams.count);
+}
 
 const uint16_t CODE_SEG = 0x9000;
 const uint16_t CODE_OFF = 0x0100;
