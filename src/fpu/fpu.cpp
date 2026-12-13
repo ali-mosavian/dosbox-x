@@ -95,8 +95,36 @@ void fpu_Push(const FPU_Reg_80& input)
 #endif
 }
 
+#if !defined(HAS_LONG_DOUBLE) && !C_FPU_X86
+#define FPU_PUSH_DOUBLE 1
+// Pushes a value a double holds exactly, without the 80-bit round trip.
+static void fpu_PushDouble(double value)
+{
+    TOP = (TOP-1) & 7;
+    if (fpu.regvalid[TOP]) {
+        fpu.sw.IE = 1;
+        fpu.sw.SF = 1;
+        fpu.sw.C1 = 1;
+        (void)fpu_detail::CheckException();
+        fpu.regs_80[TOP] = FPU_Reg_80::QNaN;
+        fpu.regs[TOP].v = float80::convertToDouble(FPU_Reg_80::QNaN);
+        fpu.use80[TOP] = true;
+    } else {
+        fpu.regs[TOP].v = value;
+        fpu.use80[TOP] = false;
+    }
+    fpu.regvalid[TOP] = true;
+}
+#endif
+
 static void fpu_PushReal(const FPU_Reg_32& source)
 {
+#ifdef FPU_PUSH_DOUBLE
+    if (IsNormal(source) || IsZero(source)) {
+        fpu_PushDouble(source.v);
+        return;
+    }
+#endif
     FPU_Reg_80 value;
     const auto denormal = IsSubnormal(source);
     const auto signaling_nan = IsSNaN(source);
@@ -147,14 +175,14 @@ void FPU_F2XM1()
 #if C_FPU_X86
     FPUD_TRIG(f2xm1)
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[TOP].v = std::expm1(fpu.regs_80[TOP].v * std::log(2.0L));
   #else
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::expm1(fpu.regs[TOP].v * std::log(2.0));
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -162,30 +190,32 @@ void FPU_F2XM1()
 
 void FPU_FADD(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if (fpu_detail::InputIsInfinity(op1) &&
-        fpu_detail::InputIsInfinity(op2) &&
-        fpu_detail::InputIsNegative(op1) != fpu_detail::InputIsNegative(op2)) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if (fpu_detail::InputIsInfinity(op1) &&
+            fpu_detail::InputIsInfinity(op2) &&
+            fpu_detail::InputIsNegative(op1) != fpu_detail::InputIsNegative(op2)) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
 	FPUD_ARITH1(faddp);
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
  #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v += fpu.regs_80[op2].v;
  #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v += fpu.regs[op2].v;
  #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -298,10 +328,36 @@ void FPU_FCHS()
     }
 }
 
+static void FPU_DiscardHostExceptions()
+{
+#if !C_FPU_X86
+    std::feclearexcept(FE_ALL_EXCEPT);
+#endif
+}
+
+static void FPU_CollectHostExceptions()
+{
+#if !C_FPU_X86
+    if (fpu_detail::HostExceptionsDeferred()) fpu_detail::SetStatusFromHostExceptions();
+#endif
+}
+
+uint16_t FPU_GetStatusWord()
+{
+    FPU_CollectHostExceptions();
+    return fpu.sw;
+}
+
+void FPU_FNSTSW(PhysPt addr)
+{
+    mem_writew(addr, FPU_GetStatusWord());
+}
+
 void FPU_FCLEX()
 {
 	if (fpu.sw.ES && !(cpu.cr0 & CR0_NUMERICERROR)) PIC_DeActivateIRQ(13);
 	fpu.sw.clearExceptions();
+	FPU_DiscardHostExceptions();
 }
 
 void FPU_FCMOV_B  (Bitu dst, Bitu src) { if (TFLG_B)   FPU_FST(src, dst); }
@@ -353,7 +409,7 @@ void FPU_FCOS()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.regs_80[TOP].v = std::cos(input);
  #else
     const auto input = fpu.regs[TOP].v;
@@ -362,11 +418,11 @@ void FPU_FCOS()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::cos(input);
  #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -374,40 +430,42 @@ void FPU_FCOS()
 
 void FPU_FDIV(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!(fpu_detail::InputsAreOrdinary(op1, op2) && !fpu_detail::InputIsZero(op2))) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsZero(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsInfinity(op2))) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsZero(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsInfinity(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::InputIsZero(op2) && !fpu_detail::InputIsInfinity(op1)) {
+            fpu.sw.ZE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetInfinity(op1,
+                                    fpu_detail::InputIsNegative(op1) !=
+                                            fpu_detail::InputIsNegative(op2));
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::InputIsZero(op2) && !fpu_detail::InputIsInfinity(op1)) {
-        fpu.sw.ZE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetInfinity(op1,
-                                fpu_detail::InputIsNegative(op1) !=
-                                        fpu_detail::InputIsNegative(op2));
-        return;
-    }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH3(fdivp)
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v /= fpu.regs_80[op2].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v /= fpu.regs[op2].v;
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -419,40 +477,42 @@ void FPU_FDIV_EA(int op1)
 
 void FPU_FDIVR(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!(fpu_detail::InputsAreOrdinary(op1, op2) && !fpu_detail::InputIsZero(op1))) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsZero(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsInfinity(op2))) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsZero(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsInfinity(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::InputIsZero(op1) && !fpu_detail::InputIsInfinity(op2)) {
+            fpu.sw.ZE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetInfinity(op1,
+                                    fpu_detail::InputIsNegative(op1) !=
+                                            fpu_detail::InputIsNegative(op2));
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::InputIsZero(op1) && !fpu_detail::InputIsInfinity(op2)) {
-        fpu.sw.ZE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetInfinity(op1,
-                                fpu_detail::InputIsNegative(op1) !=
-                                        fpu_detail::InputIsNegative(op2));
-        return;
-    }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH3(fdivrp)
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v = fpu.regs_80[op2].v / fpu.regs_80[op1].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v = fpu.regs[op2].v / fpu.regs[op1].v;
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -472,6 +532,7 @@ void FPU_FINIT()
 	if (fpu.sw.ES && !(cpu.cr0 & CR0_NUMERICERROR)) PIC_DeActivateIRQ(13);
 	fpu.cw.init();
 	fpu.sw.init();
+	FPU_DiscardHostExceptions();
     fpu.regvalid = {};
     fpu.regvalid[8] = true; // the 9th register is always valid, it's used for temporary storage
     fpu.ea_denormal = false;
@@ -493,18 +554,23 @@ void FPU_FLD(int src)
     fpu_Push(value);
 }
 
-void FPU_FLD_F32(PhysPt addr)
+void FPU_FLD_F32_Value(uint32_t raw)
 {
     FPU_Reg_32 val;
-    val.raw = mem_readd(addr);
+    val.raw = raw;
     fpu.sw.C1 = 0;
     fpu_PushReal(val);
 }
 
-void FPU_FLD_F32_EA(PhysPt addr)
+void FPU_FLD_F32(PhysPt addr)
+{
+    FPU_FLD_F32_Value(mem_readd(addr));
+}
+
+void FPU_FLD_F32_EA_Value(uint32_t raw)
 {
     FPU_Reg_32 val;
-    val.raw = mem_readd(addr);
+    val.raw = raw;
     fpu.ea_denormal = IsSubnormal(val);
 #ifdef HAS_LONG_DOUBLE
 	fpu.regs_80[8].v = static_cast<long double>(val.v);
@@ -519,18 +585,29 @@ void FPU_FLD_F32_EA(PhysPt addr)
     }
 }
 
-void FPU_FLD_F64(PhysPt addr)
+void FPU_FLD_F32_EA(PhysPt addr)
+{
+    FPU_FLD_F32_EA_Value(mem_readd(addr));
+}
+
+void FPU_FLD_F64_Value(uint32_t low, uint32_t high)
 {
     FPU_Reg_64 val;
-    val.raw = mem_readq(addr);
+    val.raw = ((uint64_t)high << 32 | low);
     fpu.sw.C1 = 0;
     fpu_PushReal(val);
 }
 
-void FPU_FLD_F64_EA(PhysPt addr)
+void FPU_FLD_F64(PhysPt addr)
+{
+    const uint64_t raw = mem_readq(addr);
+    FPU_FLD_F64_Value((uint32_t)raw, (uint32_t)(raw >> 32));
+}
+
+void FPU_FLD_F64_EA_Value(uint32_t low, uint32_t high)
 {
     FPU_Reg_64 val;
-    val.raw = mem_readq(addr);
+    val.raw = ((uint64_t)high << 32 | low);
     fpu.ea_denormal = IsSubnormal(val);
 #ifdef HAS_LONG_DOUBLE
 	fpu.regs_80[8].v = static_cast<long double>(val.v);
@@ -545,6 +622,12 @@ void FPU_FLD_F64_EA(PhysPt addr)
     }
 }
 
+void FPU_FLD_F64_EA(PhysPt addr)
+{
+    const uint64_t raw = mem_readq(addr);
+    FPU_FLD_F64_EA_Value((uint32_t)raw, (uint32_t)(raw >> 32));
+}
+
 void FPU_FLD_F80(PhysPt addr)
 {
     FPU_Reg_80 val;
@@ -554,44 +637,69 @@ void FPU_FLD_F80(PhysPt addr)
     fpu_Push(val);
 }
 
-void FPU_FLD_I16(PhysPt addr)
+void FPU_FLD_I16_Value(uint16_t raw)
 {
     FPU_Reg_80 val;
-    int64_t integer = static_cast<int16_t>(mem_readw(addr));
+    int64_t integer = static_cast<int16_t>(raw);
     float80::convertFrom(val, integer);
     fpu.sw.C1 = 0;
     fpu_Push(val);
 }
 
-void FPU_FLD_I16_EA(PhysPt addr)
+void FPU_FLD_I16(PhysPt addr)
 {
-    int64_t integer = static_cast<int16_t>(mem_readw(addr));
+    FPU_FLD_I16_Value(mem_readw(addr));
+}
+
+void FPU_FLD_I16_EA_Value(uint16_t raw)
+{
+    int64_t integer = static_cast<int16_t>(raw);
     fpu.ea_denormal = false;
     float80::convertFrom(fpu.regs_80[8], integer);
 #ifndef HAS_LONG_DOUBLE
     fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
     fpu.use80[8] = true;
+#endif
+}
+
+void FPU_FLD_I16_EA(PhysPt addr)
+{
+    FPU_FLD_I16_EA_Value(mem_readw(addr));
+}
+
+void FPU_FLD_I32_Value(uint32_t raw)
+{
+    FPU_Reg_80 val;
+    int64_t integer = static_cast<int32_t>(raw);
+    fpu.sw.C1 = 0;
+#ifdef FPU_PUSH_DOUBLE
+    (void)val;
+    fpu_PushDouble(static_cast<double>(integer));
+#else
+    float80::convertFrom(val, integer);
+    fpu_Push(val);
 #endif
 }
 
 void FPU_FLD_I32(PhysPt addr)
 {
-    FPU_Reg_80 val;
-    int64_t integer = static_cast<int32_t>(mem_readd(addr));
-    float80::convertFrom(val, integer);
-    fpu.sw.C1 = 0;
-    fpu_Push(val);
+    FPU_FLD_I32_Value(mem_readd(addr));
 }
 
-void FPU_FLD_I32_EA(PhysPt addr)
+void FPU_FLD_I32_EA_Value(uint32_t raw)
 {
-    int64_t integer = static_cast<int32_t>(mem_readd(addr));
+    int64_t integer = static_cast<int32_t>(raw);
     fpu.ea_denormal = false;
     float80::convertFrom(fpu.regs_80[8], integer);
 #ifndef HAS_LONG_DOUBLE
     fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
     fpu.use80[8] = true;
 #endif
+}
+
+void FPU_FLD_I32_EA(PhysPt addr)
+{
+    FPU_FLD_I32_EA_Value(mem_readd(addr));
 }
 
 void FPU_FLD_I64(PhysPt addr)
@@ -624,7 +732,9 @@ void FPU_FLD1()
 
 void FPU_FLDCW(PhysPt addr)
 {
+	FPU_CollectHostExceptions();
 	fpu.cw = mem_readw(addr);
+	FPU_DiscardHostExceptions();
 }
 
 namespace {
@@ -632,6 +742,7 @@ namespace {
 void fpu_store_environment(PhysPt addr, bool op16)
 {
     const auto tag = fpu_detail::GetTag();
+    FPU_CollectHostExceptions();
 
     if (op16) {
         mem_writew(addr + 0, static_cast<uint16_t>(fpu.cw));
@@ -698,6 +809,7 @@ void fpu_load_environment(PhysPt addr, bool op16)
         fpu.fdp = mem_readd(addr + 20);
         fpu.fds = fpu_detail::IsRealMode() ? 0 : static_cast<uint16_t>(mem_readd(addr + 24));
     }
+    FPU_DiscardHostExceptions();
     FPU_SetTag(tag);
 }
 
@@ -762,31 +874,33 @@ void FPU_FLDZ()
 
 void FPU_FMUL(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if ((fpu_detail::InputIsZero(op1) &&
-         fpu_detail::InputIsInfinity(op2)) ||
-        (fpu_detail::InputIsInfinity(op1) &&
-         fpu_detail::InputIsZero(op2))) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if ((fpu_detail::InputIsZero(op1) &&
+             fpu_detail::InputIsInfinity(op2)) ||
+            (fpu_detail::InputIsInfinity(op1) &&
+             fpu_detail::InputIsZero(op2))) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH1(fmulp)
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v *= fpu.regs_80[op2].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v *= fpu.regs[op2].v;
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -818,17 +932,17 @@ void FPU_FPATAN()
     const auto y = fpu.regs_80[STV(1)].v;
     const auto x = fpu.regs_80[TOP].v;
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.regs_80[STV(1)].v = std::atan2(y, x);
   #else
     const auto y = fpu.regs[STV(1)].v;
     const auto x = fpu.regs[TOP].v;
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[STV(1)] = false;
     fpu.regs[STV(1)].v = std::atan2(y, x);
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
     FPU_FPOP();
 #endif
 
@@ -880,7 +994,7 @@ void FPU_FPTAN()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.regs_80[TOP].v = std::tan(input);
     fpu_Push(one);
   #else
@@ -890,12 +1004,12 @@ void FPU_FPTAN()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::tan(input);
     fpu_Push(one);
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1074,7 +1188,7 @@ void FPU_FSIN()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.regs_80[TOP].v = std::sin(input);
   #else
     const auto input = fpu.regs[TOP].v;
@@ -1083,11 +1197,11 @@ void FPU_FSIN()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::sin(input);
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1125,7 +1239,7 @@ void FPU_FSINCOS()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     const auto sine = std::sin(input);
     FPU_Reg_80 cosine = {};
     cosine.v = std::cos(input);
@@ -1138,7 +1252,7 @@ void FPU_FSINCOS()
         return;
     }
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     const auto sine = std::sin(input);
     FPU_Reg_64 cosine = {};
     cosine.v = std::cos(input);
@@ -1155,7 +1269,7 @@ void FPU_FSINCOS()
         fpu.regs[TOP] = cosine;
     }
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1184,7 +1298,7 @@ void FPU_FSCALE()
         return static_cast<int>(exponent);
     };
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[TOP].v = std::scalbn(fpu.regs_80[TOP].v,
                                      clamp_exponent(fpu.regs_80[STV(1)].v));
@@ -1193,7 +1307,7 @@ void FPU_FSCALE()
     fpu.regs[TOP].v = std::scalbn(fpu.regs[TOP].v,
                                   clamp_exponent(fpu.regs[STV(1)].v));
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1218,14 +1332,14 @@ void FPU_FSQRT()
     FPUD_ARITH2(fsqrt)
 #else
   #ifdef HAS_LONG_DOUBLE
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.regs_80[TOP].v = std::sqrt(fpu.regs_80[TOP].v);
   #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[TOP] = false;
     fpu.regs[TOP].v = std::sqrt(fpu.regs[TOP].v);
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
 
     if (fpu_detail::CheckException()) return;
@@ -1264,7 +1378,9 @@ void FPU_FSAVE(PhysPt addr, bool op16)
     FPU_FINIT();
 }
 
-void FPU_FST_F32(PhysPt addr)
+uint64_t FPU_StoreResult = 0;
+
+bool FPU_FST_F32_Value()
 {
     fpu_detail::StackValid(TOP);
 
@@ -1292,13 +1408,19 @@ void FPU_FST_F32(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writed(addr, result.raw);
+    FPU_StoreResult = result.raw;
+    return true;
 }
 
-void FPU_FST_F64(PhysPt addr)
+void FPU_FST_F32(PhysPt addr)
+{
+    if (FPU_FST_F32_Value()) mem_writed(addr, static_cast<uint32_t>(FPU_StoreResult));
+}
+
+bool FPU_FST_F64_Value()
 {
     fpu_detail::StackValid(TOP);
 
@@ -1321,10 +1443,16 @@ void FPU_FST_F64(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writeq(addr, result.raw);
+    FPU_StoreResult = result.raw;
+    return true;
+}
+
+void FPU_FST_F64(PhysPt addr)
+{
+    if (FPU_FST_F64_Value()) mem_writeq(addr, FPU_StoreResult);
 }
 
 void FPU_FST_F80(PhysPt addr)
@@ -1334,7 +1462,7 @@ void FPU_FST_F80(PhysPt addr)
     fpu_StoreRegister80(addr, TOP);
 }
 
-void FPU_FST_I16(PhysPt addr)
+bool FPU_FST_I16_Value()
 {
     fpu_detail::StackValid(TOP);
     FPU_Reg_80 value = {};
@@ -1344,10 +1472,16 @@ void FPU_FST_I16(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writew(addr, static_cast<uint16_t>(conversion.value));
+    FPU_StoreResult = static_cast<uint16_t>(conversion.value);
+    return true;
+}
+
+void FPU_FST_I16(PhysPt addr)
+{
+    if (FPU_FST_I16_Value()) mem_writew(addr, static_cast<uint16_t>(FPU_StoreResult));
 }
 
 void FPU_FISTTP_I16(PhysPt addr)
@@ -1370,7 +1504,7 @@ void FPU_FISTTP_I16(PhysPt addr)
     FPU_FPOP();
 }
 
-void FPU_FST_I32(PhysPt addr)
+bool FPU_FST_I32_Value()
 {
     fpu_detail::StackValid(TOP);
     FPU_Reg_80 value = {};
@@ -1380,10 +1514,16 @@ void FPU_FST_I32(PhysPt addr)
 
     if (conversion.exceptions) {
         FPU_SetException(conversion.exceptions);
-        if (fpu_detail::CheckException()) return;
+        if (fpu_detail::CheckException()) return false;
     }
 
-    mem_writed(addr, static_cast<uint32_t>(conversion.value));
+    FPU_StoreResult = static_cast<uint32_t>(conversion.value);
+    return true;
+}
+
+void FPU_FST_I32(PhysPt addr)
+{
+    if (FPU_FST_I32_Value()) mem_writed(addr, static_cast<uint32_t>(FPU_StoreResult));
 }
 
 void FPU_FISTTP_I32(PhysPt addr)
@@ -1440,30 +1580,32 @@ void FPU_FISTTP_I64(PhysPt addr)
 
 void FPU_FSUB(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if (fpu_detail::InputIsInfinity(op1) &&
-        fpu_detail::InputIsInfinity(op2) &&
-        fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if (fpu_detail::InputIsInfinity(op1) &&
+            fpu_detail::InputIsInfinity(op2) &&
+            fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH1(fsubp)
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v -= fpu.regs_80[op2].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v -= fpu.regs[op2].v;
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -1475,30 +1617,32 @@ void FPU_FSUB_EA(int op1)
 
 void FPU_FSUBR(int op1, int op2)
 {
-    if (fpu_detail::CheckInputs(op1, op2)) return;
+    if (!fpu_detail::InputsAreOrdinary(op1, op2)) {
+        if (fpu_detail::CheckInputs(op1, op2)) return;
 
-    if (fpu_detail::InputIsInfinity(op1) &&
-        fpu_detail::InputIsInfinity(op2) &&
-        fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
-        fpu.sw.IE = 1;
-        if (fpu_detail::CheckException()) return;
-        fpu_detail::SetQNaN(op1);
-        return;
+        if (fpu_detail::InputIsInfinity(op1) &&
+            fpu_detail::InputIsInfinity(op2) &&
+            fpu_detail::InputIsNegative(op1) == fpu_detail::InputIsNegative(op2)) {
+            fpu.sw.IE = 1;
+            if (fpu_detail::CheckException()) return;
+            fpu_detail::SetQNaN(op1);
+            return;
+        }
+
+        if (fpu_detail::CheckInputDenormals(op1, op2)) return;
     }
-
-    if (fpu_detail::CheckInputDenormals(op1, op2)) return;
 
 #if C_FPU_X86
     FPUD_ARITH1(fsubrp)
 #else
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
   #ifdef HAS_LONG_DOUBLE
     fpu.regs_80[op1].v = fpu.regs_80[op2].v - fpu.regs_80[op1].v;
   #else
     fpu.use80[op1] = false;
     fpu.regs[op1].v = fpu.regs[op2].v - fpu.regs[op1].v;
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
 #endif
     if (fpu_detail::CheckException()) return;
 }
@@ -1711,7 +1855,7 @@ void FPU_FYL2X()
     const auto input = fpu.regs_80[x].v;
     const auto multiplier = fpu.regs_80[y].v;
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     const auto logarithm = x_is_zero ? -std::numeric_limits<long double>::infinity()
                                      : std::log2(input);
     fpu.regs_80[y].v = multiplier * logarithm;
@@ -1719,13 +1863,13 @@ void FPU_FYL2X()
     const auto input = fpu.regs[x].v;
     const auto multiplier = fpu.regs[y].v;
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[y] = false;
     const auto logarithm = x_is_zero ? -std::numeric_limits<double>::infinity()
                                      : std::log2(input);
     fpu.regs[y].v = multiplier * logarithm;
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
     FPU_FPOP();
 #endif
 
@@ -1762,17 +1906,17 @@ void FPU_FYL2XP1()
     const auto input = fpu.regs_80[x].v;
     const auto multiplier = fpu.regs_80[y].v;
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.regs_80[y].v = multiplier * std::log1p(input) / std::log(2.0L);
   #else
     const auto input = fpu.regs[x].v;
     const auto multiplier = fpu.regs[y].v;
 
-    std::feclearexcept(FE_ALL_EXCEPT);
+    fpu_detail::BeginHostOperation();
     fpu.use80[y] = false;
     fpu.regs[y].v = multiplier * std::log1p(input) / std::log(2.0);
   #endif
-    fpu_detail::SetStatusFromHostExceptions();
+    fpu_detail::EndHostOperation();
     FPU_FPOP();
 #endif
 
@@ -2244,7 +2388,7 @@ void FPU_ESC5_EA(Bitu rm,PhysPt addr, bool op16) {
 		FPU_FSAVE(addr, op16);
 		break;
 	case 0x07:   /*FNSTSW    NG DISAGREES ON THIS*/
-		mem_writew(addr,fpu.sw);
+		FPU_FNSTSW(addr);
 		//seems to break all dos4gw games :)
 		break;
 	default:
@@ -2389,7 +2533,7 @@ void FPU_ESC7_Normal(Bitu rm) {
 	case 0x04:
 		switch(sub){
 			case 0x00:     /* FNSTSW AX*/
-				reg_ax = fpu.sw;
+				reg_ax = FPU_GetStatusWord();
 				break;
 			default:
 				FPU_LOG_WARN(7, false, group, sub);
@@ -2717,7 +2861,7 @@ void CPU_FXSAVE(PhysPt eaa) {
 
 	/* Ref: [https://www.felixcloutier.com/x86/fxsave] */
 	mem_writew(eaa+0x000,fpu.cw);					/* +0x000 FPU control word */
-	mem_writew(eaa+0x002,fpu.sw);					/* +0x002 FPU status word */
+	mem_writew(eaa+0x002,FPU_GetStatusWord());			/* +0x002 FPU status word */
 	mem_writeb(eaa+0x004,FPU_GetAbridgedTag());			/* +0x004 FPU tag words, abridged to a bitfield of 1=not empty 0=empty, register order NOT from TOP */
 	mem_writeb(eaa+0x005,0x00);					/* +0x005 reserved */
 	mem_writew(eaa+0x006,fpu.fop);					/* +0x006 FOP: x87 opcode */
@@ -2753,6 +2897,7 @@ void CPU_FXRSTOR(PhysPt eaa) {
 	/* Ref: [https://www.felixcloutier.com/x86/fxsave] */
 	fpu.cw = mem_readw(eaa+0x000);					/* +0x000 FPU control word */
 	fpu.sw = mem_readw(eaa+0x002);					/* +0x002 FPU status word */
+	FPU_DiscardHostExceptions();
 	fpu.fop = mem_readw(eaa+0x006) & 0x7ffu;
 	fpu.fip = mem_readd(eaa+0x008);
 	fpu.fcs = mem_readw(eaa+0x00C);

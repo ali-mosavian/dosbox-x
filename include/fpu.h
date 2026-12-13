@@ -92,14 +92,22 @@ void FPU_FFREE(int st);
 void FPU_FINIT();
 void FPU_FLD(int src);
 void FPU_FLD_F32(PhysPt addr);
+void FPU_FLD_F32_Value(uint32_t raw);
 void FPU_FLD_F32_EA(PhysPt addr);
+void FPU_FLD_F32_EA_Value(uint32_t raw);
 void FPU_FLD_F64(PhysPt addr);
+void FPU_FLD_F64_Value(uint32_t low, uint32_t high);
 void FPU_FLD_F64_EA(PhysPt addr);
+void FPU_FLD_F64_EA_Value(uint32_t low, uint32_t high);
 void FPU_FLD_F80(PhysPt addr);
 void FPU_FLD_I16(PhysPt addr);
+void FPU_FLD_I16_Value(uint16_t raw);
 void FPU_FLD_I16_EA(PhysPt addr);
+void FPU_FLD_I16_EA_Value(uint16_t raw);
 void FPU_FLD_I32(PhysPt addr);
+void FPU_FLD_I32_Value(uint32_t raw);
 void FPU_FLD_I32_EA(PhysPt addr);
+void FPU_FLD_I32_EA_Value(uint32_t raw);
 void FPU_FLD_I64(PhysPt addr);
 void FPU_FLD_I64_EA(PhysPt addr);
 void FPU_FLD1();
@@ -114,6 +122,7 @@ void FPU_FLDZ();
 void FPU_FMUL(int op1, int op2);
 void FPU_FMUL_EA(int op1);
 void FPU_FNOP();
+void FPU_FNSTSW(PhysPt addr);
 void FPU_FPATAN();
 void FPU_FPOP();
 void FPU_FPTAN();
@@ -128,12 +137,18 @@ void FPU_FSINCOS();
 void FPU_FSQRT();
 void FPU_FST(int src, int dst);
 void FPU_FSTENV(PhysPt addr, bool op16);
+// value an FPU store writes, see FPU_FST_*_Value
+extern uint64_t FPU_StoreResult;
 void FPU_FST_F32(PhysPt addr);
+bool FPU_FST_F32_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FST_F64(PhysPt addr);
+bool FPU_FST_F64_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FST_F80(PhysPt addr);
 void FPU_FST_I16(PhysPt addr);
+bool FPU_FST_I16_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FISTTP_I16(PhysPt addr);
 void FPU_FST_I32(PhysPt addr);
+bool FPU_FST_I32_Value(); // false: write nothing, else write FPU_StoreResult
 void FPU_FISTTP_I32(PhysPt addr);
 void FPU_FST_I64(PhysPt addr);
 void FPU_FISTTP_I64(PhysPt addr);
@@ -161,6 +176,7 @@ static INLINE void FPU_SetTag(uint16_t tags){
 
 void FPU_LOG_WARN(Bitu tree, bool ea, Bitu group, Bitu sub);
 
+uint16_t FPU_GetStatusWord();
 // True if the x87 state has an unmasked exception that must be delivered as
 // #MF on processors configured with CR0.NE.
 bool FPU_NumericExceptionPending();

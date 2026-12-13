@@ -403,11 +403,22 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(uint32_t op1,uint32_t op2) {
 }
 
 
+template <typename T> static void gen_call_flags_op(const T func,Bitu flags_type,Bitu size) {
+#ifdef DRC_USE_INLINE_FLAGS_OPS
+	if (gen_flags_op(flags_type,size)) return;
+#else
+	(void)flags_type;
+	(void)size;
+#endif
+	gen_call_function_raw(func);
+}
+
 static void dyn_dop_byte_gencall(DualOps op) {
+	DYN_CALLS_PURE;
 	switch (op) {
 		case DOP_ADD:
 			InvalidateFlags(dynrec_add_byte_simple,t_ADDb);
-			gen_call_function_raw(dynrec_add_byte);
+			gen_call_flags_op(dynrec_add_byte,t_ADDb,1);
 			break;
 		case DOP_ADC:
 			AcquireFlags(FLAG_CF);
@@ -416,7 +427,7 @@ static void dyn_dop_byte_gencall(DualOps op) {
 			break;
 		case DOP_SUB:
 			InvalidateFlags(dynrec_sub_byte_simple,t_SUBb);
-			gen_call_function_raw(dynrec_sub_byte);
+			gen_call_flags_op(dynrec_sub_byte,t_SUBb,1);
 			break;
 		case DOP_SBB:
 			AcquireFlags(FLAG_CF);
@@ -425,34 +436,56 @@ static void dyn_dop_byte_gencall(DualOps op) {
 			break;
 		case DOP_CMP:
 			InvalidateFlags(dynrec_cmp_byte_simple,t_CMPb);
-			gen_call_function_raw(dynrec_cmp_byte);
+			gen_call_flags_op(dynrec_cmp_byte,t_CMPb,1);
 			break;
 		case DOP_XOR:
 			InvalidateFlags(dynrec_xor_byte_simple,t_XORb);
-			gen_call_function_raw(dynrec_xor_byte);
+			gen_call_flags_op(dynrec_xor_byte,t_XORb,1);
 			break;
 		case DOP_AND:
 			InvalidateFlags(dynrec_and_byte_simple,t_ANDb);
-			gen_call_function_raw(dynrec_and_byte);
+			gen_call_flags_op(dynrec_and_byte,t_ANDb,1);
 			break;
 		case DOP_OR:
 			InvalidateFlags(dynrec_or_byte_simple,t_ORb);
-			gen_call_function_raw(dynrec_or_byte);
+			gen_call_flags_op(dynrec_or_byte,t_ORb,1);
 			break;
 		case DOP_TEST:
 			InvalidateFlags(dynrec_test_byte_simple,t_TESTb);
-			gen_call_function_raw(dynrec_test_byte);
+			gen_call_flags_op(dynrec_test_byte,t_TESTb,1);
 			break;
 		default: IllegalOptionDynrec("dyn_dop_byte_gencall");
 	}
 }
 
+// 32-bit adc/sbb dst = a op b in generated code, when the previous
+// instruction's flags type gives CF here.
+static bool dyn_adcsbb_inline(DualOps op,HostReg dst,HostReg a,HostReg b) {
+#if defined(DRC_USE_INLINE_FLAGS_OPS)
+	if (!decode.big_op || (op!=DOP_ADC && op!=DOP_SBB)) return false;
+	if (decode.flags_type==t_UNKNOWN || decode.flags_op_start!=decode.prev_op_start) return false;
+	const bool sbb=op==DOP_SBB;
+	// keeps the previous instruction's flags, which CF comes from
+	AcquireFlags(FLAG_CF);
+	const DRC_PTR_SIZE_IM pos=(DRC_PTR_SIZE_IM)gen_adcsbb_flags(sbb,decode.flags_type,dst,a,b);
+	if (!pos) return false;
+	if (sbb) InvalidateFlagsPartially(dynrec_sbb_dword_simple,pos,t_SBBd);
+	else InvalidateFlagsPartially(dynrec_adc_dword_simple,pos,t_ADCd);
+	return true;
+#else
+	(void)op; (void)dst; (void)a; (void)b;
+	return false;
+#endif
+}
+
 static void dyn_dop_word_gencall(DualOps op,bool dword) {
+	DYN_CALLS_PURE;
+	if (dword && dyn_adcsbb_inline(op,FC_RETOP,FC_OP1,FC_OP2)) return;
 	if (dword) {
 		switch (op) {
 			case DOP_ADD:
 				InvalidateFlags(dynrec_add_dword_simple,t_ADDd);
-				gen_call_function_raw(dynrec_add_dword);
+				gen_call_flags_op(dynrec_add_dword,t_ADDd,4);
 				break;
 			case DOP_ADC:
 				AcquireFlags(FLAG_CF);
@@ -461,7 +494,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_dword_simple,t_SUBd);
-				gen_call_function_raw(dynrec_sub_dword);
+				gen_call_flags_op(dynrec_sub_dword,t_SUBd,4);
 				break;
 			case DOP_SBB:
 				AcquireFlags(FLAG_CF);
@@ -470,23 +503,23 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_dword_simple,t_CMPd);
-				gen_call_function_raw(dynrec_cmp_dword);
+				gen_call_flags_op(dynrec_cmp_dword,t_CMPd,4);
 				break;
 			case DOP_XOR:
 				InvalidateFlags(dynrec_xor_dword_simple,t_XORd);
-				gen_call_function_raw(dynrec_xor_dword);
+				gen_call_flags_op(dynrec_xor_dword,t_XORd,4);
 				break;
 			case DOP_AND:
 				InvalidateFlags(dynrec_and_dword_simple,t_ANDd);
-				gen_call_function_raw(dynrec_and_dword);
+				gen_call_flags_op(dynrec_and_dword,t_ANDd,4);
 				break;
 			case DOP_OR:
 				InvalidateFlags(dynrec_or_dword_simple,t_ORd);
-				gen_call_function_raw(dynrec_or_dword);
+				gen_call_flags_op(dynrec_or_dword,t_ORd,4);
 				break;
 			case DOP_TEST:
 				InvalidateFlags(dynrec_test_dword_simple,t_TESTd);
-				gen_call_function_raw(dynrec_test_dword);
+				gen_call_flags_op(dynrec_test_dword,t_TESTd,4);
 				break;
 			default: IllegalOptionDynrec("dyn_dop_dword_gencall");
 		}
@@ -494,7 +527,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 		switch (op) {
 			case DOP_ADD:
 				InvalidateFlags(dynrec_add_word_simple,t_ADDw);
-				gen_call_function_raw(dynrec_add_word);
+				gen_call_flags_op(dynrec_add_word,t_ADDw,2);
 				break;
 			case DOP_ADC:
 				AcquireFlags(FLAG_CF);
@@ -503,7 +536,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_word_simple,t_SUBw);
-				gen_call_function_raw(dynrec_sub_word);
+				gen_call_flags_op(dynrec_sub_word,t_SUBw,2);
 				break;
 			case DOP_SBB:
 				AcquireFlags(FLAG_CF);
@@ -512,23 +545,23 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_word_simple,t_CMPw);
-				gen_call_function_raw(dynrec_cmp_word);
+				gen_call_flags_op(dynrec_cmp_word,t_CMPw,2);
 				break;
 			case DOP_XOR:
 				InvalidateFlags(dynrec_xor_word_simple,t_XORw);
-				gen_call_function_raw(dynrec_xor_word);
+				gen_call_flags_op(dynrec_xor_word,t_XORw,2);
 				break;
 			case DOP_AND:
 				InvalidateFlags(dynrec_and_word_simple,t_ANDw);
-				gen_call_function_raw(dynrec_and_word);
+				gen_call_flags_op(dynrec_and_word,t_ANDw,2);
 				break;
 			case DOP_OR:
 				InvalidateFlags(dynrec_or_word_simple,t_ORw);
-				gen_call_function_raw(dynrec_or_word);
+				gen_call_flags_op(dynrec_or_word,t_ORw,2);
 				break;
 			case DOP_TEST:
 				InvalidateFlags(dynrec_test_word_simple,t_TESTw);
-				gen_call_function_raw(dynrec_test_word);
+				gen_call_flags_op(dynrec_test_word,t_TESTw,2);
 				break;
 			default: IllegalOptionDynrec("dyn_dop_word_gencall");
 		}
@@ -628,6 +661,11 @@ static uint16_t DRC_CALL_CONV dynrec_neg_word_simple(uint16_t op) {
 	return 0-op;
 }
 
+static void DRC_CALL_CONV dynrec_load_cf(void) DRC_FC;
+static void DRC_CALL_CONV dynrec_load_cf(void) {
+	LoadCF;
+}
+
 static uint32_t DRC_CALL_CONV dynrec_inc_dword(uint32_t op) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_inc_dword(uint32_t op) {
 	LoadCF;
@@ -676,6 +714,7 @@ static uint32_t DRC_CALL_CONV dynrec_neg_dword_simple(uint32_t op) {
 
 
 static void dyn_sop_byte_gencall(SingleOps op) {
+	DYN_CALLS_PURE;
 	switch (op) {
 		case SOP_INC:
 			InvalidateFlagsPartially(dynrec_inc_byte_simple,t_INCb);
@@ -697,6 +736,7 @@ static void dyn_sop_byte_gencall(SingleOps op) {
 }
 
 static void dyn_sop_word_gencall(SingleOps op,bool dword) {
+	DYN_CALLS_PURE;
 	if (dword) {
 		switch (op) {
 			case SOP_INC:
@@ -1124,6 +1164,7 @@ static uint32_t DRC_CALL_CONV dynrec_sar_dword_simple(uint32_t op1,uint8_t op2) 
 }
 
 static void dyn_shift_byte_gencall(ShiftOps op) {
+	DYN_CALLS_PURE;
 	switch (op) {
 		case SHIFT_ROL:
 			InvalidateFlagsPartially(dynrec_rol_byte_simple,t_ROLb);
@@ -1159,6 +1200,7 @@ static void dyn_shift_byte_gencall(ShiftOps op) {
 }
 
 static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
+	DYN_CALLS_PURE;
 	if (dword) {
 		switch (op) {
 			case SHIFT_ROL:
@@ -1309,6 +1351,7 @@ static uint32_t DRC_CALL_CONV dynrec_dshr_dword_simple(uint32_t op1,uint32_t op2
 }
 
 static void dyn_dpshift_word_gencall(bool left) {
+	DYN_CALLS_PURE;
 	if (left) {
 		DRC_PTR_SIZE_IM proc_addr=gen_call_function_R3(dynrec_dshl_word,FC_OP3);
 		InvalidateFlagsPartially(dynrec_dshl_word_simple,proc_addr,t_DSHLw);
@@ -1319,6 +1362,7 @@ static void dyn_dpshift_word_gencall(bool left) {
 }
 
 static void dyn_dpshift_dword_gencall(bool left) {
+	DYN_CALLS_PURE;
 	if (left) {
 		DRC_PTR_SIZE_IM proc_addr=gen_call_function_R3(dynrec_dshl_dword,FC_OP3);
 		InvalidateFlagsPartially(dynrec_dshl_dword_simple,proc_addr,t_DSHLd);
@@ -1365,7 +1409,111 @@ static uint32_t DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	{ return TFLG_NLE; }
 
 
+// Size of the lazy flags result ZF and SF are read from, or 0. Shifts are
+// left out: a zero count leaves the previous flags.
+static Bitu FlagsResultSize(Bitu flags_type) {
+	switch (flags_type) {
+		case t_ADDb: case t_ADCb: case t_SUBb: case t_SBBb: case t_CMPb:
+		case t_ANDb: case t_ORb: case t_XORb: case t_TESTb:
+		case t_INCb: case t_DECb: case t_NEGb:
+			return 1;
+		case t_ADDw: case t_ADCw: case t_SUBw: case t_SBBw: case t_CMPw:
+		case t_ANDw: case t_ORw: case t_XORw: case t_TESTw:
+		case t_INCw: case t_DECw: case t_NEGw:
+			return 2;
+		case t_ADDd: case t_ADCd: case t_SUBd: case t_SBBd: case t_CMPd:
+		case t_ANDd: case t_ORd: case t_XORd: case t_TESTd:
+		case t_INCd: case t_DECd: case t_NEGd:
+			return 4;
+		default:
+			return 0;
+	}
+}
+
+// arm64 condition codes
+enum { ARM_EQ=0, ARM_NE=1, ARM_HS=2, ARM_LO=3, ARM_VS=6, ARM_VC=7, ARM_HI=8, ARM_LS=9,
+       ARM_GE=10, ARM_LT=11, ARM_GT=12, ARM_LE=13 };
+
+// FC_RETOP nonzero if the branch is taken, for the conditions that need
+// more than the result: CMP/SUB compare their operands again, logic ops
+// have CF and OF clear and compare the result with 0. As 86Box does.
+static bool dyn_branchflag_compare(BranchTypes btype,Bitu size) {
+#if defined(DRC_USE_INLINE_FLAGS_OPS)
+	uint32_t var1,var2,res;
+	if (!gen_flags_field_offset(&lflags.var1,size,var1) || !gen_flags_field_offset(&lflags.var2,size,var2) ||
+	    !gen_flags_field_offset(&lflags.res,size,res)) return false;
+	bool sign=false;
+	uint32_t cond;
+	switch (decode.flags_type) {
+		case t_CMPb: case t_CMPw: case t_CMPd: case t_SUBb: case t_SUBw: case t_SUBd:
+			switch (btype) {
+				case BR_O: if (size!=4) return false; cond=ARM_VS; sign=true; break;
+				case BR_NO: if (size!=4) return false; cond=ARM_VC; sign=true; break;
+				case BR_B: cond=ARM_LO; break;
+				case BR_NB: cond=ARM_HS; break;
+				case BR_BE: cond=ARM_LS; break;
+				case BR_NBE: cond=ARM_HI; break;
+				case BR_L: cond=ARM_LT; sign=true; break;
+				case BR_NL: cond=ARM_GE; sign=true; break;
+				case BR_LE: cond=ARM_LE; sign=true; break;
+				case BR_NLE: cond=ARM_GT; sign=true; break;
+				default: return false;
+			}
+			gen_flags_compare(var1,var2,true,size,sign,cond);
+			return true;
+		case t_ANDb: case t_ANDw: case t_ANDd: case t_ORb: case t_ORw: case t_ORd:
+		case t_XORb: case t_XORw: case t_XORd: case t_TESTb: case t_TESTw: case t_TESTd:
+			switch (btype) {
+				case BR_O: case BR_B: gen_mov_dword_to_reg_imm(FC_RETOP,0); return true;
+				case BR_NO: case BR_NB: gen_mov_dword_to_reg_imm(FC_RETOP,1); return true;
+				case BR_BE: cond=ARM_EQ; break;
+				case BR_NBE: cond=ARM_NE; break;
+				case BR_L: cond=ARM_LT; sign=true; break;
+				case BR_NL: cond=ARM_GE; sign=true; break;
+				case BR_LE: cond=ARM_LE; sign=true; break;
+				case BR_NLE: cond=ARM_GT; sign=true; break;
+				default: return false;
+			}
+			gen_flags_compare(res,0,false,size,sign,cond);
+			return true;
+		default:
+			return false;
+	}
+#else
+	(void)btype; (void)size;
+	return false;
+#endif
+}
+
+// Tests ZF or SF from the result the previous instruction left, when its
+// flags type is known here. FC_RETOP is zero when the branch is taken if
+// taken_if_zero, else nonzero.
+static bool dyn_branchflag_from_result(BranchTypes btype,bool &taken_if_zero) {
+	if (decode.flags_type==t_UNKNOWN || decode.flags_op_start!=decode.prev_op_start) return false;
+	const Bitu size=FlagsResultSize(decode.flags_type);
+	if (!size) return false;
+	const uint32_t sign=1u<<(size*8-1);
+	switch (btype) {
+		case BR_Z: case BR_NZ:
+			taken_if_zero=(btype==BR_Z);
+			break;
+		case BR_S: case BR_NS:
+			taken_if_zero=(btype==BR_NS);
+			break;
+		default:
+			taken_if_zero=false;
+			return dyn_branchflag_compare(btype,size);
+	}
+	if (size==4) gen_mov_word_to_reg(FC_RETOP,&lf_resd,true);
+	else if (size==2) gen_mov_word_to_reg(FC_RETOP,&lf_resw,false);
+	else gen_mov_byte_to_reg_low(FC_RETOP,&lf_resb);
+	if (btype==BR_S || btype==BR_NS) gen_and_imm(FC_RETOP,sign);
+	else if (size<4) gen_and_imm(FC_RETOP,(sign<<1)-1);
+	return true;
+}
+
 static void dyn_branchflag_to_reg(BranchTypes btype) {
+	DYN_CALLS_PURE;
 	switch (btype) {
 		case BR_O:gen_call_function_raw(dynrec_get_of);break;
 		case BR_NO:gen_call_function_raw(dynrec_get_nof);break;
@@ -1578,6 +1726,30 @@ static uint16_t DRC_CALL_CONV dynrec_dimul_word(uint16_t op1,uint16_t op2) {
 	return (uint16_t)(res & 0xffff);
 }
 
+#ifdef DRC_INLINE_IMUL
+// The flags of imul from its 64-bit product; generated code multiplies and
+// calls these only while the flags are needed (see dyn_imul_flags_call).
+// The two-operand form keeps dynrec_dimul_dword's bounds.
+static uint32_t DRC_CALL_CONV dynrec_dimul_dword_flags(int64_t res) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_dimul_dword_flags(int64_t res) {
+	FillFlagsNoCFOF();
+	const bool overflow=!((res>-((int64_t)(2147483647)+1)) && (res<(int64_t)2147483647));
+	SETFLAGBIT(CF,overflow);
+	SETFLAGBIT(OF,overflow);
+	return (uint32_t)res;
+}
+
+static uint32_t DRC_CALL_CONV dynrec_imul_dword_flags(int64_t res) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_imul_dword_flags(int64_t res) {
+	FillFlagsNoCFOF();
+	const bool overflow=res!=(int64_t)(int32_t)res;
+	SETFLAGBIT(CF,overflow);
+	SETFLAGBIT(OF,overflow);
+	return (uint32_t)res;
+}
+#endif
+
+#ifndef DRC_INLINE_IMUL
 static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) {
 	FillFlagsNoCFOF();
@@ -1591,6 +1763,7 @@ static uint32_t DRC_CALL_CONV dynrec_dimul_dword(uint32_t op1,uint32_t op2) {
 	}
 	return (int32_t)res;
 }
+#endif
 
 
 
@@ -1662,10 +1835,16 @@ static uint16_t DRC_CALL_CONV dynrec_movsb_word(uint16_t count,int16_t add_index
 		count=(uint16_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
-	for (;count>0;count--) {
-		mem_writeb(di_base+reg_di,mem_readb(si_base+reg_si));
-		reg_si+=add_index;
-		reg_di+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writeb(di_base+reg_di,mem_readb(si_base+reg_si));
+			reg_si+=add_index;
+			reg_di+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1680,10 +1859,16 @@ static uint32_t DRC_CALL_CONV dynrec_movsb_dword(uint32_t count,int32_t add_inde
 		count= (uint32_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
-	for (;count>0;count--) {
-		mem_writeb(di_base+reg_edi,mem_readb(si_base+reg_esi));
-		reg_esi+=add_index;
-		reg_edi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writeb(di_base+reg_edi,mem_readb(si_base+reg_esi));
+			reg_esi+=add_index;
+			reg_edi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1699,10 +1884,16 @@ static uint16_t DRC_CALL_CONV dynrec_movsw_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
-	for (;count>0;count--) {
-		mem_writew(di_base+reg_di,mem_readw(si_base+reg_si));
-		reg_si+=add_index;
-		reg_di+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writew(di_base+reg_di,mem_readw(si_base+reg_si));
+			reg_si+=add_index;
+			reg_di+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1718,10 +1909,16 @@ static uint32_t DRC_CALL_CONV dynrec_movsw_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
-	for (;count>0;count--) {
-		mem_writew(di_base+reg_edi,mem_readw(si_base+reg_esi));
-		reg_esi+=add_index;
-		reg_edi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writew(di_base+reg_edi,mem_readw(si_base+reg_esi));
+			reg_esi+=add_index;
+			reg_edi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1737,10 +1934,16 @@ static uint16_t DRC_CALL_CONV dynrec_movsd_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
-	for (;count>0;count--) {
-		mem_writed(di_base+reg_di,mem_readd(si_base+reg_si));
-		reg_si+=add_index;
-		reg_di+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writed(di_base+reg_di,mem_readd(si_base+reg_si));
+			reg_si+=add_index;
+			reg_di+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1756,10 +1959,16 @@ static uint32_t DRC_CALL_CONV dynrec_movsd_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
-	for (;count>0;count--) {
-		mem_writed(di_base+reg_edi,mem_readd(si_base+reg_esi));
-		reg_esi+=add_index;
-		reg_edi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writed(di_base+reg_edi,mem_readd(si_base+reg_esi));
+			reg_esi+=add_index;
+			reg_edi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1775,9 +1984,15 @@ static uint16_t DRC_CALL_CONV dynrec_lodsb_word(uint16_t count,int16_t add_index
 		count=(uint16_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
-	for (;count>0;count--) {
-		reg_al=mem_readb(si_base+reg_si);
-		reg_si+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			reg_al=mem_readb(si_base+reg_si);
+			reg_si+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1792,9 +2007,15 @@ static uint32_t DRC_CALL_CONV dynrec_lodsb_dword(uint32_t count,int32_t add_inde
 		count= (uint32_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
-	for (;count>0;count--) {
-		reg_al=mem_readb(si_base+reg_esi);
-		reg_esi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			reg_al=mem_readb(si_base+reg_esi);
+			reg_esi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1810,9 +2031,15 @@ static uint16_t DRC_CALL_CONV dynrec_lodsw_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
-	for (;count>0;count--) {
-		reg_ax=mem_readw(si_base+reg_si);
-		reg_si+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			reg_ax=mem_readw(si_base+reg_si);
+			reg_si+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1828,9 +2055,15 @@ static uint32_t DRC_CALL_CONV dynrec_lodsw_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
-	for (;count>0;count--) {
-		reg_ax=mem_readw(si_base+reg_esi);
-		reg_esi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			reg_ax=mem_readw(si_base+reg_esi);
+			reg_esi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1846,9 +2079,15 @@ static uint16_t DRC_CALL_CONV dynrec_lodsd_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
-	for (;count>0;count--) {
-		reg_eax=mem_readd(si_base+reg_si);
-		reg_si+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			reg_eax=mem_readd(si_base+reg_si);
+			reg_si+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1864,9 +2103,15 @@ static uint32_t DRC_CALL_CONV dynrec_lodsd_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
-	for (;count>0;count--) {
-		reg_eax=mem_readd(si_base+reg_esi);
-		reg_esi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			reg_eax=mem_readd(si_base+reg_esi);
+			reg_esi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1882,9 +2127,15 @@ static uint16_t DRC_CALL_CONV dynrec_stosb_word(uint16_t count,int16_t add_index
 		count=(uint16_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
-	for (;count>0;count--) {
-		mem_writeb(di_base+reg_di,reg_al);
-		reg_di+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writeb(di_base+reg_di,reg_al);
+			reg_di+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1899,9 +2150,15 @@ static uint32_t DRC_CALL_CONV dynrec_stosb_dword(uint32_t count,int32_t add_inde
 		count= (uint32_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
-	for (;count>0;count--) {
-		mem_writeb(di_base+reg_edi,reg_al);
-		reg_edi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writeb(di_base+reg_edi,reg_al);
+			reg_edi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1917,9 +2174,15 @@ static uint16_t DRC_CALL_CONV dynrec_stosw_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
-	for (;count>0;count--) {
-		mem_writew(di_base+reg_di,reg_ax);
-		reg_di+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writew(di_base+reg_di,reg_ax);
+			reg_di+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1935,9 +2198,15 @@ static uint32_t DRC_CALL_CONV dynrec_stosw_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
-	for (;count>0;count--) {
-		mem_writew(di_base+reg_edi,reg_ax);
-		reg_edi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writew(di_base+reg_edi,reg_ax);
+			reg_edi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1953,9 +2222,15 @@ static uint16_t DRC_CALL_CONV dynrec_stosd_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
-	for (;count>0;count--) {
-		mem_writed(di_base+reg_di,reg_eax);
-		reg_di+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writed(di_base+reg_di,reg_eax);
+			reg_di+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_cx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -1971,9 +2246,15 @@ static uint32_t DRC_CALL_CONV dynrec_stosd_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
-	for (;count>0;count--) {
-		mem_writed(di_base+reg_edi,reg_eax);
-		reg_edi+=add_index;
+	const auto started=count;
+	try {
+		for (;count>0;count--) {
+			mem_writed(di_base+reg_edi,reg_eax);
+			reg_edi+=add_index;
+		}
+	} catch (const GuestPageFaultException&) {
+		if (count!=started) reg_ecx=count+count_left; // a rep resumes where the fault stopped
+		throw;
 	}
 	return count_left;
 }
@@ -2007,44 +2288,58 @@ static uint32_t DRC_CALL_CONV dynrec_pop_dword(void) {
 	return val;
 }
 
+#ifdef DRC_USE_INLINE_STACK
+static void dyn_push_word_call(void)	{ gen_stack_op(true,2,dynrec_push_word); }
+static void dyn_push_dword_call(void)	{ gen_stack_op(true,4,dynrec_push_dword); }
+static void dyn_pop_word_call(void)		{ gen_stack_op(false,2,dynrec_pop_word); }
+static void dyn_pop_dword_call(void)	{ gen_stack_op(false,4,dynrec_pop_dword); }
+#else
+static void dyn_push_word_call(void)	{ gen_call_function_raw(dynrec_push_word); }
+static void dyn_push_dword_call(void)	{ gen_call_function_raw(dynrec_push_dword); }
+static void dyn_pop_word_call(void)		{ gen_call_function_raw(dynrec_pop_word); }
+static void dyn_pop_dword_call(void)	{ gen_call_function_raw(dynrec_pop_dword); }
+#endif
+
+template <class Operation>
+static bool dynrec_io(Bitu port,Bitu width,Operation perform) {
+	try {
+		if (CPU_IO_Exception(port,width)) return true;
+		perform();
+		return false;
+	} catch (...) {
+		// Device handlers can signal a reset. Generated frames have no unwind
+		// metadata, so leave the block before rethrowing in the dispatcher.
+		dynrec_io_exception=std::current_exception();
+		return true;
+	}
+}
+
 static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port) {
-	bool ex = CPU_IO_Exception(port,1);
-	if (!ex) IO_WriteB(port,reg_al);
-	return ex;
+	return dynrec_io(port,1,[port] { IO_WriteB(port,reg_al); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_writeW(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_writeW(Bitu port) {
-	bool ex = CPU_IO_Exception(port,2);
-	if (!ex) IO_WriteW(port,reg_ax);
-	return ex;
+	return dynrec_io(port,2,[port] { IO_WriteW(port,reg_ax); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_writeD(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_writeD(Bitu port) {
-	bool ex = CPU_IO_Exception(port,4);
-	if (!ex) IO_WriteD(port,reg_eax);
-	return ex;
+	return dynrec_io(port,4,[port] { IO_WriteD(port,reg_eax); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_readB(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_readB(Bitu port) {
-	bool ex = CPU_IO_Exception(port,1);
-	if (!ex) reg_al = (uint8_t)IO_ReadB(port);
-	return ex;
+	return dynrec_io(port,1,[port] { reg_al=IO_ReadB(port); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_readW(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_readW(Bitu port) {
-	bool ex = CPU_IO_Exception(port,2);
-	if (!ex) reg_ax = (uint16_t)IO_ReadW(port);
-	return ex;
+	return dynrec_io(port,2,[port] { reg_ax=IO_ReadW(port); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_readD(Bitu port) DRC_FC;
 static bool DRC_CALL_CONV dynrec_io_readD(Bitu port) {
-	bool ex = CPU_IO_Exception(port,4);
-	if (!ex) reg_eax = (uint32_t)IO_ReadD(port);
-	return ex;
+	return dynrec_io(port,4,[port] { reg_eax=IO_ReadD(port); });
 }
