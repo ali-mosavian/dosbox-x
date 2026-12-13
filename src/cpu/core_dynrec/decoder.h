@@ -141,7 +141,7 @@ static void dyn_fpu_post_wait()
 	dyn_fpu_check_irqrequest();
 }
 
-static void dyn_fpu_pre_instruction()
+static void dyn_check_coprocessor(bool mmx)
 {
 	if (!decode.fpu_cr0_checked) {
 		decode.fpu_cr0_checked=true;
@@ -149,10 +149,15 @@ static void dyn_fpu_pre_instruction()
 		gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
 		gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
 		const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1,true);
-		gen_call_function_raw(FPU_CoprocessorException);
+		gen_call_function_raw(mmx ? MMX_CoprocessorException : FPU_CoprocessorException);
 		dyn_check_exception(FC_RETOP);
 		gen_fill_branch(available);
 	}
+}
+
+static void dyn_fpu_pre_instruction()
+{
+	dyn_check_coprocessor(false);
 	if (!decode.fpu_masks_checked) dyn_fpu_check_masks();
 }
 

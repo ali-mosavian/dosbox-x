@@ -1051,7 +1051,7 @@ static void gen_tlb_entry(bool write,HostReg reg_addr,Bitu size,HostReg entry) {
 	cache_addd( UBFM(tlb_page, reg_addr, 12, 31) );                     // lsr tlb_page, reg_addr, #12
 	cache_addd( LDR64_REG_LSL_IMM(entry, tlb_addr, tlb_page, 1) );  // ldr entry, [tlb_addr, tlb_page, lsl #3]
 	if (size > 1) {
-		cache_addd( TST_LOW_BITS(reg_addr, size == 4 ? 2 : 1) );       // tst reg_addr, #(size-1)
+		cache_addd( TST_LOW_BITS(reg_addr, size == 8 ? 3 : size == 4 ? 2 : 1) );       // tst reg_addr, #(size-1)
 		cache_addd( CSEL64_ZR_NE(entry) );                          // csel entry, xzr, entry, ne
 	}
 }

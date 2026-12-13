@@ -45,10 +45,10 @@ static bool region_has_effect(RegionKind k) {
 	       k==RK_LOAD;	// a load may fault
 }
 
-// Whether an effect also produces a general register value. Single
-// precision transfers use s16 between adjacent nodes instead.
+// Single precision transfers use s16 between adjacent nodes. MOVQ
+// transfers directly to and from the x87 file.
 static bool region_effect_has_value(const RegionNode &n) {
-	if (n.kind==RK_LOAD) return n.op!=RM_SINGLE;
+	if (n.kind==RK_LOAD) return n.op!=RM_SINGLE && n.op!=RM_MMX;
 	return n.kind==RK_X87 && (n.op==RX_STSW || (n.op==RX_OUT && dyn_fpu_mem_type(n.g)!=FPU_MEM_F32));
 }
 
@@ -185,10 +185,14 @@ static void region_coalesce(void) {
 	}
 }
 
+// MOVQ runs keep the x87 file and the exponent of an MMX result handy.
+static const HostReg mmx_base=HOST_x14, mmx_exponent=HOST_x15;
+
 static bool region_allocate(void) {
 	for (Bitu i=0;i<region.nodes;i++) region_alloc.home[i]=REGION_NO_REG;
 	region_coalesce();
-	uint32_t used=0;
+	const uint32_t reserved=region.mmx ? (1u<<mmx_base)|(1u<<mmx_exponent) : 0;
+	uint32_t used=reserved;
 	for (Bitu i=0;i<region.nodes;i++) {
 		const RegionNode &n=region.node[i];
 		if (!region_alloc.live[i]) continue;
@@ -197,7 +201,7 @@ static bool region_allocate(void) {
 			if (region_alloc.last_use[x]==(int16_t)i && r!=REGION_NO_REG) used&=~(1u<<r);
 		});
 		// The inputs dying here have been released, the result is not live yet.
-		region_alloc.across[i]=used;
+		region_alloc.across[i]=used & ~reserved;
 		if (region_alloc.home[i]!=REGION_NO_REG || n.kind==RK_CONST || (region_has_effect(n.kind) && !region_effect_has_value(n))) continue;
 		HostReg r=REGION_NO_REG;
 		for (HostReg c : region_pool) if (!(used & (1u<<c))) { r=c; break; }
@@ -491,13 +495,14 @@ struct RegionStub {
 	int16_t offset;
 	uint8_t size;
 	bool store, sign, single;
+	uint8_t mmx_reg;
 	uint8_t invalidate;
 };
 
 // Bytes of a slow path that saves regs around its call.
-static Bitu region_stub_size(uint32_t regs,uint8_t invalidate,bool single) {
-	Bitu n=17+(invalidate&1)+(invalidate>>1)+single;
-	for (;regs;regs&=regs-1) n+=2;
+static Bitu region_stub_size(const RegionStub &s) {
+	Bitu n=17+(s.invalidate&1)+(s.invalidate>>1)+s.single+(s.size==8 ? 5 : 0);
+	for (uint32_t regs=s.saved;regs;regs&=regs-1) n+=2;
 	return n*4;
 }
 
@@ -520,7 +525,8 @@ static Bitu region_size_bound(void) {
 	// an x87 step changes the stack a slow path writes back
 	const Bitu writeback=region.x87 ? gen_fpu_writeback_size(0xff,0,1) : dyn_fpu_stack_writeback_size(decode.fpu_stack);
 	const Bitu guard=decode.entry_assumed && region.accesses ? 36+DYN_SAVE_INFO_MAX+writeback : 0;
-	return guard+region.nodes*40+region.x87*REGION_X87_MAX+region_tail.reserved+
+	const Bitu mmx=region.mmx ? 48+region.accesses*20 : 0;
+	return guard+mmx+region.nodes*40+region.x87*REGION_X87_MAX+region_tail.reserved+
 	       region.accesses*(REGION_STUB_MAX+DYN_SAVE_INFO_MAX+writeback);
 }
 
@@ -584,14 +590,50 @@ static void region_protect(uint32_t regs,bool save) {
 	}
 }
 
+static void region_mmx_regs(void) {
+	gen_mov_qword_to_reg_imm(mmx_base,(uint64_t)&fpu);
+	cache_addd( MOVZ(mmx_exponent,0xffff,0) );
+}
+
+// EnterMMX once per run. Each tag occupies one byte, including use80
+// for the temporary ninth register.
+static void region_mmx_enter(void) {
+	static_assert(sizeof(fpu.regvalid[0])==1 && sizeof(fpu.use80[0])==1 &&
+	              offsetof(FPU,regvalid)<256 && offsetof(FPU,use80)<256,"MMX tag layout");
+	region_mmx_regs();
+	const uint32_t sw=gen_fpu_offset(&fpu.sw.reg);
+	cache_addd( LDRH_IMM(temp1,mmx_base,sw) );
+	cache_addd( BFI(temp1,HOST_zr,11,3) );
+	cache_addd( STRH_IMM(temp1,mmx_base,sw) );
+	cache_addd( 0xb200c3e0 + temp1 ); // mov x10, #0x0101010101010101
+	cache_addd( STUR64_IMM(temp1,mmx_base,gen_fpu_offset(&fpu.regvalid[0])) );
+	cache_addd( STUR64_IMM(temp1,mmx_base,gen_fpu_offset(&fpu.use80[0])) );
+	cache_addd( STRB_IMM(temp1,mmx_base,gen_fpu_offset(&fpu.use80[8])) );
+}
+
+// Match LoadMq and SaveMq. A failed read leaves the destination intact.
+static bool region_mmx_read(PhysPt addr,Bitu reg) {
+	uint32_t lo,hi;
+	if (mem_readd_checked(addr+4,&hi) || mem_readd_checked(addr,&lo)) return true;
+	reg_mmx[reg]->q=((uint64_t)hi<<32)|lo;
+	reg_mmx[reg]->fpu.e=0xffff;
+	return false;
+}
+
+static bool region_mmx_write(PhysPt addr,Bitu reg) {
+	const uint64_t value=reg_mmx[reg]->q;
+	return mem_writed_checked(addr,(uint32_t)value) || mem_writed_checked(addr+4,(uint32_t)(value>>32));
+}
+
 static void region_emit_stub(const RegionStub &s) {
-	gen_fill_branch(s.branch);
+	if (s.branch) gen_fill_branch(s.branch);
 	region_protect(s.saved,true);
 	DYN_CALLS_PURE;
-	if (s.store && !s.single) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
+	if (s.store && !s.single && s.size!=8) cache_addd( MOV_REG_LSL_IMM(HOST_x9, s.value, 0) );	// value may be FC_OP1
 	if (s.offset) region_add_imm(FC_OP1,s.addr,(uint32_t)s.offset);
 	else gen_mov_regs(FC_OP1,s.addr);
-	if (s.store) {
+	if (s.size==8) gen_mov_dword_to_reg_imm(FC_OP2,s.mmx_reg);
+	else if (s.store) {
 		if (s.single) cache_addd( 0x1e260000 + FC_OP2 + (fpu_d0 << 5) ); // fmov w1, s16
 		else if (s.value==HOST_zr) gen_mov_dword_to_reg_imm(FC_OP2,s.imm);
 		else gen_mov_regs(FC_OP2,HOST_x9);
@@ -602,13 +644,17 @@ static void region_emit_stub(const RegionStub &s) {
 		case 4: gen_call_function_raw(mem_readw_checked_drc); break;
 		case 5: gen_call_function_raw(mem_writew_checked_drc); break;
 		case 8: gen_call_function_raw(mem_readd_checked_drc); break;
-		default: gen_call_function_raw(mem_writed_checked_drc); break;
+		case 9: gen_call_function_raw(mem_writed_checked_drc); break;
+		case 16: gen_call_function_raw(region_mmx_read); break;
+		case 17: gen_call_function_raw(region_mmx_write); break;
 	}
 	const Bitu i=dyn_add_save_info(db_exception,gen_create_branch_long_nonzero(FC_RETOP,false));
 	save_info_dynrec[i].cycles=s.insn.cycles;
 	save_info_dynrec[i].eip_change=dyn_eip_change(s.insn.op_start);
 	save_info_dynrec[i].fpu=s.fpu;
-	if (!s.store && s.single) {
+	if (s.size==8) {
+		if (s.resume) region_mmx_regs();
+	} else if (!s.store && s.single) {
 		gen_mov_word_to_reg(temp3,&core_dynrec.readdata,true);
 		cache_addd( 0x1e270000 + fpu_d0 + (temp3 << 5) ); // fmov s16, w12
 	} else if (!s.store) {
@@ -619,7 +665,7 @@ static void region_emit_stub(const RegionStub &s) {
 	// A handler may change either mapping. Never restore a host pointer.
 	for (unsigned j=0;j<2;j++)
 		if (s.invalidate & (1u<<j)) cache_addd( MOVZ(region_entry[j],0,0) );
-	gen_branch_to(s.resume);
+	if (s.resume) gen_branch_to(s.resume);
 }
 
 // Emits the slow paths of the block's regions, after its last exit.
@@ -750,7 +796,7 @@ static const RegionNode *region_poll_branch(const RegionMappings &m) {
 
 static void region_range_access(const RegionStub &s,HostReg entry,HostReg value,bool first) {
 	if (first) cache_addd( 0x8b204000 + entry + (entry << 5) + (s.addr << 16) ); // add entry, entry, addr, uxtw
-	const uint32_t width=s.size==1 ? 0 : s.size==2 ? 1 : 2;
+	const uint32_t width=s.size==1 ? 0 : s.size==2 ? 1 : s.size==4 ? 2 : 3;
 	const uint32_t op=s.store ? 0 : s.sign && s.size<4 ? 3 : 1;
 	cache_addd( (s.single ? 0x3c000000u : 0x38000000u) + (width << 30) + (op << 22) +
 	            (((uint32_t)s.offset & 511) << 12) + (entry << 5) + value ); // ldur/stur
@@ -789,6 +835,7 @@ static void region_emit(void) {
 	}
 	region_plan_mappings(mappings);
 	const RegionNode *poll=region_poll_branch(mappings);
+	RegionStub *previous_range=nullptr;
 	const RegionNode *sub=nullptr;
 	const uint8_t *after_sub=nullptr;
 #ifdef DRC_REGION_PROFILE
@@ -797,6 +844,7 @@ static void region_emit(void) {
 	const auto guard_start=cache.pos;
 #endif
 	if (segment!=REGION_NONE) region_guard_segment(segment);
+	if (region.mmx) region_mmx_enter();
 #ifdef DRC_REGION_PROFILE
 	profile->words[RK_GUARD]+=(uint32_t)(cache.pos-guard_start)/4;
 #endif
@@ -897,10 +945,11 @@ static void region_emit(void) {
 			s.store=n.kind==RK_STORE;
 			s.sign=n.op==RM_SIGNED;
 			s.single=n.op==RM_SINGLE;
-			s.value=s.store ? (region_is_const(n.b) ? HOST_zr : region_alloc.home[n.b]) : d;
+			s.mmx_reg=n.g;
+			s.value=s.store && n.b!=REGION_NONE ? (region_is_const(n.b) ? HOST_zr : region_alloc.home[n.b]) : d;
 			s.imm=s.store && region_is_const(n.b) ? region.node[n.b].imm : 0;
 			s.invalidate=mappings.invalidate;
-			region_tail.reserved+=region_stub_size(s.saved,s.invalidate,s.single)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
+			region_tail.reserved+=region_stub_size(s)+DYN_SAVE_INFO_MAX+dyn_fpu_stack_writeback_size(s.fpu);
 			const HostReg entry=mappings.entry(i,s.store);
 			const auto &range=mappings.range[s.store];
 			const bool grouped=range.first!=REGION_NONE && mappings.reuse[i];
@@ -914,8 +963,16 @@ static void region_emit(void) {
 				cache_addd( CMP_IMM(temp1,4096-(range.high-range.low+n.size),0) );
 				cache_addd( 0x9a8083e0 + entry + (entry << 16) ); // csel entry, xzr, entry, hi
 			}
-			s.branch=(DRC_PTR_SIZE_IM)cache.pos;
-			cache_addd( CBZ64_FWD(entry,0) );
+			// Adjacent MOVQs in one range either all hit RAM or all use
+			// checked accesses. Chain their stubs in guest order on a miss.
+			if (previous_range && grouped && previous_range->store==s.store && previous_range->resume==cache.pos) {
+				previous_range->resume=nullptr;
+				s.branch=0;
+			} else {
+				s.branch=(DRC_PTR_SIZE_IM)cache.pos;
+				cache_addd( CBZ64_FWD(entry,0) );
+			}
+			previous_range=region.mmx && grouped ? &s : nullptr;
 #ifdef DRC_REGION_PROFILE
 			profile->tlb+=(uint32_t)(cache.pos-start)/4;
 #endif
@@ -951,7 +1008,14 @@ static void region_emit(void) {
 				region_loop_entry=entry;
 				region_loop_body=cache.pos;
 			}
-			if (s.single) {
+			if (n.op==RM_MMX) {
+				const uint32_t off=gen_fpu_offset(reg_mmx[n.g]);
+				if (s.store) cache_addd( LDR64_IMM(temp3,mmx_base,off) );
+				if (grouped) region_range_access(s,entry,temp3,first);
+				else cache_addd( (s.store ? 0xf8204800 : 0xf8604800) + temp3 +
+				                 (entry << 5) + (addr << 16) ); // str/ldr x12, [entry, addr, uxtw]
+				if (!s.store) cache_addd( STP64_IMM(temp3,mmx_exponent,mmx_base,off) );
+			} else if (s.single) {
 				if (grouped) region_range_access(s,entry,fpu_d0,first);
 				else cache_addd( (s.store ? 0xbc204800 : 0xbc604800) + fpu_d0 +
 				                 (entry << 5) + (addr << 16) ); // str/ldr s16, [entry, addr, uxtw]

@@ -53,7 +53,7 @@ enum RegionKind : uint8_t {
 
 enum RegionAlu : uint8_t { RA_ADD, RA_SUB, RA_AND, RA_OR, RA_XOR, RA_BELOW };	// below: a < b unsigned, 0 or 1
 enum RegionShift : uint8_t { RS_SHL, RS_SHR, RS_SAR };
-enum RegionMemory : uint8_t { RM_PLAIN, RM_SIGNED, RM_SINGLE };
+enum RegionMemory : uint8_t { RM_PLAIN, RM_SIGNED, RM_SINGLE, RM_MMX };
 // x87 steps: an operand in, a value out to store, a pop after the stores, a
 // register form, the status word out, the stack written back to memory
 enum RegionX87 : uint8_t { RX_IN, RX_OUT, RX_POP, RX_REG, RX_STSW, RX_FLUSH };
@@ -84,6 +84,7 @@ static struct {
 	RegionInsn insn[REGION_MAX_INSNS];
 	Bitu insns;
 	Bitu accesses;		// loads and stores, each with a slow path
+	bool mmx;			// a run of MOVQ memory transfers
 	Bitu x87;			// RK_X87 nodes
 	struct {
 		int16_t a,b,res;	// operands and result of the last op that set the flags
@@ -666,6 +667,7 @@ static void region_flush(void) {
 	region.insns=0;
 	region.accesses=0;
 	region.x87=0;
+	region.mmx=false;
 	region.code_ptrs=0;
 	region.flags.after=0;
 }
@@ -780,10 +782,38 @@ static bool region_ret_near(Bitu bytes) {
 	return true;
 }
 
+static void dyn_check_coprocessor(bool mmx);
+
+// Keep MOVQ runs separate. Entering MMX aliases the entire x87 stack,
+// and a later x87 instruction must reload it with TOP reset.
+static bool region_take_movq(const DynIrOp &h) {
+	if (!decode.ir_op || h.modrm>=0xc0) return false;
+	if (!region.mmx || !region_has_room()) {
+		region_flush();
+		dyn_fpu_stack_flush();
+		dyn_fpu_stack_unchecked();
+		dyn_check_coprocessor(true);
+		region.mmx=true;
+	}
+	region_begin_insn();
+	dyn_get_modrm();
+	const int16_t addr=region_ea();
+	const int16_t i=region_add(h.opcode==0x0f6f ? RK_LOAD : RK_STORE,addr);
+	region.node[i].size=8;
+	region.node[i].op=RM_MMX;
+	region.node[i].g=decode.modrm.reg;
+	region.accesses++;
+	return true;
+}
+
 // Lifts the instruction in decode.head into the open region, or else emits
 // the region so the instruction's template code can follow it.
 static bool region_take(void) {
 	const DynIrOp &h=decode.head;
+	if (h.opcode==0x0f6f || h.opcode==0x0f7f) {
+		if (region_take_movq(h)) return true;
+	}
+	if (region.mmx) region_flush();
 	if (region_is_jcc(h) && region.nodes+2<REGION_MAX_NODES &&
 	    region_branch_compare((BranchTypes)(h.opcode&0xf))!=RC_NONE) return false;	// see region_branch
 	if (region_takes_call()) return false;

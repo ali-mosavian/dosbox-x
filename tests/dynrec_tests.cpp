@@ -1343,6 +1343,205 @@ protected:
 };
 
 #if C_DEBUG && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(DRC_REGION_PROFILE)
+class MmxTest : public PagedDynrecTest {
+protected:
+    void SetUp() override
+    {
+        PagedDynrecTest::SetUp();
+        saved_arch = CPU_ArchitectureType;
+        CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUMII;
+        FPU_FINIT();
+    }
+
+    void TearDown() override
+    {
+        CPU_ArchitectureType = saved_arch;
+        FPU_FINIT();
+        PagedDynrecTest::TearDown();
+    }
+
+    static std::vector<uint8_t> Stream(bool load, bool store)
+    {
+        std::vector<uint8_t> code;
+        for (unsigned i = 0; load && i < 8; ++i)
+            code.insert(code.end(), {0x0f, 0x6f, uint8_t(0x46 + 8*i), uint8_t(8*i)});
+        for (unsigned i = 0; store && i < 8; ++i)
+            code.insert(code.end(), {0x0f, 0x7f, uint8_t(0x47 + (load ? 8*(7-i) : 0)), uint8_t(8*i)});
+        code.insert(code.end(), {0xeb, 0xfe});
+        return code;
+    }
+
+    unsigned char saved_arch = 0;
+};
+
+TEST_F(MmxTest, MovqStreamsNoLongerExitAtEachInstruction)
+{
+    for (unsigned mode = 1; mode <= 3; ++mode) {
+        const auto code = Stream(mode & 1, mode & 2);
+        const PhysPt at = Code + 128*mode;
+        Write(at, code);
+        EXPECT_EQ(CPU_Core_Dynrec_TranslateAt(at), code.size());
+        const auto bytes = CPU_Core_Dynrec_RegionBytesAt(at);
+        EXPECT_GT(bytes, 0u);
+        EXPECT_LE(bytes, (code.size() - 2) * 5);
+    }
+}
+
+TEST_F(MmxTest, InPlaceReversePreservesBothHalvesAndSetsX87Tags)
+{
+    Write(Code, Stream(true, true));
+    for (const PhysPt at : {0x50001u, 0x50fdcu}) {
+        Map(0x51000, 0x61000);
+        PAGING_ClearTLB();
+        reg_esi = reg_edi = at;
+        for (unsigned i = 0; i < 16; ++i) mem_writed(at + 4*i, 0xa1230000 + i);
+        FPU_FINIT();
+        fpu.sw.reg = 0x7900;
+        RunFrom(Code);
+        ASSERT_EQ(reg_eip, Code + 64);
+        EXPECT_EQ(fpu.sw.reg, 0x4100);
+        for (unsigned i = 0; i < 8; ++i) {
+            EXPECT_TRUE(fpu.regvalid[i]);
+            EXPECT_TRUE(fpu.use80[i]);
+            EXPECT_EQ(reg_mmx[i]->fpu.e, 0xffff);
+            EXPECT_EQ(mem_readd(at + 8*i), 0xa1230000u + 2*(7-i));
+            EXPECT_EQ(mem_readd(at + 8*i + 4), 0xa1230001u + 2*(7-i));
+        }
+    }
+}
+
+TEST_F(MmxTest, SplitLoadRestartsAfterEarlierMoveWithoutChangingDestination)
+{
+    reg_esi = Missing - 12;
+    mem_writed(reg_esi, 0x12345678);
+    mem_writed(reg_esi + 4, 0x9abcdef0);
+    reg_mmx[1]->q = 0xdeadbeef;
+    Write(Handler, {0xeb, 0xfe});
+    Write(Code, {0x0f, 0x6f, 0x06, 0x0f, 0x6f, 0x4e, 8, 0xeb, 0xfe});
+    RunFrom(Code);
+    ASSERT_EQ(reg_eip, Handler);
+    EXPECT_EQ(paging.cr2, Missing);
+    EXPECT_EQ(mem_readd(reg_esp + 4), Code + 3);
+    EXPECT_EQ(reg_mmx[0]->q, 0x9abcdef012345678ull);
+    EXPECT_EQ(reg_mmx[1]->q, 0xdeadbeefu);
+}
+
+TEST_F(MmxTest, DwordAlignedMoveUsesBothPageMappings)
+{
+    reg_esi = 0x50ffc;
+    reg_edi = 0x60ffc;
+    Map(0x51000, 0x52000);
+    Map(0x61000, 0x62000);
+    PAGING_ClearTLB();
+    mem_writed(reg_esi, 9);
+    phys_writed(0x51000, 10);
+    phys_writed(0x52000, 11);
+    mem_writed(reg_edi, 0);
+    phys_writed(0x61000, 12);
+    phys_writed(0x62000, 13);
+    Write(Code, {0x0f, 0x6f, 0x06, 0x0f, 0x7f, 0x07, 0xeb, 0xfe});
+    RunFrom(Code);
+    EXPECT_EQ(mem_readd(reg_edi), 9u);
+    EXPECT_EQ(phys_readd(0x61000), 12u);
+    EXPECT_EQ(phys_readd(0x62000), 11u);
+}
+
+TEST_F(MmxTest, CachedMoveChecksCr0BeforeTouchingMemoryOrTags)
+{
+    Write(Code, {0x0f, 0x6f, 0x06, 0xeb, 0xfe});
+    Write(Handler, {0xeb, 0xfe});
+    reg_esi = 0x50000;
+    mem_writed(reg_esi, 7);
+    RunFrom(Code);
+    for (unsigned vector : {7u, 6u}) {
+        phys_writed(Idt + vector*8, (0x08 << 16) | (Handler & 0xffff));
+        phys_writed(Idt + vector*8 + 4, (Handler & 0xffff0000) | 0x8e00);
+        FPU_FINIT();
+        reg_esi = Missing;
+        reg_esp = Stack;
+        cpu.cr0 |= vector == 7 ? CR0_TASKSWITCH : CR0_FPUEMULATION;
+        RunFrom(Code);
+        ASSERT_EQ(reg_eip, Handler);
+        EXPECT_EQ(mem_readd(reg_esp), Code);
+        EXPECT_FALSE(fpu.regvalid[0]);
+    }
+}
+
+TEST_F(MmxTest, OlderCpuAndMandatoryPrefixesStayWithInterpreter)
+{
+    CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUM;
+    Write(Code, Stream(true, false));
+    // An unsupported opcode must stop before fetching a possibly unmapped ModR/M.
+    EXPECT_EQ(CPU_Core_Dynrec_TranslateAt(Code), 2u);
+    EXPECT_EQ(CPU_Core_Dynrec_RegionBytesAt(Code), 0u);
+    CPU_ArchitectureType = CPU_ARCHTYPE_PENTIUM4;
+    for (uint8_t prefix : {0x66, 0xf2, 0xf3}) {
+        Write(Code, {prefix, 0x0f, 0x6f, 0x06, 0xeb, 0xfe});
+        EXPECT_EQ(CPU_Core_Dynrec_RegionBytesAt(Code), 0u);
+    }
+}
+
+TEST_F(MmxTest, StoreHandlerRemapsEarlierReadRange)
+{
+    struct Remap : PageHandler {
+        std::vector<uint32_t> words;
+        void writed(PhysPt, uint32_t value) override
+        {
+            words.push_back(value);
+            PAGING_LinkPage(0x50, 0x60);
+        }
+    } handler;
+    reg_esi = 0x50000;
+    reg_edi = 0x70000;
+    mem_writed(reg_esi, 1);
+    mem_writed(reg_esi + 4, 2);
+    mem_writed(reg_esi + 8, 3);
+    phys_writed(0x60008, 4);
+    phys_writed(0x6000c, 5);
+    Write(Code, {
+        0x0f, 0x6f, 0x06,    // movq mm0,[esi]
+        0x0f, 0x7f, 0x07,    // movq [edi],mm0
+        0x0f, 0x6f, 0x4e, 8, // movq mm1,[esi+8]
+        0xeb, 0xfe,
+    });
+    auto *old = MEM_GetPageHandler(0x70);
+    MEM_SetPageHandler(0x70, 1, &handler);
+    PAGING_LinkPage(0x70, 0x70);
+    RunFrom(Code);
+    MEM_SetPageHandler(0x70, 1, old);
+    PAGING_ClearTLB();
+    EXPECT_EQ(handler.words, (std::vector<uint32_t>{1, 2}));
+    EXPECT_EQ(reg_mmx[1]->q, 0x500000004ull);
+}
+
+TEST_F(MmxTest, StoreReplacesFollowingCodeBeforeItExecutes)
+{
+    reg_edi = Code + 3;
+    reg_mmx[0]->q = 0x90feeb0000002ab8ull; // mov eax,42; jmp $
+    Write(Code, {0x0f, 0x7f, 0x07, 0xb8, 5, 0, 0, 0, 0xeb, 0xfe, 0x90});
+    RunFrom(Code);
+    EXPECT_EQ(reg_eip, Code + 8);
+    EXPECT_EQ(reg_eax, 42u);
+}
+
+TEST_F(MmxTest, MovqResetsTopBetweenX87OperationsAndEmmsEmptiesTags)
+{
+    reg_esi = 0x50000;
+    mem_writed(reg_esi, 1);
+    Write(Code, {
+        0xd9, 0xe8,        // fld1
+        0x0f, 0x6f, 0x06,  // movq mm0,[esi]
+        0xdf, 0xe0,        // fnstsw ax
+        0x0f, 0x77,        // emms
+        0xd9, 0xe8,        // fld1
+        0xeb, 0xfe,
+    });
+    RunFrom(Code);
+    EXPECT_EQ(reg_ax & 0x3800, 0u);
+    EXPECT_EQ(fpu.sw.top, 7u);
+    for (unsigned i = 0; i < 8; ++i) EXPECT_EQ(fpu.regvalid[i], i == 7);
+}
+
 TEST_F(PagedDynrecTest, FixedPageCopiesFitFourArmInstructionsPerGuest)
 {
     Write(Code, {

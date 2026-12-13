@@ -208,6 +208,13 @@ template <typename Bytes> static IrImm ir_decode_head(Bytes &in,bool big,DynIrOp
 	if (b==0x0f) {
 		const uint8_t b2=in.b();
 		op.opcode=(uint16_t)(0x0f00|b2);
+#ifdef DRC_REGION_IR
+		// Reject unsupported MOVQ forms before fetching a ModR/M off the page.
+		if ((b2==0x6f || b2==0x7f) && big && !op.opcode_off && CPU_ArchitectureType>=CPU_ARCHTYPE_PMMXSLOW) {
+			op.has_modrm=true;
+			imm=IMM_NONE;
+		} else
+#endif
 		imm=ir_two_byte(b2,op.has_modrm);
 	} else {
 		op.has_modrm=ir_one_byte_modrm(b);
