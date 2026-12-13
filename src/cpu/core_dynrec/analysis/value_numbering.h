@@ -27,50 +27,72 @@
 // Links are node indices plus one, zero for an empty subtree.
 struct RegionValues {
 	struct Entry {
-		uint64_t lo,hi;
+		uint64_t lo, hi;
 		int16_t child[2];
 	} entries[REGION_MAX_NODES];
-	int16_t root[64]={};
+	int16_t root[64] = {};
 
-	int16_t intern(int16_t i,const RegionNode &n) {
-		const uint64_t lo=(uint16_t)n.a | ((uint64_t)(uint16_t)n.b<<16) | ((uint64_t)n.imm<<32);
-		const uint64_t hi=n.kind | ((uint64_t)n.op<<8) | ((uint64_t)n.size<<16) |
-		                  ((uint64_t)n.g<<24) | ((uint64_t)n.scale<<32) | ((uint64_t)(uint16_t)n.c<<40);
-		int16_t *link=&root[((lo^hi)*0x9e3779b97f4a7c15ULL)>>58];
-		for (unsigned bit=0;*link;bit++) {
-			Entry &e=entries[*link-1];
-			if (e.lo==lo && e.hi==hi) return *link-1;
-			link=&e.child[((bit<64 ? lo : hi)>>(bit&63))&1];
+	int16_t intern(const int16_t i, const RegionNode &node)
+	{
+		const uint64_t lo =
+		    (uint16_t) node.a | ((uint64_t) (uint16_t) node.b << 16) | ((uint64_t) node.imm << 32);
+		const uint64_t hi = node.kind | ((uint64_t) node.op << 8) | ((uint64_t) node.size << 16) |
+		                    ((uint64_t) node.g << 24) | ((uint64_t) node.scale << 32) |
+		                    ((uint64_t) (uint16_t) node.c << 40);
+		int16_t *link = &root[((lo ^ hi) * 0x9e3779b97f4a7c15ULL) >> 58];
+		for (unsigned bit = 0; *link; bit++) {
+			Entry &entry = entries[*link - 1];
+			if (entry.lo == lo && entry.hi == hi)
+				return *link - 1;
+			link = &entry.child[((bit < 64 ? lo : hi) >> (bit & 63)) & 1];
 		}
-		entries[i]={lo,hi,{0,0}};
-		*link=i+1;
+		entries[i] = {lo, hi, {0, 0}};
+		*link = i + 1;
 		return i;
 	}
 };
 
-// Merges each segment base, and each guest register read no write separates,
-// into its first instance; with values, each pure computation as well.
-static inline void region_cse(DynRegion &ir,bool values) {
-	int16_t seg[REGION_VARS], guest[8];
+// Merge repeated segment bases and guest reads up to the next write.
+// The allocation retry skips merging pure expressions to shorten live ranges.
+static inline void region_cse(DynRegion &ir, const bool merge_values)
+{
+	int16_t segments[REGION_VARS], guest[8];
 	RegionValues pure;
-	for (Bitu i=0;i<REGION_VARS;i++) seg[i]=REGION_NONE;
-	for (Bitu i=0;i<8;i++) guest[i]=REGION_NONE;
-	int16_t map[REGION_MAX_NODES];
-	for (Bitu i=0;i<ir.nodes;i++) {
-		RegionNode &n=ir.node[i];
-		map[i]=(int16_t)i;
-		const auto remap=[&](int16_t &x) { if (x!=REGION_NONE) x=map[x]; };
-		remap(n.a); remap(n.b); remap(n.c); remap(n.oldcf);
+	std::fill_n(segments, REGION_VARS, REGION_NONE);
+	std::fill_n(guest, 8, REGION_NONE);
+
+	int16_t canonical[REGION_MAX_NODES];
+	for (Bitu i = 0; i < ir.nodes; i++) {
+		RegionNode &node = ir.node[i];
+		canonical[i] = (int16_t) i;
+
+		const auto remap = [&](int16_t &operand) {
+			if (operand != REGION_NONE)
+				operand = canonical[operand];
+		};
+		remap(node.a);
+		remap(node.b);
+		remap(node.c);
+		remap(node.oldcf);
+
 		// The segment was selected before any exchange of base and index.
-		if (n.kind==RK_LEA && !n.scale && n.b!=REGION_NONE && n.a>n.b)
-			std::swap(n.a,n.b);
-		if (n.kind==RK_SEGBASE) {
-			if (seg[n.g]!=REGION_NONE) map[i]=seg[n.g];
-			else seg[n.g]=(int16_t)i;
-		} else if (n.kind==RK_GUEST) {
-			if (guest[n.g]!=REGION_NONE) map[i]=guest[n.g];
-			else guest[n.g]=(int16_t)i;
-		} else if (n.kind==RK_PUT) guest[n.g]=REGION_NONE;
-		else if (values && region_is_pure(n.kind)) map[i]=pure.intern((int16_t)i,n);
+		if (node.kind == RK_LEA && !node.scale && node.b != REGION_NONE && node.a > node.b)
+			std::swap(node.a, node.b);
+
+		if (node.kind == RK_SEGBASE) {
+			if (segments[node.g] != REGION_NONE)
+				canonical[i] = segments[node.g];
+			else
+				segments[node.g] = (int16_t) i;
+		} else if (node.kind == RK_GUEST) {
+			if (guest[node.g] != REGION_NONE)
+				canonical[i] = guest[node.g];
+			else
+				guest[node.g] = (int16_t) i;
+		} else if (node.kind == RK_PUT) {
+			guest[node.g] = REGION_NONE;
+		} else if (merge_values && region_is_pure(node.kind)) {
+			canonical[i] = pure.intern(static_cast<int16_t>(i), node);
+		}
 	}
 }

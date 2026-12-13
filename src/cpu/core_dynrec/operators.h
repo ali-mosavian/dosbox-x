@@ -2301,45 +2301,53 @@ static void dyn_pop_dword_call(void)	{ gen_call_function_raw(dynrec_pop_dword); 
 #endif
 
 template <class Operation>
-static bool dynrec_io(Bitu port,Bitu width,Operation perform) {
+static bool dynrec_io(const Bitu port, const Bitu width, const Operation perform)
+{
 	try {
-		if (CPU_IO_Exception(port,width)) return true;
+		if (CPU_IO_Exception(port, width))
+			return true;
 		perform();
 		return false;
 	} catch (...) {
 		// Device handlers can signal a reset. Generated frames have no unwind
 		// metadata, so leave the block before rethrowing in the dispatcher.
-		dynrec_io_exception=std::current_exception();
+		dynrec_io_exception = std::current_exception();
 		return true;
 	}
 }
 
 static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port) DRC_FC;
-static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port) {
-	return dynrec_io(port,1,[port] { IO_WriteB(port,reg_al); });
+static bool DRC_CALL_CONV dynrec_io_writeB(Bitu port)
+{
+	return dynrec_io(port, 1, [port] { IO_WriteB(port, reg_al); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_writeW(Bitu port) DRC_FC;
-static bool DRC_CALL_CONV dynrec_io_writeW(Bitu port) {
-	return dynrec_io(port,2,[port] { IO_WriteW(port,reg_ax); });
+static bool DRC_CALL_CONV dynrec_io_writeW(Bitu port)
+{
+	return dynrec_io(port, 2, [port] { IO_WriteW(port, reg_ax); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_writeD(Bitu port) DRC_FC;
-static bool DRC_CALL_CONV dynrec_io_writeD(Bitu port) {
-	return dynrec_io(port,4,[port] { IO_WriteD(port,reg_eax); });
+static bool DRC_CALL_CONV dynrec_io_writeD(Bitu port)
+{
+	return dynrec_io(port, 4, [port] { IO_WriteD(port, reg_eax); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_readB(Bitu port) DRC_FC;
-static bool DRC_CALL_CONV dynrec_io_readB(Bitu port) {
-	return dynrec_io(port,1,[port] { reg_al=IO_ReadB(port); });
+static bool DRC_CALL_CONV dynrec_io_readB(Bitu port)
+{
+	return dynrec_io(port, 1, [port] { reg_al = IO_ReadB(port); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_readW(Bitu port) DRC_FC;
-static bool DRC_CALL_CONV dynrec_io_readW(Bitu port) {
-	return dynrec_io(port,2,[port] { reg_ax=IO_ReadW(port); });
+static bool DRC_CALL_CONV dynrec_io_readW(Bitu port)
+{
+	return dynrec_io(port, 2, [port] { reg_ax = IO_ReadW(port); });
 }
 
 static bool DRC_CALL_CONV dynrec_io_readD(Bitu port) DRC_FC;
-static bool DRC_CALL_CONV dynrec_io_readD(Bitu port) {
-	return dynrec_io(port,4,[port] { reg_eax=IO_ReadD(port); });
+static bool DRC_CALL_CONV dynrec_io_readD(Bitu port)
+{
+	return dynrec_io(port, 4, [port] { reg_eax = IO_ReadD(port); });
 }

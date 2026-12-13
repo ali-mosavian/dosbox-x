@@ -25,16 +25,20 @@ struct RegionLiveness {
 	bool live[REGION_MAX_NODES];
 };
 
-static inline void region_liveness(const DynRegion &ir,RegionLiveness &life) {
-	for (Bitu i=0;i<ir.nodes;i++) {
-		life.live[i]=region_has_effect(ir.node[i].kind);
-		life.last_use[i]=(int16_t)i;
+static inline void region_liveness(const DynRegion &ir, RegionLiveness &life)
+{
+	for (Bitu i = 0; i < ir.nodes; i++) {
+		life.live[i] = region_has_effect(ir.node[i].kind);
+		life.last_use[i] = (int16_t) i;
 	}
-	for (Bitu i=ir.nodes;i-->0;) {
-		if (!life.live[i]) continue;
-		region_operands(ir,ir.node[i],[&](int16_t x) {
-			life.live[x]=true;
-			if (life.last_use[x]<(int16_t)i) life.last_use[x]=(int16_t)i;
+
+	for (Bitu i = ir.nodes; i-- > 0;) {
+		if (!life.live[i])
+			continue;
+		region_operands(ir, ir.node[i], [&](const int16_t operand) {
+			life.live[operand] = true;
+			if (life.last_use[operand] < (int16_t) i)
+				life.last_use[operand] = (int16_t) i;
 		});
 	}
 }

@@ -141,14 +141,14 @@ static void dyn_fpu_post_wait()
 	dyn_fpu_check_irqrequest();
 }
 
-static void dyn_check_coprocessor(bool mmx)
+static void dyn_check_coprocessor(const bool mmx)
 {
 	if (!decode.fpu_cr0_checked) {
-		decode.fpu_cr0_checked=true;
+		decode.fpu_cr0_checked = true;
 		DYN_CALLS_NO_REG_WRITES;
-		gen_mov_word_to_reg(FC_OP1,&cpu.cr0,true);
-		gen_and_imm(FC_OP1,CR0_FPUEMULATION|CR0_TASKSWITCH);
-		const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1,true);
+		gen_mov_word_to_reg(FC_OP1, &cpu.cr0, true);
+		gen_and_imm(FC_OP1, CR0_FPUEMULATION | CR0_TASKSWITCH);
+		const DRC_PTR_SIZE_IM available = gen_create_branch_on_zero(FC_OP1, true);
 		gen_call_function_raw(mmx ? MMX_CoprocessorException : FPU_CoprocessorException);
 		dyn_check_exception(FC_RETOP);
 		gen_fill_branch(available);
@@ -158,11 +158,13 @@ static void dyn_check_coprocessor(bool mmx)
 static void dyn_fpu_pre_instruction()
 {
 	dyn_check_coprocessor(false);
-	if (!decode.fpu_masks_checked) dyn_fpu_check_masks();
+	if (!decode.fpu_masks_checked)
+		dyn_fpu_check_masks();
 }
 
 #include "lock.h"
-static INLINE uint8_t LockPrefixRead(PhysPt address) {
+static INLINE uint8_t LockPrefixRead(PhysPt address)
+{
 	return mem_readb(address);
 }
 
@@ -176,120 +178,144 @@ static INLINE uint8_t LockPrefixRead(PhysPt address) {
 // Whether op leaves the lazy flags alone, so a later instruction still knows
 // their type: moves, lea, movzx/movsx, push, pop, xchg, not, nop and the x87
 // ops that leave EFLAGS alone.
-static bool dyn_keeps_flags(const DynIrOp &op) {
-	const Bitu opcode=op.opcode;
-	if ((opcode>=0x88 && opcode<=0x8b) || opcode==0x8d || (opcode>=0x50 && opcode<=0x5f) ||
-	    (opcode>=0x90 && opcode<=0x97) || (opcode>=0xa0 && opcode<=0xa3) ||
-	    (opcode>=0xb0 && opcode<=0xbf) || opcode==0xc6 || opcode==0xc7 ||
-	    opcode==0xd8 || opcode==0xd9 || opcode==0xda || opcode==0xdc || opcode==0xdd || opcode==0xde ||
-	    opcode==0x0fb6 || opcode==0x0fb7 || opcode==0x0fbe || opcode==0x0fbf) return true;
+static bool dyn_keeps_flags(const DynIrOp &op)
+{
+	const Bitu opcode = op.opcode;
+	if ((opcode >= 0x88 && opcode <= 0x8b) || opcode == 0x8d ||
+	    (opcode >= 0x50 && opcode <= 0x5f) || (opcode >= 0x90 && opcode <= 0x97) ||
+	    (opcode >= 0xa0 && opcode <= 0xa3) || (opcode >= 0xb0 && opcode <= 0xbf) ||
+	    opcode == 0xc6 || opcode == 0xc7 || opcode == 0xd8 || opcode == 0xd9 || opcode == 0xda ||
+	    opcode == 0xdc || opcode == 0xdd || opcode == 0xde || opcode == 0x0fb6 ||
+	    opcode == 0x0fb7 || opcode == 0x0fbe || opcode == 0x0fbf)
+		return true;
 	switch (opcode) {
-		case 0xdb: case 0xdf: return op.modrm<0xe8 || op.modrm>0xf7;   // not fucomi/fcomi
-		case 0xf6: case 0xf7: return ((op.modrm>>3)&7)==2;             // not
+		case 0xdb:
+		case 0xdf:
+			return op.modrm < 0xe8 || op.modrm > 0xf7; // not fucomi/fcomi
+		case 0xf6:
+		case 0xf7:
+			return ((op.modrm >> 3) & 7) == 2; // not
 	}
 	return false;
 }
 
-static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,PhysPt start,Bitu max_opcodes) {
+static CacheBlockDynRec *CreateCacheBlock(CodePageHandlerDynRec *const codepage, const PhysPt start,
+                                          Bitu max_opcodes)
+{
 	cache_remap_rw();
 
 	// initialize a load of variables
-	decode.code_start=start;
-	decode.code=start;
-	decode.eip_op_start=(PhysPt)-1;
-	decode.page.code=codepage;
-	decode.page.index=start&4095;
-	decode.page.wmap=codepage->write_map;
-	decode.page.invmap=codepage->invalidation_map;
-	decode.page.first=start >> 12;
-	decode.active_block=decode.block=cache_openblock();
-	decode.block->page.start=(uint16_t)decode.page.index;
-	decode.block->page.paged=paging.enabled;
+	decode.code_start = start;
+	decode.code = start;
+	decode.eip_op_start = (PhysPt) -1;
+	decode.page.code = codepage;
+	decode.page.index = start & 4095;
+	decode.page.wmap = codepage->write_map;
+	decode.page.invmap = codepage->invalidation_map;
+	decode.page.first = start >> 12;
+	decode.active_block = decode.block = cache_openblock();
+	decode.block->page.start = (uint16_t) decode.page.index;
+	decode.block->page.paged = paging.enabled;
 	codepage->AddCacheBlock(decode.block);
 
-	if (GETFLAG(TF)) ir_clear(start&4095);	// a #DB after each instruction shows all flags
+	if (GETFLAG(TF))
+		ir_clear(start & 4095); // a #DB after each instruction shows all flags
 	else {
-		ir_build(start,(uint32_t)(start-SegPhys(cs)),codepage->invalidation_map,cpu.code.big);
+		ir_build(start, (uint32_t) (start - SegPhys(cs)), codepage->invalidation_map, cpu.code.big);
 		ir_flags_analyse();
 	}
 
 	InitFlagsOptimization();
-	decode.block->link[0].site=nullptr;
-	decode.block->link[1].site=nullptr;
-	decode.block->link[0].unlinked=nullptr;
-	decode.block->link[1].unlinked=nullptr;
+	decode.block->link[0].site = nullptr;
+	decode.block->link[1].site = nullptr;
+	decode.block->link[0].unlinked = nullptr;
+	decode.block->link[1].unlinked = nullptr;
 #ifdef DRC_PINNED_GUEST_REGS
-	gen_pinned_dirty=0;
-	gen_pinned_unsaved=0;
-	gen_pinned_out_of_line=false;
+	gen_pinned_dirty = 0;
+	gen_pinned_unsaved = 0;
+	gen_pinned_out_of_line = false;
 #endif
 
 #ifndef DRC_USE_PATCHED_LINKS
 	// every codeblock that is run sets cache.block.running to itself
 	// so the block linking knows the last executed block
-	gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+	gen_mov_direct_ptr(&cache.block.running, (DRC_PTR_SIZE_IM) decode.block);
 #endif
 
 	// start with the cycles check
 	dyn_fpu_stack_reset();
 	dyn_fpu_stack_unchecked();
 #ifdef DRC_LINK_BUDGET
-	decode.block->page.carries_budget=false;
-	gen_mov_word_to_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
-	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(DRC_LINK_BUDGET));
+	decode.block->page.carries_budget = false;
+	gen_mov_word_to_reg(DRC_LINK_BUDGET, &CPU_Cycles, true);
+	dyn_add_save_info(cycle_check, gen_create_branch_long_leqzero(DRC_LINK_BUDGET));
 #else
-	gen_mov_word_to_reg(FC_RETOP,&CPU_Cycles,true);
-	dyn_add_save_info(cycle_check,gen_create_branch_long_leqzero(FC_RETOP));
+	gen_mov_word_to_reg(FC_RETOP, &CPU_Cycles, true);
+	dyn_add_save_info(cycle_check, gen_create_branch_long_leqzero(FC_RETOP));
 #endif
 
-	decode.cycles=0;
-	decode.fpu_cr0_checked=false;
-	decode.fpu_masked=(fpu.cw.reg & FPUStatusWord::exceptionMask)==FPUStatusWord::exceptionMask;
-	decode.fpu_masks_checked=false;
-	decode.fpu_masks_loaded=false;
-	decode.entry_assumed=dyn_block_may_assume(decode.page.code,decode.page.index);
-	decode.stack_flat=decode.entry_assumed && cpu.stack.big;
-	decode.stack_checked=false;
-	const uint8_t* const code_start=cache.pos;
+	decode.cycles = 0;
+	decode.fpu_cr0_checked = false;
+	decode.fpu_masked = (fpu.cw.reg & FPUStatusWord::exceptionMask) == FPUStatusWord::exceptionMask;
+	decode.fpu_masks_checked = false;
+	decode.fpu_masks_loaded = false;
+	decode.entry_assumed = dyn_block_may_assume(decode.page.code, decode.page.index);
+	decode.stack_flat = decode.entry_assumed && cpu.stack.big;
+	decode.stack_checked = false;
+	const uint8_t *const code_start = cache.pos;
 #ifdef DRC_LINK_BUDGET
-	decode.body_start=code_start;
+	decode.body_start = code_start;
 #endif
 	while (max_opcodes--) {
-		// leave room for the longest instruction, the block's exits and the
-		// out-of-line code its checks branch to; an open region, bound far
-		// above the code it emits, is emitted before the block ends for it
-		const auto full=[&]() {
-			return (Bitu)(cache.pos-code_start)+dyn_tail_size()+region_size_bound()>CACHE_MAXSIZE-4096;
+		// Flush the pending region before trusting its conservative size bound.
+		// Reserve space for the next instruction and all out-of-line exits.
+		const auto full = [&]() {
+			return (Bitu) (cache.pos - code_start) + dyn_tail_size() + region_size_bound() >
+			       CACHE_MAXSIZE - 4096;
 		};
-		if (full()) region_flush();
-		if (full()) break;
-		decode.seg_prefix=0;
-		decode.seg_prefix_used=false;
-		decode.rep=REP_NONE;
+		if (full())
+			region_flush();
+		if (full())
+			break;
+
+		decode.seg_prefix = 0;
+		decode.seg_prefix_used = false;
+		decode.rep = REP_NONE;
 		decode.cycles++;
-		if (decode.keeps_flags && decode.flags_op_start==decode.prev_op_start)
-			decode.flags_op_start=decode.op_start;
-		decode.keeps_flags=false;
+		if (decode.keeps_flags && decode.flags_op_start == decode.prev_op_start)
+			decode.flags_op_start = decode.op_start;
+		decode.keeps_flags = false;
 		RetireDeadFlags();
-		decode.prev_op_start=decode.op_start;
-		decode.op_start=decode.code;
-		decode.op_host_start=cache.pos;
-		decode.ir_op=((decode.op_start^decode.code_start)>>12) ? nullptr : ir_at(decode.op_start&4095);
-		decode.flags_live=decode.ir_op ? decode.ir_op->live_out : (uint8_t)FLG_ALL;
+		decode.prev_op_start = decode.op_start;
+		decode.op_start = decode.code;
+		decode.op_host_start = cache.pos;
+		decode.ir_op =
+		    ((decode.op_start ^ decode.code_start) >> 12) ? nullptr : ir_at(decode.op_start & 4095);
+		decode.flags_live = decode.ir_op ? decode.ir_op->live_out : (uint8_t) FLG_ALL;
+
 		DynHeadFetch fetch;
-		if (ir_decode_head(fetch,cpu.code.big,decode.head)==IMM_BAD) goto illegalopcode;
-		decode.big_op=decode.head.big_op;
-		decode.big_addr=decode.head.big_addr;
-		if (decode.head.seg!=IR_NO_SEG) dyn_segprefix(decode.head.seg);
-		if (decode.head.rep) decode.rep=decode.head.rep==0xf2 ? REP_NZ : REP_Z;
-		if (decode.head.lock_next && CPU_ArchitectureType>=CPU_ARCHTYPE_80186 &&
-			!CPU_LockPrefixValid(decode.op_start+decode.head.lock_next,LockPrefixRead)) goto illegalopcode;
-		decode.keeps_flags=dyn_keeps_flags(decode.head);
+		if (ir_decode_head(fetch, cpu.code.big, decode.head) == IMM_BAD)
+			goto illegalopcode;
+		decode.big_op = decode.head.big_op;
+		decode.big_addr = decode.head.big_addr;
+		if (decode.head.seg != IR_NO_SEG)
+			dyn_segprefix(decode.head.seg);
+		if (decode.head.rep)
+			decode.rep = decode.head.rep == 0xf2 ? REP_NZ : REP_Z;
+		if (decode.head.lock_next && CPU_ArchitectureType >= CPU_ARCHTYPE_80186 &&
+		    !CPU_LockPrefixValid(decode.op_start + decode.head.lock_next, LockPrefixRead))
+			goto illegalopcode;
+		decode.keeps_flags = dyn_keeps_flags(decode.head);
 		// A later overwrite must not patch out flags saved by a page fault.
-		if (ir_may_page_fault(decode.head)) AcquireFlags(FMASK_TEST);
-		if (region_take()) continue;
-		if (!dyn_fpu_stack_keeps(decode.head)) region_fpu_flush();
-		const Bitu opcode=decode.head.opcode>0xff ? 0x0f : decode.head.opcode;
+		if (ir_may_page_fault(decode.head))
+			AcquireFlags(FMASK_TEST);
+
+		if (region_take())
+			continue;
+		if (!dyn_fpu_stack_keeps(decode.head))
+			region_fpu_flush();
+		const Bitu opcode = decode.head.opcode > 0xff ? 0x0f : decode.head.opcode;
+
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
 		case 0x00:dyn_dop_ebgb(DOP_ADD);break;

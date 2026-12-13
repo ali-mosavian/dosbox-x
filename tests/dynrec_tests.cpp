@@ -50,7 +50,7 @@ extern int vga_memio_delay_ns;
 namespace
 {
 
-static DynRegion IndexedReads(uint32_t displacement)
+static DynRegion IndexedReads(const uint32_t displacement)
 {
     DynRegion body = {};
     body.insns = 1;
@@ -103,7 +103,8 @@ TEST(RegionAnalysis, RegisterPressureRestoresIndependentCheckedAddresses)
     auto body = IndexedReads(256);
     bool grouped = false;
     const auto separate = [&](const DynRegion &ir, const RegionPlan &) {
-        if (ir.node[2].a != ir.node[4].a) return true;
+        if (ir.node[2].a != ir.node[4].a)
+            return true;
         grouped = true;
         return false;
     };
@@ -1457,7 +1458,7 @@ TEST_F(MmxTest, MovqStreamsNoLongerExitAtEachInstruction)
 
 // Trace the RAM-hit path with CR0.EM/TS clear, cycles left and JNZ taken.
 // Count from the first instruction revisited, including the backedge.
-static unsigned TakenLoopWords(const uint32_t *words, Bitu count)
+static unsigned TakenLoopWords(const uint32_t *const words, const Bitu count)
 {
     unsigned visited[192] = {}, steps = 0, pc = 0;
     while (!visited[pc]) {
@@ -1475,7 +1476,8 @@ static unsigned TakenLoopWords(const uint32_t *words, Bitu count)
             EXPECT_NE(op >> 26, 5u); // fell through to the wrong link
             ++pc;
         }
-        if (pc >= count) return ~0u;
+        if (pc >= count)
+            return ~0u;
     }
     return steps + 1 - visited[pc];
 }
@@ -1490,7 +1492,7 @@ static const std::vector<uint8_t> LinkedLoop = {
     0xeb, 0xfe,
 };
 
-static void RunLinkedLoop(int cycles, PhysPt start = Code)
+static void RunLinkedLoop(const int cycles, const PhysPt start = Code)
 {
     reg_eax = reg_ebx = reg_ecx = reg_edx = 0;
     reg_eip = start;
@@ -1509,29 +1511,41 @@ TEST_F(PagedDynrecTest, LinkedBranchesReloadedCyclesAndEipAtBothBlockBoundaries)
 
     // Follow JE untaken, JNE taken and both direct links with cycles left.
     Bitu sizes[2] = {};
-    const uint32_t *blocks[] = {CPU_Core_Dynrec_LinkedWordsAt(Code, sizes[0]),
-                                CPU_Core_Dynrec_LinkedWordsAt(Code + 7, sizes[1])};
+    const uint32_t *const blocks[] = {
+        CPU_Core_Dynrec_LinkedWordsAt(Code, sizes[0]),
+        CPU_Core_Dynrec_LinkedWordsAt(Code + 7, sizes[1]),
+    };
     ASSERT_NE(blocks[0], nullptr);
     ASSERT_NE(blocks[1], nullptr);
-    unsigned total = 0, skipped = 0;
+
+    unsigned total = 0;
+    unsigned skipped = 0;
     for (unsigned i = 0; i < 2; ++i) {
+        const unsigned successor = 1 - i;
+        const auto next = reinterpret_cast<uintptr_t>(blocks[successor]);
         Bitu pc = 0;
         for (;;) {
             ASSERT_LT(pc, sizes[i]);
             ASSERT_LE(++total, 96u);
+
             const auto op = blocks[i][pc];
             if (op >> 26 == 5) { // B
-                const auto target = uintptr_t(blocks[i] + pc) + (int32_t(op << 6) >> 4);
-                const auto next = uintptr_t(blocks[1-i]);
+                const auto branch = reinterpret_cast<uintptr_t>(blocks[i] + pc);
+                const auto target = branch + (int32_t(op << 6) >> 4);
                 ASSERT_GE(target, next);
-                ASSERT_LT(target, next + 4*sizes[1-i]);
-                skipped += unsigned((target - next)/4);
+                ASSERT_LT(target, next + sizeof(uint32_t) * sizes[successor]);
+                skipped += unsigned((target - next) / sizeof(uint32_t));
                 break;
             }
-            if ((op & 0xff00001f) == 0x54000001) pc += int32_t(op << 8) >> 13;
-            else ++pc;
+
+            if ((op & 0xff00001f) == 0x54000001) // B.NE
+                pc += int32_t(op << 8) >> 13;
+            else
+                ++pc;
         }
     }
+
+    // Each direct link skips the successor's ordinary entry instructions.
     EXPECT_LE(total - skipped, 21u);
 }
 
@@ -1548,21 +1562,24 @@ TEST_F(PagedDynrecTest, LinkedHandlerSeesBlockIpAndResumesAtTheCorrectBranch)
             return 7;
         }
     } handler;
+
     Write(Code, LinkedLoop);
     Write(Code + 7, {0x8b, 0x5e, 4}); // mov ebx,[esi+4]
     reg_esi = 0x50000;
     mem_writed(reg_esi + 4, 1);
     RunLinkedLoop(60);
+
     // Re-enter the same linear code with a different CS base.
     Segs.phys[cs] = 0x100;
     const uint32_t ip = Code - Segs.phys[cs];
-    auto *old = MEM_GetPageHandler(0x70);
+    auto *const old = MEM_GetPageHandler(0x70);
     MEM_SetPageHandler(0x70, 1, &handler);
     PAGING_LinkPage(0x70, 0x70);
     reg_esi = 0x70000;
     RunLinkedLoop(15, ip);
     MEM_SetPageHandler(0x70, 1, old);
     PAGING_ClearTLB();
+
     EXPECT_EQ(handler.reads, 2u);
     EXPECT_EQ(handler.ip, ip + 7);
     EXPECT_EQ(handler.eax, 2u);
@@ -1579,11 +1596,11 @@ TEST_F(PagedDynrecTest, LinkedBranchesStopAtEveryOriginalCycleBoundary)
     RunLinkedLoop(60);
     for (int cycles = 1; cycles <= 18; ++cycles) {
         RunLinkedLoop(cycles);
-        const unsigned blocks = (cycles + 2)/3;
+        const unsigned blocks = (cycles + 2) / 3;
         EXPECT_EQ(reg_eip, blocks % 2 ? Code + 7 : Code) << cycles;
-        EXPECT_EQ(reg_eax, (blocks + 1)/2);
-        EXPECT_EQ(reg_ebx, (blocks/2)*2);
-        EXPECT_EQ(CPU_Cycles, cycles - 3*int(blocks));
+        EXPECT_EQ(reg_eax, (blocks + 1) / 2);
+        EXPECT_EQ(reg_ebx, (blocks / 2) * 2);
+        EXPECT_EQ(CPU_Cycles, cycles - 3 * int(blocks));
         RunFrom(Handler);
         const unsigned result = blocks % 2 ? reg_eax : reg_ebx;
         EXPECT_EQ(reg_esi & FMASK_TEST, result == 3 || result == 6 ? FLAG_PF : 0u) << cycles;
@@ -1606,7 +1623,7 @@ TEST_F(PagedDynrecTest, LinkedBranchPublishesCyclesWhenItsTargetIsRewritten)
     Write(Code, LinkedLoop);
     RunLinkedLoop(60);
     Bitu count = 0;
-    auto *source = CPU_Core_Dynrec_LinkedWordsAt(Code + 7, count);
+    const auto *const source = CPU_Core_Dynrec_LinkedWordsAt(Code + 7, count);
     ASSERT_NE(source, nullptr);
     mem_writeb(Code + 2, 5); // add eax,5
     ASSERT_EQ(CPU_Core_Dynrec_LinkedWordsAt(Code + 7, count), source);
@@ -1771,7 +1788,7 @@ TEST_F(PagedDynrecTest, IndexedLoopHonorsCycleChangesByPageHandlerOnEitherExit)
         }
     } timer;
     Write(Code, IndexedLoop);
-    auto *old = MEM_GetPageHandler(0x71);
+    auto *const old = MEM_GetPageHandler(0x71);
     MEM_SetPageHandler(0x71, 1, &timer);
     PAGING_LinkPage(0x71, 0x71);
     for (bool taken : {false, true}) {
@@ -2023,7 +2040,7 @@ TEST_F(MmxTest, StoreHandlerRemapsEarlierReadRange)
         0x0f, 0x6f, 0x4e, 8, // movq mm1,[esi+8]
         0xeb, 0xfe,
     });
-    auto *old = MEM_GetPageHandler(0x70);
+    auto *const old = MEM_GetPageHandler(0x70);
     MEM_SetPageHandler(0x70, 1, &handler);
     PAGING_LinkPage(0x70, 0x70);
     RunFrom(Code);
@@ -2664,7 +2681,7 @@ TEST_F(PagedDynrecTest, X87StoreHandlerRemapsUnalignedLoadRange)
         0xd8, 0x46, 8,        // fadd [esi+8]
         0xeb, 0xfe,
     });
-    auto *old = MEM_GetPageHandler(0x70);
+    auto *const old = MEM_GetPageHandler(0x70);
     MEM_SetPageHandler(0x70, 1, &handler);
     PAGING_LinkPage(0x70, 0x70);
     RunFrom(Code);
@@ -2807,7 +2824,7 @@ TEST_F(PagedDynrecTest, FixedPageLoadsSeeRemapBetweenDifferentOffsets)
     mem_writed(0x50000, 17);
     mem_writed(0x50800, 19);
     phys_writed(0x60800, 23);
-    auto *old = MEM_GetPageHandler(0x70);
+    auto *const old = MEM_GetPageHandler(0x70);
     MEM_SetPageHandler(0x70, 1, &handler);
     PAGING_LinkPage(0x70, 0x70);
     RunFrom(Code);
@@ -3315,7 +3332,7 @@ TEST_F(PagedDynrecTest, InterveningHandlerInvalidatesPreviousIterationsWriteMapp
         mem_writed(reg_edi + 4*i, 0);
         phys_writed(0x80000 + 4*i, 0);
     }
-    auto *old = MEM_GetPageHandler(0x71);
+    auto *const old = MEM_GetPageHandler(0x71);
     MEM_SetPageHandler(0x71, 1, &handler);
     PAGING_LinkPage(0x71, 0x71);
     RunFrom(Code);
@@ -3344,7 +3361,7 @@ TEST_F(PagedDynrecTest, RepeatedReadFollowsRemapByInterveningWriteHandler)
     reg_edx = 0x70000;
     mem_writed(0x50000, 17);
     phys_writed(0x60000, 23);
-    auto *old = MEM_GetPageHandler(0x70);
+    auto *const old = MEM_GetPageHandler(0x70);
     MEM_SetPageHandler(0x70, 1, &handler);
     PAGING_LinkPage(0x70, 0x70);
     RunFrom(Code);
@@ -3377,7 +3394,7 @@ TEST_F(PagedDynrecTest, CheckedStoresNarrowGuestRegistersBeforeCallingHandlers)
     });
     reg_ebx = 0x70000;
     reg_eax = 0x428905;
-    auto *old = MEM_GetPageHandler(0x70);
+    auto *const old = MEM_GetPageHandler(0x70);
     MEM_SetPageHandler(0x70, 1, &handler);
     PAGING_LinkPage(0x70, 0x70);
     RunFrom(Code);

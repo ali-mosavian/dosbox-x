@@ -1401,48 +1401,51 @@ static void dyn_sahf(void) {
 	InvalidateFlags();
 }
 
-
-static void dyn_exit_link(int32_t eip_change) {
-	gen_add_direct_word(&reg_eip,(decode.code-decode.code_start)+eip_change,decode.big_op);
+static void dyn_exit_link(const int32_t eip_change)
+{
+	gen_add_direct_word(&reg_eip, (decode.code - decode.code_start) + eip_change, decode.big_op);
 	dyn_reduce_cycles();
-	dyn_jmp_link(0,(uint32_t)(decode.code-decode.code_start)+eip_change);
+	dyn_jmp_link(0, (uint32_t) (decode.code - decode.code_start) + eip_change);
 	dyn_closeblock();
 }
 
-
-static void dyn_branch_link(Bitu index,uint32_t delta) {
+static void dyn_branch_link(const Bitu index, const uint32_t delta)
+{
 #ifdef DRC_LINK_BUDGET
-	if (decode.block->page.carries_budget) region_charge_link(index,delta);
+	if (decode.block->page.carries_budget)
+		region_charge_link(index, delta);
 	else
 #endif
-		gen_add_direct_word(&reg_eip,delta,decode.big_op);
-	dyn_jmp_link(index,delta);
+		gen_add_direct_word(&reg_eip, delta, decode.big_op);
+	dyn_jmp_link(index, delta);
 }
 
-static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
-	uint32_t eip_base=decode.code-decode.code_start;
+static void dyn_branched_exit(const BranchTypes btype, const int32_t eip_add)
+{
+	const uint32_t eip_base = decode.code - decode.code_start;
 	DRC_PTR_SIZE_IM data;
-	const bool fused=region_branch(btype,data,eip_base+eip_add==0);
+	const bool fused = region_branch(btype, data, eip_base + eip_add == 0);
 	if (!fused) {
 		dyn_reduce_cycles();
-		bool taken_if_zero=false;
-		if (dyn_branchflag_from_result(btype,taken_if_zero)) {
-			data=taken_if_zero ? gen_create_branch_on_zero(FC_RETOP,true)
-			                   : gen_create_branch_on_nonzero(FC_RETOP,true);
+		bool taken_if_zero = false;
+		if (dyn_branchflag_from_result(btype, taken_if_zero)) {
+			data = taken_if_zero ? gen_create_branch_on_zero(FC_RETOP, true)
+			                     : gen_create_branch_on_nonzero(FC_RETOP, true);
 		} else {
 			dyn_branchflag_to_reg(btype);
-			data=gen_create_branch_on_nonzero(FC_RETOP,true);
+			data = gen_create_branch_on_nonzero(FC_RETOP, true);
 		}
 	}
 
- 	// Branch not taken
-	dyn_branch_link(0,eip_base);
- 	gen_fill_branch(data);
+	// Branch not taken
+	dyn_branch_link(0, eip_base);
+	gen_fill_branch(data);
 
- 	// Branch taken
-	if (fused) region_loop_backedge();
-	dyn_branch_link(1,eip_base+eip_add);
- 	dyn_closeblock();
+	// Branch taken
+	if (fused)
+		region_loop_backedge();
+	dyn_branch_link(1, eip_base + eip_add);
+	dyn_closeblock();
 }
 
 /*
@@ -1459,93 +1462,102 @@ static void dyn_set_byte_on_condition(BranchTypes btype) {
 }
 */
 
-static void dyn_loop(LoopTypes type) {
+static void dyn_loop(const LoopTypes type)
+{
 	dyn_reduce_cycles();
-	int8_t eip_add=(int8_t)decode_fetchb();
-	uint32_t eip_base=decode.code-decode.code_start;
-	DRC_PTR_SIZE_IM branch1=0;
-	DRC_PTR_SIZE_IM branch2=0;
+	const int8_t eip_add = (int8_t) decode_fetchb();
+	const uint32_t eip_base = decode.code - decode.code_start;
+	DRC_PTR_SIZE_IM branch1 = 0;
+	DRC_PTR_SIZE_IM branch2 = 0;
 	switch (type) {
-	case LOOP_E:
-		dyn_branchflag_to_reg(BR_NZ);
-		branch1=gen_create_branch_on_nonzero(FC_RETOP,true);
-		break;
-	case LOOP_NE:
-		dyn_branchflag_to_reg(BR_Z);
-		branch1=gen_create_branch_on_nonzero(FC_RETOP,true);
-		break;
-	default:
-		break;
+		case LOOP_E:
+			dyn_branchflag_to_reg(BR_NZ);
+			branch1 = gen_create_branch_on_nonzero(FC_RETOP, true);
+			break;
+		case LOOP_NE:
+			dyn_branchflag_to_reg(BR_Z);
+			branch1 = gen_create_branch_on_nonzero(FC_RETOP, true);
+			break;
+		default:
+			break;
 	}
 	switch (type) {
-	case LOOP_E:
-	case LOOP_NE:
-	case LOOP_NONE:
-		MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
-		gen_add_imm(FC_OP1,(uint32_t)(-1));
-		MOV_REG_WORD_FROM_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
-		branch2=gen_create_branch_on_zero(FC_OP1,decode.big_addr);
-		break;
-	case LOOP_JCXZ:
-		MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
-		branch2=gen_create_branch_on_nonzero(FC_OP1,decode.big_addr);
-		break;
-	default:
-		break;
+		case LOOP_E:
+		case LOOP_NE:
+		case LOOP_NONE:
+			MOV_REG_WORD_TO_HOST_REG(FC_OP1, DRC_REG_ECX, decode.big_addr);
+			gen_add_imm(FC_OP1, (uint32_t) (-1));
+			MOV_REG_WORD_FROM_HOST_REG(FC_OP1, DRC_REG_ECX, decode.big_addr);
+			branch2 = gen_create_branch_on_zero(FC_OP1, decode.big_addr);
+			break;
+		case LOOP_JCXZ:
+			MOV_REG_WORD_TO_HOST_REG(FC_OP1, DRC_REG_ECX, decode.big_addr);
+			branch2 = gen_create_branch_on_nonzero(FC_OP1, decode.big_addr);
+			break;
+		default:
+			break;
 	}
-	gen_add_direct_word(&reg_eip,eip_base+eip_add,true);
-	dyn_jmp_link(0,eip_base+eip_add);
+	gen_add_direct_word(&reg_eip, eip_base + eip_add, true);
+	dyn_jmp_link(0, eip_base + eip_add);
 	if (branch1) {
 		gen_fill_branch(branch1);
-		MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
-		gen_add_imm(FC_OP1,(uint32_t)(-1));
-		MOV_REG_WORD_FROM_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
+		MOV_REG_WORD_TO_HOST_REG(FC_OP1, DRC_REG_ECX, decode.big_addr);
+		gen_add_imm(FC_OP1, (uint32_t) (-1));
+		MOV_REG_WORD_FROM_HOST_REG(FC_OP1, DRC_REG_ECX, decode.big_addr);
 	}
 	// Branch taken
 	gen_fill_branch(branch2);
-	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
-	dyn_jmp_link(1,eip_base);
+	gen_add_direct_word(&reg_eip, eip_base, decode.big_op);
+	dyn_jmp_link(1, eip_base);
 	dyn_closeblock();
 }
 
-
-static void dyn_ret_near(uint16_t bytes) {
-	const bool lifted=region_ret_near(bytes);
+static void dyn_ret_near(const uint16_t bytes)
+{
+	const bool lifted = region_ret_near(bytes);
 	dyn_reduce_cycles();
 
 	if (!lifted) {
-		if (decode.big_op) dyn_pop_dword_call();
+		if (decode.big_op)
+			dyn_pop_dword_call();
 		else {
 			dyn_pop_word_call();
-			gen_extend_word(false,FC_RETOP);
+			gen_extend_word(false, FC_RETOP);
 		}
-		gen_mov_word_from_reg(FC_RETOP,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),true);
+		gen_mov_word_from_reg(FC_RETOP, decode.big_op ? (void *) (&reg_eip) : (void *) (&reg_ip),
+		                      true);
 
-		if (bytes) gen_add_direct_word(&reg_esp,bytes,true);
+		if (bytes)
+			gen_add_direct_word(&reg_esp, bytes, true);
 	}
 	dyn_return_via_lookup();
 	dyn_closeblock();
 }
 
-static void dyn_call_near_imm(void) {
-	int32_t imm;
-	if (decode.big_op) imm=(int32_t)decode_fetchd();
-	else imm=(int16_t)decode_fetchw();
-	if (!region_call_near((uint32_t)(decode.code-decode.code_start),(uint32_t)imm)) {
-		dyn_set_eip_end(FC_OP1);
-		if (decode.big_op) dyn_push_dword_call();
-		else dyn_push_word_call();
+static void dyn_call_near_imm(void)
+{
+	const int32_t imm = decode.big_op ? static_cast<int32_t>(decode_fetchd())
+	                                  : static_cast<int16_t>(decode_fetchw());
 
-		dyn_set_eip_end(FC_OP1,imm);
-		gen_mov_word_from_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
+	if (!region_call_near((uint32_t) (decode.code - decode.code_start), (uint32_t) imm)) {
+		dyn_set_eip_end(FC_OP1);
+		if (decode.big_op)
+			dyn_push_dword_call();
+		else
+			dyn_push_word_call();
+
+		dyn_set_eip_end(FC_OP1, imm);
+		gen_mov_word_from_reg(FC_OP1, decode.big_op ? (void *) (&reg_eip) : (void *) (&reg_ip),
+		                      decode.big_op);
 	}
 
 	dyn_reduce_cycles();
-	dyn_jmp_link(0,(uint32_t)(decode.code-decode.code_start)+imm);
+	dyn_jmp_link(0, (uint32_t) (decode.code - decode.code_start) + imm);
 	dyn_closeblock();
 }
 
-static void dyn_ret_far(Bitu bytes) {
+static void dyn_ret_far(Bitu bytes)
+{
 	dyn_reduce_cycles();
 	dyn_set_eip_last_end(FC_RETOP);
 	gen_call_function_IIR(CPU_RET,decode.big_op,bytes,FC_RETOP);

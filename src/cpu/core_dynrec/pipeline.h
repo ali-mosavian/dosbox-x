@@ -28,7 +28,7 @@ struct RegionPlan {
 	RegionLiveness life;
 	RegionMappings mappings;
 	RegionStreams streams;
-	int16_t segment=REGION_NONE;
+	int16_t segment = REGION_NONE;
 };
 
 class RegionPlanner {
@@ -37,41 +37,52 @@ class RegionPlanner {
 
 	// Rewriting operands must precede liveness. Loop invariants extend
 	// live ranges through the backedge before register allocation.
-	static INLINE void analyze(DynRegion &ir,RegionPlan &plan,const RegionMemoryLimits &limits,
-	                           const uint32_t *segments,bool merge) {
-		plan.mappings=RegionMappings();
-		plan.streams.count=0;
-		plan.segment=merge ? region_fold_segment(ir,segments) : REGION_NONE;
-		region_cse(ir,merge);
+	static INLINE void analyze(DynRegion &ir, RegionPlan &plan, const RegionMemoryLimits &limits,
+	                           const uint32_t *const segments, const bool merge)
+	{
+		plan.mappings = RegionMappings();
+		plan.streams.count = 0;
+		plan.segment = merge ? region_fold_segment(ir, segments) : REGION_NONE;
+		region_cse(ir, merge);
+
 		if (merge) {
-			if (limits.reuse) region_plan_ranges(ir,plan.mappings,limits);
+			if (limits.reuse)
+				region_plan_ranges(ir, plan.mappings, limits);
 			region_defer_flags(ir);
 		}
-		region_liveness(ir,plan.life);
+
+		region_liveness(ir, plan.life);
 		if (limits.reuse && ir.accesses) {
-			if (merge) region_loop_prefix(ir,plan.life,plan.mappings);
-			region_plan_mappings(ir,plan.mappings);
-			if (merge) region_plan_streams(ir,plan.mappings,plan.streams,limits.streams);
+			if (merge)
+				region_loop_prefix(ir, plan.life, plan.mappings);
+			region_plan_mappings(ir, plan.mappings);
+			if (merge)
+				region_plan_streams(ir, plan.mappings, plan.streams, limits.streams);
 		}
-		if (!plan.mappings.loop()) ir.loop_cmp_end=0;
+		if (!plan.mappings.loop())
+			ir.loop_cmp_end = 0;
 	}
 
 public:
 	template <typename Allocate>
-	bool build(DynRegion &ir,RegionPlan &plan,const RegionMemoryLimits &limits,
-	           const uint32_t *segments,Allocate &&allocate) {
-		std::copy_n(ir.node,ir.nodes,original);
-		analyze(ir,plan,limits,segments,true);
-		if (allocate(ir,plan)) return true;
+	bool build(DynRegion &ir, RegionPlan &plan, const RegionMemoryLimits &limits,
+	           const uint32_t *const segments, Allocate &&allocate)
+	{
+		std::copy_n(ir.node, ir.nodes, original);
+		analyze(ir, plan, limits, segments, true);
+		if (allocate(ir, plan))
+			return true;
 
 		// Release stream registers first. If merged values still live too
 		// long, restore the original operands and recompute all live ranges.
 		if (plan.streams.count) {
-			plan.streams.count=0;
-			if (allocate(ir,plan)) return true;
+			plan.streams.count = 0;
+			if (allocate(ir, plan))
+				return true;
 		}
-		std::copy_n(original,ir.nodes,ir.node);
-		analyze(ir,plan,limits,segments,false);
-		return allocate(ir,plan);
+
+		std::copy_n(original, ir.nodes, ir.node);
+		analyze(ir, plan, limits, segments, false);
+		return allocate(ir, plan);
 	}
 };

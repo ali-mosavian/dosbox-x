@@ -202,21 +202,23 @@ static bool winrt_warning = true;
 #endif
 
 
-CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
-	CacheBlockDynRec * block=NULL;
-	// the last instruction was a control flow modifying instruction
-	uint32_t temp_ip=SegPhys(cs)+reg_eip;
-	CodePageHandlerDynRec * temp_handler=(CodePageHandlerDynRec *)get_tlb_readhandler(temp_ip);
-	if (temp_handler->flags & PFLAG_HASCODE) {
-		// see if the target is an already translated block
-		block=temp_handler->FindCacheBlock(temp_ip & 4095);
-		if (!block) return NULL;
+static CacheBlockDynRec *find_translated_block(const PhysPt lin)
+{
+	const auto *const page = get_tlb_readhandler(lin);
+	if (!(page->flags & PFLAG_HASCODE))
+		return nullptr;
 
-		// found it, link the current block to
-		cache.block.running->LinkTo(ret==BR_Link2,block);
-		return block;
-	}
-	return NULL;
+	const auto *const code_page = static_cast<const CodePageHandlerDynRec *>(page);
+	return code_page->FindCacheBlock(lin & (MEM_PAGE_SIZE - 1));
+}
+
+CacheBlockDynRec *LinkBlocks(const BlockReturnDynRec ret)
+{
+	auto *const block = find_translated_block(SegPhys(cs) + reg_eip);
+	if (block)
+		cache.block.running->LinkTo(ret == BR_Link2, block);
+
+	return block;
 }
 
 /*
@@ -272,7 +274,7 @@ Bits CPU_Core_Dynrec_Run(void) {
 	for (;;) {
 		dosbox_allow_nonrecursive_page_fault = false;
 		// Determine the linear address of CS:EIP
-		PhysPt ip_point=SegPhys(cs)+reg_eip;
+		const PhysPt ip_point = SegPhys(cs) + reg_eip;
 		#if C_HEAVY_DEBUG
 			if (DEBUG_HeavyIsBreakpoint()) return (Bits)debugCallback;
 		#endif
@@ -292,24 +294,25 @@ Bits CPU_Core_Dynrec_Run(void) {
 		}
 
 		// find correct Dynamic Block to run
-		CacheBlockDynRec * block=chandler->FindCacheBlock(ip_point&4095);
+		CacheBlockDynRec *block = chandler->FindCacheBlock(ip_point & 4095);
 		if (!block) {
 			// no block found, thus translate the instruction stream
 			// unless the instruction is known to be modified
-			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
+			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point & 4095] < 4)) {
 				// translate up to 32 instructions
-				block=CreateCacheBlock(chandler,ip_point,32);
+				block = CreateCacheBlock(chandler, ip_point, 32);
 			} else {
 				dosbox_allow_nonrecursive_page_fault = true;
 				// let the normal core handle this instruction to avoid zero-sized blocks
-				cpu_cycles_count_t old_cycles=CPU_Cycles;
-				CPU_Cycles=1;
-				CPU_CycleLeft+=old_cycles;
-				Bits nc_retcode=CPU_Core_Normal_Run();
+				const cpu_cycles_count_t old_cycles = CPU_Cycles;
+				CPU_Cycles = 1;
+				CPU_CycleLeft += old_cycles;
+				const Bits nc_retcode = CPU_Core_Normal_Run();
 				if (!nc_retcode) {
-					CPU_Cycles=old_cycles-1;
-					CPU_CycleLeft-=old_cycles;
-					if (CPU_Cycles<=0) return CBRET_NONE;
+					CPU_Cycles = old_cycles - 1;
+					CPU_CycleLeft -= old_cycles;
+					if (CPU_Cycles <= 0)
+						return CBRET_NONE;
 					continue;
 				}
 				return nc_retcode;
@@ -317,21 +320,21 @@ Bits CPU_Core_Dynrec_Run(void) {
 		}
 
 		{
-			const Bitu slot=DynBlockLookupSlot(ip_point);
+			const Bitu slot = DynBlockLookupSlot(ip_point);
 			// A physical block reached through a second linear alias must
 			// still have just one lookup slot to invalidate on a code write.
-			if (block->lookup_slot!=slot+1) block->ForgetLookup();
-			dyn_block_lookup[slot].key=DynBlockLookupKey(ip_point);
-			dyn_block_lookup[slot].xstart=block->cache.xstart;
-			dyn_block_lookup_block[slot]=block;
-			block->lookup_slot=slot+1;
+			if (block->lookup_slot != slot + 1)
+				block->ForgetLookup();
+			dyn_block_lookup[slot].key = DynBlockLookupKey(ip_point);
+			dyn_block_lookup[slot].xstart = block->cache.xstart;
+			dyn_block_lookup_block[slot] = block;
+			block->lookup_slot = slot + 1;
 		}
 
-run_block:
-		cache.block.running=nullptr;
+	run_block:
+		cache.block.running = nullptr;
 		// now we're ready to run the dynamic code block
-//		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
-		BlockReturnDynRec ret=core_dynrec.runcode(block->cache.xstart);
+		const BlockReturnDynRec ret = core_dynrec.runcode(block->cache.xstart);
 
         if (sizeof(CPU_Cycles) > 4) {
             // HACK: All dynrec cores for each processor assume CPU_Cycles is 32-bit wide.
@@ -402,8 +405,8 @@ run_block:
 			return CPU_Core_Normal_Run();
 
 		case BR_IOException: {
-			const auto exception=dynrec_io_exception;
-			dynrec_io_exception=nullptr;
+			const auto exception = dynrec_io_exception;
+			dynrec_io_exception = nullptr;
 			std::rethrow_exception(exception);
 		}
 
@@ -440,19 +443,21 @@ run_block:
 	return CBRET_NONE;
 }
 
-Bits CPU_Core_Dynrec_Trap_Run(void) {
-	Bits oldCycles = CPU_Cycles;
+Bits CPU_Core_Dynrec_Trap_Run(void)
+{
+	const Bits old_cycles = CPU_Cycles;
 	CPU_Cycles = 1;
 	cpu.trap_skip = false;
 
 	// let the normal core execute the next (only one!) instruction
-	Bits ret=CPU_Core_Normal_Run();
+	const Bits ret = CPU_Core_Normal_Run();
 
 	// trap to int1 unless the last instruction deferred this
 	// (allows hardware interrupts to be served without interaction)
-	if (!cpu.trap_skip) CPU_DebugException(DBINT_STEP,reg_eip);
+	if (!cpu.trap_skip)
+		CPU_DebugException(DBINT_STEP, reg_eip);
 
-	CPU_Cycles = oldCycles-1;
+	CPU_Cycles = old_cycles - 1;
 	// continue (either the trapflag was clear anyways, or the int1 cleared it)
 	cpudecoder = &CPU_Core_Dynrec_Run;
 
@@ -481,36 +486,58 @@ Bitu CPU_Core_Dynrec_IrMismatches(void) {
 	return ir.mismatches;
 }
 
-Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
-	CodePageHandlerDynRec * chandler=nullptr;
-	if (MakeCodePage(lin,chandler) || !chandler) return 0;
-	CreateCacheBlock(chandler,lin,32);
-	return decode.code-lin;
+Bitu CPU_Core_Dynrec_TranslateAt(const PhysPt lin)
+{
+	CodePageHandlerDynRec *code_page = nullptr;
+	if (MakeCodePage(lin, code_page) || !code_page)
+		return 0;
+
+	CreateCacheBlock(code_page, lin, 32);
+	return decode.code - lin;
 }
 
 #if C_DEBUG && defined(DRC_REGION_IR)
-// Inspect linked code without retranslating it and losing the links.
-const uint32_t *CPU_Core_Dynrec_LinkedWordsAt(PhysPt lin,Bitu &count) {
-	auto *page=get_tlb_readhandler(lin);
-	if (!(page->flags&PFLAG_HASCODE)) return nullptr;
-	auto *block=static_cast<CodePageHandlerDynRec *>(page)->FindCacheBlock(lin&4095);
-	if (!block || !block->link[1].site) return nullptr;
-	count=(block->link[1].site-block->cache.start)/4+1;
-	return (const uint32_t *)block->cache.start;
+// Include the taken branch itself, excluding the out-of-line stubs.
+static Bitu words_through_taken_link(const CacheBlockDynRec &block)
+{
+	const auto *const branch = block.link[1].site;
+	if (!branch)
+		return 0;
+
+	return (branch - block.cache.start) / sizeof(uint32_t) + 1;
 }
 
-// Copy the block through the taken link, excluding out-of-line stubs.
-Bitu CPU_Core_Dynrec_BranchWordsAt(PhysPt lin,uint32_t *words,Bitu capacity) {
-	if (!CPU_Core_Dynrec_TranslateAt(lin) || !decode.block->link[1].site) return 0;
-	const auto start=decode.block->cache.start;
-	const Bitu count=(decode.block->link[1].site-start)/4+1;
-	if (count>capacity) return 0;
-	memcpy(words,start,count*4);
+// Retranslating the block would discard its existing links.
+const uint32_t *CPU_Core_Dynrec_LinkedWordsAt(const PhysPt lin, Bitu &count)
+{
+	const auto *const block = find_translated_block(lin);
+	if (!block)
+		return nullptr;
+
+	const Bitu words = words_through_taken_link(*block);
+	if (!words)
+		return nullptr;
+
+	count = words;
+	return reinterpret_cast<const uint32_t *>(block->cache.start);
+}
+
+Bitu CPU_Core_Dynrec_BranchWordsAt(const PhysPt lin, uint32_t *const words, const Bitu capacity)
+{
+	if (!CPU_Core_Dynrec_TranslateAt(lin))
+		return 0;
+
+	const Bitu count = words_through_taken_link(*decode.block);
+	if (!count || count > capacity)
+		return 0;
+
+	memcpy(words, decode.block->cache.start, count * sizeof(*words));
 	return count;
 }
 
-Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin) {
-	region_bytes=0;
+Bitu CPU_Core_Dynrec_RegionBytesAt(const PhysPt lin)
+{
+	region_bytes = 0;
 	CPU_Core_Dynrec_TranslateAt(lin);
 	return region_bytes;
 }

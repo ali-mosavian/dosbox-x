@@ -1211,20 +1211,24 @@ static void gen_return_function(void) {
 static void gen_patch_jmp(uint8_t * site, const uint8_t * target);
 static void cache_block_closing(uint8_t* block_start,Bitu block_size);
 
-static void gen_publish_link_state() {
-	gen_mov_word_from_reg(DRC_LINK_EIP,&reg_eip,true);
-	gen_mov_word_from_reg(DRC_LINK_BUDGET,&CPU_Cycles,true);
+static void gen_publish_link_state()
+{
+	gen_mov_word_from_reg(DRC_LINK_EIP, &reg_eip, true);
+	gen_mov_word_from_reg(DRC_LINK_BUDGET, &CPU_Cycles, true);
 }
 
-static void gen_set_budget_entry(CacheBlockDynRec *block) {
-	static_assert(CACHE_MAXSIZE<=UINT16_MAX,"linked entry offset");
-	block->page.budget_entry=(uint16_t)(cache.pos-block->cache.start);
+static void gen_set_budget_entry(CacheBlockDynRec *const block)
+{
+	static_assert(CACHE_MAXSIZE <= UINT16_MAX, "linked entry offset");
+	block->page.budget_entry = (uint16_t) (cache.pos - block->cache.start);
 }
 
 // A linked predecessor has already checked the budget. Publish its
 // state before entering a body that uses memory for EIP and cycles.
-static void gen_budget_entry(CacheBlockDynRec *block,const uint8_t *body) {
-	if (block->page.carries_budget) return;
+static void gen_budget_entry(CacheBlockDynRec *const block, const uint8_t *const body)
+{
+	if (block->page.carries_budget)
+		return;
 	gen_set_budget_entry(block);
 	gen_publish_link_state();
 	gen_branch_to(body);
@@ -1246,33 +1250,39 @@ static void gen_patch_jmp(uint8_t * site, const uint8_t * target) {
 }
 
 // Jumps to the block dyn_block_lookup holds for CS:EIP, if any.
-static void gen_block_lookup(uint32_t source) {
-	const HostReg ip=HOST_r9, slot=temp2, target=temp3, key=HOST_r13, state=HOST_ip0;
-	const Bitu count=sizeof(dyn_lookup.hint)/sizeof(dyn_lookup.hint[0]);
-	const Bitu hint=offsetof(DynLookupState,hint)+DynBlockLookupSlot(source)%count*sizeof(void *);
+static void gen_block_lookup(const uint32_t source)
+{
+	const HostReg ip = HOST_r9, slot = temp2, target = temp3, key = HOST_r13, state = HOST_ip0;
+	const Bitu count = sizeof(dyn_lookup.hint) / sizeof(dyn_lookup.hint[0]);
+	const Bitu hint =
+	    offsetof(DynLookupState, hint) + DynBlockLookupSlot(source) % count * sizeof(void *);
 	gen_sync_pinned_regs(true);
 	gen_mov_word_to_reg(ip, &Segs.phys[cs], true);
 	gen_mov_word_to_reg(slot, &reg_eip, true);
-	cache_addd( ADD_REG_LSL_IMM(ip, ip, slot, 0) );
-	gen_mov_qword_to_reg_imm(state, (uint64_t)&dyn_lookup);
-	cache_addd( LDR_IMM(temp1, state, offsetof(DynLookupState,generation)) );
-	cache_addd( LDR64_IMM(slot, state, hint) );
-	cache_addd( 0xaa000000 + ip + (ip << 5) + (temp1 << 16) + (32 << 10) ); // orr ip, ip, temp1, lsl #32
-	const auto probe=[&]() {
-		cache_addd( LDP64_IMM(key, target, slot, 0) );
-		cache_addd( 0xeb00001f + (ip << 16) + (key << 5) ); // cmp key, ip
-		cache_addd( 0x54000001 + (8 << 3) );                // b.ne +8
-		cache_addd( BR(target) );
+	cache_addd(ADD_REG_LSL_IMM(ip, ip, slot, 0));
+	gen_mov_qword_to_reg_imm(state, (uint64_t) &dyn_lookup);
+	cache_addd(LDR_IMM(temp1, state, offsetof(DynLookupState, generation)));
+	cache_addd(LDR64_IMM(slot, state, hint));
+	cache_addd(0xaa000000 + ip + (ip << 5) + (temp1 << 16) +
+	           (32 << 10)); // orr ip, ip, temp1, lsl #32
+	const auto probe = [&]() {
+		cache_addd(LDP64_IMM(key, target, slot, 0));
+		cache_addd(0xeb00001f + (ip << 16) + (key << 5)); // cmp key, ip
+		cache_addd(0x54000001 + (8 << 3));                // b.ne +8
+		cache_addd(BR(target));
 	};
 	probe();
 
 	// A changed return address or a prediction collision uses the normal hash.
-	cache_addd( 0x4a400000 + slot + (ip << 5) + (DYN_LOOKUP_BITS << 10) + (ip << 16) ); // eor wslot, wip, wip, lsr #bits
-	cache_addd( UBFM(slot, slot, 0, DYN_LOOKUP_BITS - 1) );
-	gen_mov_qword_to_reg_imm(target, (uint64_t)dyn_block_lookup);
-	static_assert(sizeof(DynBlockLookup)==16 && offsetof(DynBlockLookup,xstart)==8, "lookup pair layout");
-	cache_addd( 0x8b000000 + slot + (target << 5) + (slot << 16) + (4 << 10) ); // add slot, target, slot, lsl #4
-	cache_addd( STR64_IMM(slot, state, hint) );
+	cache_addd(0x4a400000 + slot + (ip << 5) + (DYN_LOOKUP_BITS << 10) +
+	           (ip << 16)); // eor wslot, wip, wip, lsr #bits
+	cache_addd(UBFM(slot, slot, 0, DYN_LOOKUP_BITS - 1));
+	gen_mov_qword_to_reg_imm(target, (uint64_t) dyn_block_lookup);
+	static_assert(sizeof(DynBlockLookup) == 16 && offsetof(DynBlockLookup, xstart) == 8,
+	              "lookup pair layout");
+	cache_addd(0x8b000000 + slot + (target << 5) + (slot << 16) +
+	           (4 << 10)); // add slot, target, slot, lsl #4
+	cache_addd(STR64_IMM(slot, state, hint));
 	probe();
 }
 

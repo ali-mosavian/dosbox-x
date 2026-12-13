@@ -577,7 +577,7 @@ static INLINE void dyn_set_eip_end(HostReg reg,uint32_t imm=0) {
 // calls with no register writes may read them or fault.
 // Unconditional calls also let later ones skip storing what they stored.
 struct DynCallSync {
-	DynCallSync(GenCallSync sync, bool unconditional)
+	DynCallSync(const GenCallSync sync, const bool unconditional)
 	        : saved(gen_call_sync), saved_unconditional(gen_call_unconditional) {
 		gen_call_sync = sync;
 		gen_call_unconditional = unconditional;
@@ -586,12 +586,12 @@ struct DynCallSync {
 		gen_call_sync = saved;
 		gen_call_unconditional = saved_unconditional;
 	}
-	GenCallSync saved;
-	bool saved_unconditional;
+	const GenCallSync saved;
+	const bool saved_unconditional;
 };
-#define DYN_CALLS_PURE DynCallSync dyn_call_sync(CALL_SYNC_NONE, false)
-#define DYN_CALLS_NO_REG_WRITES DynCallSync dyn_call_sync(CALL_SYNC_STORE, false)
-#define DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES DynCallSync dyn_call_sync(CALL_SYNC_STORE, true)
+#define DYN_CALLS_PURE const DynCallSync dyn_call_sync(CALL_SYNC_NONE, false)
+#define DYN_CALLS_NO_REG_WRITES const DynCallSync dyn_call_sync(CALL_SYNC_STORE, false)
+#define DYN_UNCONDITIONAL_CALLS_NO_REG_WRITES const DynCallSync dyn_call_sync(CALL_SYNC_STORE, true)
 #else
 #define DYN_CALLS_PURE
 #define DYN_CALLS_NO_REG_WRITES
@@ -731,7 +731,8 @@ static Bitu dyn_call_guarded(Bitu a,Bitu b,Bitu c,Bitu d) {
 static BlockReturnDynRec DynRunException(uint32_t eip_add,uint32_t cycle_sub) {
 	dyn_guarded_fault=false;
 	// A reset handler may already have replaced EIP and the cycle budget.
-	if (dynrec_io_exception) return BR_IOException;
+	if (dynrec_io_exception)
+		return BR_IOException;
 	reg_eip+=eip_add;
 	CPU_Cycles-=cycle_sub;
 	if (cpu.exception.which==SMC_CURRENT_BLOCK) return BR_SMCBlock;
@@ -827,58 +828,74 @@ static void dyn_return(BlockReturnDynRec retcode,bool ret_exception=false) {
 }
 
 // Points the link's jump straight at the code of the block it links to.
-void CacheBlockDynRec::PatchLink(Bitu index) {
+void CacheBlockDynRec::PatchLink(const Bitu index)
+{
 #ifdef DRC_USE_PATCHED_LINKS
-	if (!link[index].site) return;
-	const bool was_rx=!cache_rw_mapped;
-	if (was_rx) cache_remap_rw();
-	const bool linked=link[index].to!=&link_blocks[index];
-	auto target=linked || !link[index].unlinked ? link[index].to->cache.xstart : link[index].unlinked;
+	const auto &edge = link[index];
+	if (!edge.site)
+		return;
+
+	const bool was_rx = !cache_rw_mapped;
+	if (was_rx)
+		cache_remap_rw();
+
+	const bool linked = edge.to != &link_blocks[index];
+	const auto *const target = linked || !edge.unlinked ? edge.to->cache.xstart : edge.unlinked;
+
 #ifdef DRC_LINK_BUDGET
-	if (linked && page.carries_budget) target+=link[index].to->page.budget_entry;
-#endif
-	gen_patch_jmp(link[index].site,target);
-	if (was_rx) cache_remap_rx();
+	const Bitu offset = linked && page.carries_budget ? edge.to->page.budget_entry : 0;
 #else
-	(void)index;
+	const Bitu offset = 0;
+#endif
+	gen_patch_jmp(edge.site, target + offset);
+	if (was_rx)
+		cache_remap_rx();
+#else
+	(void) index;
 #endif
 }
 
 // Bytes the code an unlinked jump goes to takes, see dyn_fill_link_stubs.
-static const Bitu DYN_LINK_STUB_MAX=32;
+static const Bitu DYN_LINK_STUB_MAX = 32;
 
 static void dyn_return_via_lookup(void);
 #ifdef DRC_LINK_BUDGET
-static void region_charge_link(Bitu index,uint32_t delta);
+static void region_charge_link(const Bitu index, const uint32_t delta);
 #endif
 
 // A relative jump within a page follows the source mapping. A different
 // page can be remapped independently, and a 16-bit IP can wrap within a page.
-static void dyn_jmp_link(Bitu index,uint32_t delta) {
+static void dyn_jmp_link(const Bitu index, const uint32_t delta)
+{
 #ifdef DRC_USE_BLOCK_LOOKUP
-	if (delta && (!cpu.code.big || !decode.big_op || (decode.code_start>>12)!=((uint32_t)(decode.code_start+delta)>>12))) {
+	const uint32_t target = static_cast<uint32_t>(decode.code_start + delta);
+	const bool crosses_page = (decode.code_start >> 12) != (target >> 12);
+	if (delta && (!cpu.code.big || !decode.big_op || crosses_page)) {
 #ifdef DRC_LINK_BUDGET
-		if (decode.block->page.carries_budget) gen_publish_link_state();
+		if (decode.block->page.carries_budget)
+			gen_publish_link_state();
 #endif
 		dyn_return_via_lookup();
 		return;
 	}
 #else
-	(void)delta;
+	(void) delta;
 #endif
 #ifdef DRC_USE_PATCHED_LINKS
-	decode.block->link[index].site=gen_jmp_patchable(link_blocks[index].cache.xstart);
-	dyn_tail_reserved+=DYN_LINK_STUB_MAX;
+	decode.block->link[index].site = gen_jmp_patchable(link_blocks[index].cache.xstart);
+	dyn_tail_reserved += DYN_LINK_STUB_MAX;
 #ifdef DRC_LINK_BUDGET
-	if (decode.block->page.carries_budget) dyn_tail_reserved+=8;
+	if (decode.block->page.carries_budget)
+		dyn_tail_reserved += 8;
 #endif
 #else
-	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
+	gen_jmp_ptr(&decode.block->link[index].to, offsetof(CacheBlockDynRec, cache.xstart));
 #endif
 }
 
 // Returns BR_Normal to the dispatcher unless generated code finds the next block itself.
-static void dyn_return_via_lookup(void) {
+static void dyn_return_via_lookup(void)
+{
 #ifdef DRC_USE_BLOCK_LOOKUP
 	gen_block_lookup(decode.op_start);
 #endif
@@ -916,7 +933,7 @@ static void dyn_fill_blocks(void) {
 				dyn_return(BR_Cycles);
 #ifdef DRC_LINK_BUDGET
 				// Include the alternate entry in the cycle exit's size bound.
-				gen_budget_entry(decode.block,decode.body_start);
+				gen_budget_entry(decode.block, decode.body_start);
 #endif
 				break;
 			case string_break:
@@ -934,44 +951,50 @@ static void dyn_fill_blocks(void) {
 			case normal:
 			case fpu_resume:
 			case retranslate: {
-				const bool retry=save_info_dynrec[sct].type==retranslate;
+				const bool retry = save_info_dynrec[sct].type == retranslate;
 #ifdef DRC_USE_PATCHED_LINKS
-				if (retry)	// the core clears it
-					gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+				if (retry) // the core clears it
+					gen_mov_direct_ptr(&cache.block.running, (DRC_PTR_SIZE_IM) decode.block);
 #endif
-				decode.cycles=save_info_dynrec[sct].cycles;
+				decode.cycles = save_info_dynrec[sct].cycles;
 				// Retranslating at entry has executed no guest instructions.
-				if (decode.cycles || !retry) dyn_reduce_cycles();
+				if (decode.cycles || !retry)
+					dyn_reduce_cycles();
 				// Retry at the guarded instruction, independent of the last
 				// instruction's operand-size prefix.
-				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,retry ? cpu.code.big : decode.big_op);
-				dyn_return(retry ? BR_Retranslate :
-				           save_info_dynrec[sct].type==fpu_resume ? BR_Normal : BR_Cycles);
+				gen_add_direct_word(&reg_eip, save_info_dynrec[sct].eip_change,
+				                    retry ? cpu.code.big : decode.big_op);
+				dyn_return(retry                                      ? BR_Retranslate
+				           : save_info_dynrec[sct].type == fpu_resume ? BR_Normal
+				                                                      : BR_Cycles);
 				break;
 			}
 		}
-		const Bitu entry_size=(Bitu)(cache.pos-entry_start);
-		if (entry_size>dyn_save_info_largest) dyn_save_info_largest=entry_size;
+		const Bitu entry_size = (Bitu) (cache.pos - entry_start);
+		if (entry_size > dyn_save_info_largest)
+			dyn_save_info_largest = entry_size;
 	}
-	used_save_info_dynrec=0;
-	dyn_tail_reserved=0;
+	used_save_info_dynrec = 0;
+	dyn_tail_reserved = 0;
 }
-
 
 // Code an unlinked jump of the block goes to: it tells the dispatcher's link
 // code which block it came from, which blocks only store on their way out.
-static void dyn_fill_link_stubs(void) {
+static void dyn_fill_link_stubs(void)
+{
 #ifdef DRC_USE_PATCHED_LINKS
-	for (Bitu index=0;index<2;index++) {
-		auto &link=decode.block->link[index];
-		if (!link.site) continue;
-		link.unlinked=(uint8_t*)cache_rwtox(cache.pos);
+	for (Bitu index = 0; index < 2; index++) {
+		auto &link = decode.block->link[index];
+		if (!link.site)
+			continue;
+		link.unlinked = (uint8_t *) cache_rwtox(cache.pos);
 #ifdef DRC_LINK_BUDGET
-		if (decode.block->page.carries_budget) gen_publish_link_state();
+		if (decode.block->page.carries_budget)
+			gen_publish_link_state();
 #endif
-		gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+		gen_mov_direct_ptr(&cache.block.running, (DRC_PTR_SIZE_IM) decode.block);
 		gen_branch_to(link_blocks[index].cache.start);
-		gen_patch_jmp(link.site,link.unlinked);
+		gen_patch_jmp(link.site, link.unlinked);
 	}
 #endif
 }

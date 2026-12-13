@@ -26,27 +26,42 @@
 // with 0 (logic ops; add for ZF and SF only).
 enum RegionCompare { RC_NONE, RC_OPERANDS, RC_RESULT };
 
-static inline RegionCompare region_branch_compare(const DynRegion &ir,BranchTypes btype,bool forwarded) {
-	if (!ir.flags.after || btype==BR_P || btype==BR_NP) return RC_NONE;
-	if (ir.flags.after!=ir.insns) {
+static inline RegionCompare region_branch_compare(const DynRegion &ir, const BranchTypes condition,
+                                                  const bool forwarded)
+{
+	if (!ir.flags.after || condition == BR_P || condition == BR_NP)
+		return RC_NONE;
+	if (ir.flags.after != ir.insns) {
 		// The decoder forwards the producer across flag-neutral instructions.
-		if (!forwarded) return RC_NONE;
-		if (btype!=BR_Z && btype!=BR_NZ) return RC_NONE;
+		if (!forwarded)
+			return RC_NONE;
+		if (condition != BR_Z && condition != BR_NZ)
+			return RC_NONE;
 		return RC_RESULT;
 	}
 	switch (ir.flags.type) {
 		// Zero-extended operands preserve equality and unsigned order.
 		// Signed conditions must use the guest operand width.
 		case t_CMPb:
-			return btype>=BR_B && btype<=BR_NBE ? RC_OPERANDS : RC_NONE;
-		case t_TESTb: case t_TESTw:
-			return btype==BR_Z || btype==BR_NZ ? RC_RESULT : RC_NONE;
-		case t_SUBd: case t_CMPd:
+			return condition >= BR_B && condition <= BR_NBE ? RC_OPERANDS : RC_NONE;
+		case t_TESTb:
+		case t_TESTw:
+			return condition == BR_Z || condition == BR_NZ ? RC_RESULT : RC_NONE;
+		case t_SUBd:
+		case t_CMPd:
 			return RC_OPERANDS;
-		case t_ANDd: case t_ORd: case t_XORd: case t_TESTd:
+		case t_ANDd:
+		case t_ORd:
+		case t_XORd:
+		case t_TESTd:
 			return RC_RESULT;
-		case t_INCd: case t_DECd: case t_ADDd:
-			return btype==BR_Z || btype==BR_NZ || btype==BR_S || btype==BR_NS ? RC_RESULT : RC_NONE;
+		case t_INCd:
+		case t_DECd:
+		case t_ADDd:
+			return condition == BR_Z || condition == BR_NZ || condition == BR_S ||
+			               condition == BR_NS
+			           ? RC_RESULT
+			           : RC_NONE;
 		default:
 			return RC_NONE;
 	}
@@ -54,19 +69,25 @@ static inline RegionCompare region_branch_compare(const DynRegion &ir,BranchType
 
 // On a direct backedge, the preceding CMP can be reconstructed at a
 // memory exit until either operand changes. Stop at a full flag write.
-static inline Bitu region_loop_cmp_end(const DynRegion &ir) {
-	if (!ir.self || ir.mmx || ir.flags.type!=t_CMPd ||
-	    ir.flags.after!=ir.insns) return 0;
-	const auto &a=ir.node[ir.flags.a], &b=ir.node[ir.flags.b];
-	if (a.kind!=RK_GUEST || b.kind!=RK_GUEST) return 0;
-	bool changed=false;
-	for (Bitu i=0;i<ir.nodes;i++) {
-		const auto &n=ir.node[i];
-		if (n.kind==RK_PUT && (n.g==a.g || n.g==b.g)) changed=true;
-		if (changed && n.is_memory()) return 0;
-		if (n.kind==RK_GUARD || n.kind==RK_X87) return 0;
-		if (n.kind==RK_FLAGS)
-			return n.op || n.imm==t_INCd || n.imm==t_DECd ? 0 : i;
+static inline Bitu region_loop_cmp_end(const DynRegion &ir)
+{
+	if (!ir.self || ir.mmx || ir.flags.type != t_CMPd || ir.flags.after != ir.insns)
+		return 0;
+	const auto &a = ir.node[ir.flags.a];
+	const auto &b = ir.node[ir.flags.b];
+	if (a.kind != RK_GUEST || b.kind != RK_GUEST)
+		return 0;
+	bool operand_changed = false;
+	for (Bitu i = 0; i < ir.nodes; i++) {
+		const auto &node = ir.node[i];
+		if (node.kind == RK_PUT && (node.g == a.g || node.g == b.g))
+			operand_changed = true;
+		if (operand_changed && node.is_memory())
+			return 0;
+		if (node.kind == RK_GUARD || node.kind == RK_X87)
+			return 0;
+		if (node.kind == RK_FLAGS)
+			return node.op || node.imm == t_INCd || node.imm == t_DECd ? 0 : i;
 	}
 	return 0;
 }

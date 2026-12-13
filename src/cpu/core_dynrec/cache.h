@@ -103,12 +103,12 @@ static const Bitu LINK_BLOCK_SIZE=128;
 // code that returns BR_Normal.
 struct DynBlockLookup {
 	uint64_t key;
-	uint8_t * xstart;
+	uint8_t *xstart;
 };
-static const Bitu DYN_LOOKUP_BITS=12;
-static DynBlockLookup dyn_block_lookup[1<<DYN_LOOKUP_BITS];
-static CacheBlockDynRec * dyn_block_lookup_block[1<<DYN_LOOKUP_BITS];
-static uint8_t * dyn_block_lookup_miss=nullptr;
+static const Bitu DYN_LOOKUP_BITS = 12;
+static DynBlockLookup dyn_block_lookup[1 << DYN_LOOKUP_BITS];
+static CacheBlockDynRec *dyn_block_lookup_block[1 << DYN_LOOKUP_BITS];
+static uint8_t *dyn_block_lookup_miss = nullptr;
 // A hint identifies a slot, never a translation. Even on a prediction
 // hit the slot must still match both the linear IP and the generation.
 struct DynLookupState {
@@ -117,28 +117,36 @@ struct DynLookupState {
 };
 static DynLookupState dyn_lookup;
 
-static Bitu DynBlockLookupSlot(uint32_t ip) {
+static Bitu DynBlockLookupSlot(const uint32_t ip)
+{
 	return (ip ^ (ip >> DYN_LOOKUP_BITS)) & ((1 << DYN_LOOKUP_BITS) - 1);
 }
 
-static uint64_t DynBlockLookupKey(uint32_t ip) {
-	return ((uint64_t)dyn_lookup.generation << 32) | ip;
+static uint64_t DynBlockLookupKey(const uint32_t ip)
+{
+	return ((uint64_t) dyn_lookup.generation << 32) | ip;
 }
 
-static void DynBlockLookupClear(Bitu slot) {
-	dyn_block_lookup[slot].key=~(uint64_t)0; // generation ~0 is never used
-	dyn_block_lookup[slot].xstart=dyn_block_lookup_miss;
-	dyn_block_lookup_block[slot]=nullptr;
+static void DynBlockLookupClear(const Bitu slot)
+{
+	dyn_block_lookup[slot].key = ~(uint64_t) 0; // generation ~0 is never used
+	dyn_block_lookup[slot].xstart = dyn_block_lookup_miss;
+	dyn_block_lookup_block[slot] = nullptr;
 }
 
-static void DynBlockLookupReset(void) {
-	for (Bitu slot=0;slot<(1<<DYN_LOOKUP_BITS);slot++) DynBlockLookupClear(slot);
-	for (auto &hint:dyn_lookup.hint) hint=&dyn_block_lookup[0];
-	dyn_lookup.generation=0;
+static void DynBlockLookupReset(void)
+{
+	for (Bitu slot = 0; slot < (1 << DYN_LOOKUP_BITS); slot++)
+		DynBlockLookupClear(slot);
+	for (auto &hint : dyn_lookup.hint)
+		hint = &dyn_block_lookup[0];
+	dyn_lookup.generation = 0;
 }
 
-static void DynBlockLookupNewGeneration(void) {
-	if (++dyn_lookup.generation==0xffffffff) DynBlockLookupReset();
+static void DynBlockLookupNewGeneration(void)
+{
+	if (++dyn_lookup.generation == 0xffffffff)
+		DynBlockLookupReset();
 }
 
 static CacheBlockDynRec * cache_blocks=NULL;
@@ -452,14 +460,16 @@ public:
 		Release();	// now can release this page
 	}
 
-	CacheBlockDynRec * FindCacheBlock(Bitu start) {
-		CacheBlockDynRec * block=hash_map[1+(start>>DYN_HASH_SHIFT)];
+	CacheBlockDynRec *FindCacheBlock(const Bitu start) const
+	{
+		CacheBlockDynRec *block = hash_map[1 + (start >> DYN_HASH_SHIFT)];
 		// see if there's a cache block present at the start address
 		while (block) {
-			if (block->page.start==start && block->page.paged==paging.enabled) return block;
-			block=block->hash.next;
+			if (block->page.start == start && block->page.paged == paging.enabled)
+				return block;
+			block = block->hash.next;
 		}
-		return nullptr;	// none found
+		return nullptr; // none found
 	}
 
 	HostPt GetHostReadPt(PageNum phys_page) override {
@@ -507,9 +517,11 @@ static CacheBlockDynRec * cache_getblock(void) {
 	return ret;
 }
 
-void CacheBlockDynRec::ForgetLookup() {
-	if (lookup_slot && dyn_block_lookup_block[lookup_slot-1]==this) DynBlockLookupClear(lookup_slot-1);
-	lookup_slot=0;
+void CacheBlockDynRec::ForgetLookup()
+{
+	if (lookup_slot && dyn_block_lookup_block[lookup_slot - 1] == this)
+		DynBlockLookupClear(lookup_slot - 1);
+	lookup_slot = 0;
 }
 
 void CacheBlockDynRec::Clear(void) {
