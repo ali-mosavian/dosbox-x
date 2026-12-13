@@ -35,6 +35,7 @@
 #endif
 #endif /* C_HAVE_MPROTECT */
 
+#include <exception>
 #include "callback.h"
 #include "regs.h"
 #include "mem.h"
@@ -44,6 +45,7 @@
 #include "inout.h"
 #include "lazyflags.h"
 #include "pic.h"
+#include "fpu.h"
 
 extern bool do_lds_wraparound;
 extern bool enable_fpu;
@@ -111,12 +113,17 @@ enum BlockReturnDynRec {
 	BR_Iret,
 	BR_CallBack,
 	BR_SMCBlock,
-	BR_Trap
+	BR_Trap,
+	BR_IOException,
+	BR_Retranslate		// the block was translated for state that no longer holds at its start
 };
 
 // identificator to signal self-modification of the currently executed block
 #define SMC_CURRENT_BLOCK	0xffff
 
+
+static Bitu retranslations;
+static std::exception_ptr dynrec_io_exception;
 
 static void IllegalOptionDynrec(const char* msg) {
 	E_Exit("DynrecCore: illegal option in %s",msg);
@@ -126,7 +133,7 @@ static struct {
 	BlockReturnDynRec (*runcode)(uint8_t*);		// points to code that can start a block
 	Bitu callback;				// the occurred callback
 	Bitu readdata;				// spare space used when reading from memory
-	uint32_t protected_regs[8];	// space to save/restore register values
+	uint32_t protected_regs[32];	// space to save/restore register values, by host register
 } core_dynrec;
 
 
@@ -195,21 +202,23 @@ static bool winrt_warning = true;
 #endif
 
 
-CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
-	CacheBlockDynRec * block=NULL;
-	// the last instruction was a control flow modifying instruction
-	uint32_t temp_ip=SegPhys(cs)+reg_eip;
-	CodePageHandlerDynRec * temp_handler=(CodePageHandlerDynRec *)get_tlb_readhandler(temp_ip);
-	if (temp_handler->flags & PFLAG_HASCODE) {
-		// see if the target is an already translated block
-		block=temp_handler->FindCacheBlock(temp_ip & 4095);
-		if (!block) return NULL;
+static CacheBlockDynRec *find_translated_block(const PhysPt lin)
+{
+	const auto *const page = get_tlb_readhandler(lin);
+	if (!(page->flags & PFLAG_HASCODE))
+		return nullptr;
 
-		// found it, link the current block to
-		cache.block.running->LinkTo(ret==BR_Link2,block);
-		return block;
-	}
-	return NULL;
+	const auto *const code_page = static_cast<const CodePageHandlerDynRec *>(page);
+	return code_page->FindCacheBlock(lin & (MEM_PAGE_SIZE - 1));
+}
+
+CacheBlockDynRec *LinkBlocks(const BlockReturnDynRec ret)
+{
+	auto *const block = find_translated_block(SegPhys(cs) + reg_eip);
+	if (block)
+		cache.block.running->LinkTo(ret == BR_Link2, block);
+
+	return block;
 }
 
 /*
@@ -225,6 +234,7 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 */
 
 extern bool use_dynamic_core_with_paging;
+
 extern int dynamic_core_cache_block_size;
 
 static bool paging_warning = true;
@@ -264,7 +274,7 @@ Bits CPU_Core_Dynrec_Run(void) {
 	for (;;) {
 		dosbox_allow_nonrecursive_page_fault = false;
 		// Determine the linear address of CS:EIP
-		PhysPt ip_point=SegPhys(cs)+reg_eip;
+		const PhysPt ip_point = SegPhys(cs) + reg_eip;
 		#if C_HEAVY_DEBUG
 			if (DEBUG_HeavyIsBreakpoint()) return (Bits)debugCallback;
 		#endif
@@ -284,34 +294,47 @@ Bits CPU_Core_Dynrec_Run(void) {
 		}
 
 		// find correct Dynamic Block to run
-		CacheBlockDynRec * block=chandler->FindCacheBlock(ip_point&4095);
+		CacheBlockDynRec *block = chandler->FindCacheBlock(ip_point & 4095);
 		if (!block) {
 			// no block found, thus translate the instruction stream
 			// unless the instruction is known to be modified
-			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
+			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point & 4095] < 4)) {
 				// translate up to 32 instructions
-				block=CreateCacheBlock(chandler,ip_point,32);
+				block = CreateCacheBlock(chandler, ip_point, 32);
 			} else {
 				dosbox_allow_nonrecursive_page_fault = true;
 				// let the normal core handle this instruction to avoid zero-sized blocks
-				cpu_cycles_count_t old_cycles=CPU_Cycles;
-				CPU_Cycles=1;
-				CPU_CycleLeft+=old_cycles;
-				Bits nc_retcode=CPU_Core_Normal_Run();
+				const cpu_cycles_count_t old_cycles = CPU_Cycles;
+				CPU_Cycles = 1;
+				CPU_CycleLeft += old_cycles;
+				const Bits nc_retcode = CPU_Core_Normal_Run();
 				if (!nc_retcode) {
-					CPU_Cycles=old_cycles-1;
-					CPU_CycleLeft-=old_cycles;
+					CPU_Cycles = old_cycles - 1;
+					CPU_CycleLeft -= old_cycles;
+					if (CPU_Cycles <= 0)
+						return CBRET_NONE;
 					continue;
 				}
 				return nc_retcode;
 			}
 		}
 
-run_block:
-		cache.block.running=nullptr;
+		{
+			const Bitu slot = DynBlockLookupSlot(ip_point);
+			// A physical block reached through a second linear alias must
+			// still have just one lookup slot to invalidate on a code write.
+			if (block->lookup_slot != slot + 1)
+				block->ForgetLookup();
+			dyn_block_lookup[slot].key = DynBlockLookupKey(ip_point);
+			dyn_block_lookup[slot].xstart = block->cache.xstart;
+			dyn_block_lookup_block[slot] = block;
+			block->lookup_slot = slot + 1;
+		}
+
+	run_block:
+		cache.block.running = nullptr;
 		// now we're ready to run the dynamic code block
-//		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
-		BlockReturnDynRec ret=core_dynrec.runcode(block->cache.xstart);
+		const BlockReturnDynRec ret = core_dynrec.runcode(block->cache.xstart);
 
         if (sizeof(CPU_Cycles) > 4) {
             // HACK: All dynrec cores for each processor assume CPU_Cycles is 32-bit wide.
@@ -381,6 +404,20 @@ run_block:
 			dosbox_allow_nonrecursive_page_fault = true;
 			return CPU_Core_Normal_Run();
 
+		case BR_IOException: {
+			const auto exception = dynrec_io_exception;
+			dynrec_io_exception = nullptr;
+			std::rethrow_exception(exception);
+		}
+
+		case BR_Retranslate:
+			retranslations++;
+			if (cache.block.running) {
+				dyn_block_mark_varies(*cache.block.running);
+				cache.block.running->Clear();
+			}
+			break;
+
 		case BR_Link1:
 		case BR_Link2:
 			block=LinkBlocks(ret);
@@ -406,19 +443,21 @@ run_block:
 	return CBRET_NONE;
 }
 
-Bits CPU_Core_Dynrec_Trap_Run(void) {
-	Bits oldCycles = CPU_Cycles;
+Bits CPU_Core_Dynrec_Trap_Run(void)
+{
+	const Bits old_cycles = CPU_Cycles;
 	CPU_Cycles = 1;
 	cpu.trap_skip = false;
 
 	// let the normal core execute the next (only one!) instruction
-	Bits ret=CPU_Core_Normal_Run();
+	const Bits ret = CPU_Core_Normal_Run();
 
 	// trap to int1 unless the last instruction deferred this
 	// (allows hardware interrupts to be served without interaction)
-	if (!cpu.trap_skip) CPU_DebugException(DBINT_STEP,reg_eip);
+	if (!cpu.trap_skip)
+		CPU_DebugException(DBINT_STEP, reg_eip);
 
-	CPU_Cycles = oldCycles-1;
+	CPU_Cycles = old_cycles - 1;
 	// continue (either the trapflag was clear anyways, or the int1 cleared it)
 	cpudecoder = &CPU_Core_Dynrec_Run;
 
@@ -429,6 +468,83 @@ void CPU_Core_Dynrec_Init(void) {
 #if defined(WIN32) && defined(_M_ARM)
     is_win10 = IsWin10OrGreater();
 #endif
+}
+
+Bitu CPU_Core_Dynrec_LargestTailEntry(void) {
+	return dyn_save_info_largest;
+}
+
+Bitu CPU_Core_Dynrec_LargestBlock(void) {
+	return cache_largest_block;
+}
+
+Bitu CPU_Core_Dynrec_Retranslations(void) {
+	return retranslations;
+}
+
+Bitu CPU_Core_Dynrec_IrMismatches(void) {
+	return ir.mismatches;
+}
+
+Bitu CPU_Core_Dynrec_TranslateAt(const PhysPt lin)
+{
+	CodePageHandlerDynRec *code_page = nullptr;
+	if (MakeCodePage(lin, code_page) || !code_page)
+		return 0;
+
+	CreateCacheBlock(code_page, lin, 32);
+	return decode.code - lin;
+}
+
+#if C_DEBUG && defined(DRC_REGION_IR)
+// Include the taken branch itself, excluding the out-of-line stubs.
+static Bitu words_through_taken_link(const CacheBlockDynRec &block)
+{
+	const auto *const branch = block.link[1].site;
+	if (!branch)
+		return 0;
+
+	return (branch - block.cache.start) / sizeof(uint32_t) + 1;
+}
+
+// Retranslating the block would discard its existing links.
+const uint32_t *CPU_Core_Dynrec_LinkedWordsAt(const PhysPt lin, Bitu &count)
+{
+	const auto *const block = find_translated_block(lin);
+	if (!block)
+		return nullptr;
+
+	const Bitu words = words_through_taken_link(*block);
+	if (!words)
+		return nullptr;
+
+	count = words;
+	return reinterpret_cast<const uint32_t *>(block->cache.start);
+}
+
+Bitu CPU_Core_Dynrec_BranchWordsAt(const PhysPt lin, uint32_t *const words, const Bitu capacity)
+{
+	if (!CPU_Core_Dynrec_TranslateAt(lin))
+		return 0;
+
+	const Bitu count = words_through_taken_link(*decode.block);
+	if (!count || count > capacity)
+		return 0;
+
+	memcpy(words, decode.block->cache.start, count * sizeof(*words));
+	return count;
+}
+
+Bitu CPU_Core_Dynrec_RegionBytesAt(const PhysPt lin)
+{
+	region_bytes = 0;
+	CPU_Core_Dynrec_TranslateAt(lin);
+	return region_bytes;
+}
+#endif
+
+void CPU_Core_Dynrec_PagingChanged(void) {
+	DynBlockLookupNewGeneration();
 }
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
@@ -442,5 +558,6 @@ void CPU_Core_Dynrec_Cache_Close(void) {
 
 void CPU_Core_Dynrec_Cache_Reset(void) {
 	cache_reset();
+	dyn_block_forget_varies();
 }
 #endif

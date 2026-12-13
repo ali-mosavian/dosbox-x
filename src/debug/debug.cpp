@@ -5918,6 +5918,7 @@ const char *FPU_tag(bool regvalid)
 static void LogFPUInfo(void) {
     DEBUG_BeginPagedContent();
 
+    FPU_GetStatusWord();
     DEBUG_ShowMsg("status: %s", fpu.sw.to_string().c_str());
 
     for (unsigned int i=0;i < 8;i++) {
