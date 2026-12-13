@@ -33,13 +33,9 @@ public:
 		link[index].to=toblock;
 		link[index].next=toblock->link[index].from;	// set target block
 		toblock->link[index].from=this;				// remember who links me
-		PatchLink(index);
 	}
-	void PatchLink(Bitu index);
-	void ForgetLookup();
 	struct {
 		uint16_t start,end;		// where in the page is the original code
-		bool paged;			// unpaged translations can omit flags needed on a page fault
 		CodePageHandlerDynRec * handler;			// page containing this code
 	} page;
 	struct {
@@ -61,11 +57,8 @@ public:
 		CacheBlockDynRec * to;		// this block can transfer control to the to-block
 		CacheBlockDynRec * next;
 		CacheBlockDynRec * from;	// the from-block can transfer control to this block
-		uint8_t * site;			// jump to patch with the to-block's code, or nullptr
-		uint8_t * unlinked;		// where site jumps while not linked
 	} link[2];	// maximum two links (conditional jumps)
 	CacheBlockDynRec * crossblock;
-	Bitu lookup_slot;	// dyn_block_lookup slot plus one, or 0
 };
 
 static struct {
@@ -86,58 +79,6 @@ static struct {
 static uint8_t * cache_code_start_ptr=NULL;
 static uint8_t * cache_code=NULL;
 static uint8_t * cache_code_link_blocks=NULL;
-// function dyn_call_guarded calls, and whether it raised a page fault
-static void * dyn_guarded_func=nullptr;
-static bool dyn_guarded_fault=false;
-
-// room for each block linkage return, see cache_init
-static const Bitu LINK_BLOCK_SIZE=128;
-
-// Blocks by the linear address they start at, for generated code to find the
-// target of an indirect branch without returning to the dispatcher, which
-// fills it. A key holds the linear address and the generation it was made
-// in; a change to the guest's page mapping starts a new generation, so the
-// lookup never outlives the mapping it was made under. An empty slot leads to
-// code that returns BR_Normal.
-struct DynBlockLookup {
-	uint64_t key;
-	uint8_t * xstart;
-};
-static const Bitu DYN_LOOKUP_BITS=12;
-static DynBlockLookup dyn_block_lookup[1<<DYN_LOOKUP_BITS];
-static CacheBlockDynRec * dyn_block_lookup_block[1<<DYN_LOOKUP_BITS];
-static uint8_t * dyn_block_lookup_miss=nullptr;
-// A hint identifies a slot, never a translation. Even on a prediction
-// hit the slot must still match both the linear IP and the generation.
-struct DynLookupState {
-	uint32_t generation;
-	DynBlockLookup *hint[512];
-};
-static DynLookupState dyn_lookup;
-
-static Bitu DynBlockLookupSlot(uint32_t ip) {
-	return (ip ^ (ip >> DYN_LOOKUP_BITS)) & ((1 << DYN_LOOKUP_BITS) - 1);
-}
-
-static uint64_t DynBlockLookupKey(uint32_t ip) {
-	return ((uint64_t)dyn_lookup.generation << 32) | ip;
-}
-
-static void DynBlockLookupClear(Bitu slot) {
-	dyn_block_lookup[slot].key=~(uint64_t)0; // generation ~0 is never used
-	dyn_block_lookup[slot].xstart=dyn_block_lookup_miss;
-	dyn_block_lookup_block[slot]=nullptr;
-}
-
-static void DynBlockLookupReset(void) {
-	for (Bitu slot=0;slot<(1<<DYN_LOOKUP_BITS);slot++) DynBlockLookupClear(slot);
-	for (auto &hint:dyn_lookup.hint) hint=&dyn_block_lookup[0];
-	dyn_lookup.generation=0;
-}
-
-static void DynBlockLookupNewGeneration(void) {
-	if (++dyn_lookup.generation==0xffffffff) DynBlockLookupReset();
-}
 
 static CacheBlockDynRec * cache_blocks=NULL;
 static CacheBlockDynRec link_blocks[2];		// default linking (specially marked)
@@ -454,7 +395,7 @@ public:
 		CacheBlockDynRec * block=hash_map[1+(start>>DYN_HASH_SHIFT)];
 		// see if there's a cache block present at the start address
 		while (block) {
-			if (block->page.start==start && block->page.paged==paging.enabled) return block;
+			if (block->page.start==start) return block;	// found
 			block=block->hash.next;
 		}
 		return nullptr;	// none found
@@ -473,7 +414,6 @@ public:
     uint8_t* invalidation_map = NULL;
     CodePageHandlerDynRec* next = NULL; // page linking
     CodePageHandlerDynRec* prev = NULL; // page linking
-    Bitu GetPhysPage(void) const { return phys_page; }
 private:
     PageHandler* old_pagehandler = NULL;
 
@@ -505,13 +445,7 @@ static CacheBlockDynRec * cache_getblock(void) {
 	return ret;
 }
 
-void CacheBlockDynRec::ForgetLookup() {
-	if (lookup_slot && dyn_block_lookup_block[lookup_slot-1]==this) DynBlockLookupClear(lookup_slot-1);
-	lookup_slot=0;
-}
-
 void CacheBlockDynRec::Clear(void) {
-	ForgetLookup();
 	// check if this is not a cross page block
 	if (hash.index) for (Bitu ind=0;ind<2;ind++) {
 		CacheBlockDynRec * fromlink=link[ind].from;
@@ -521,7 +455,6 @@ void CacheBlockDynRec::Clear(void) {
 			// clear the next-link and let the block point to the standard linkcode
 			fromlink->link[ind].next=nullptr;
 			fromlink->link[ind].to=&link_blocks[ind];
-			fromlink->PatchLink(ind);
 
 			fromlink=nextlink;
 		}
@@ -587,8 +520,6 @@ skipresize:
 	return block;
 }
 
-static Bitu cache_largest_block;
-
 static void cache_closeblock(void) {
 	CacheBlockDynRec * block=cache.block.active;
 	// links point to the default linking code
@@ -600,7 +531,6 @@ static void cache_closeblock(void) {
 	block->link[1].next=nullptr;
 	// close the block with correct alignment
 	Bitu written=(Bitu)(cache.pos-block->cache.start);
-	if (written>cache_largest_block) cache_largest_block=written;
 	if (written>block->cache.size) {
 		if (!block->cache.next) {
 			if (written>block->cache.size+CACHE_MAXSIZE) E_Exit("CacheBlock overrun 1 %lu",(unsigned long)written-block->cache.size);
@@ -688,7 +618,6 @@ static void cache_ensure_allocation(void) {
 }
 
 static void cache_reset(void) {
-	cache_largest_block=0;
 	if (cache_initialized) {
 		for (;;) {
 			if (cache.used_pages) {
@@ -724,8 +653,15 @@ static void cache_reset(void) {
 		block->cache.size=CACHE_TOTAL;
 		block->cache.next=nullptr;								//Last block in the list
 
-		// the code in cache_code_link_blocks stays as cache_init made it
-		DynBlockLookupReset();
+		/* Setup the default blocks for block linkage returns */
+		cache.pos=&cache_code_link_blocks[0];
+		link_blocks[0].cache.start=cache.pos;
+		link_blocks[0].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[0].cache.start);
+		dyn_return(BR_Link1,false);
+		cache.pos=&cache_code_link_blocks[32];
+		link_blocks[1].cache.start=cache.pos;
+		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
+		dyn_return(BR_Link2,false);
 		cache.free_pages=nullptr;
 		cache.last_page=nullptr;
 		cache.used_pages=nullptr;
@@ -782,21 +718,16 @@ static void cache_init(bool enable) {
 		link_blocks[0].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[0].cache.start);
 		// link code that returns with a special return code
 		dyn_return(BR_Link1,false);
-		cache.pos=&cache_code_link_blocks[LINK_BLOCK_SIZE];
+		cache.pos=&cache_code_link_blocks[32];
 		link_blocks[1].cache.start=cache.pos;
 		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
 		// link code that returns with a special return code
 		dyn_return(BR_Link2,false);
 
-		cache.pos=&cache_code_link_blocks[2*LINK_BLOCK_SIZE];
+		cache.pos=&cache_code_link_blocks[64];
 		*(void**)(&core_dynrec.runcode) = (void*)cache_rwtox(cache.pos);
 //		link_blocks[1].cache.start=cache.pos;
 		dyn_run_code();
-		// target of indirect branches that are not in dyn_block_lookup
-		cache.pos=&cache_code_link_blocks[3*LINK_BLOCK_SIZE];
-		dyn_block_lookup_miss=(uint8_t*)cache_rwtox(cache.pos);
-		dyn_return(BR_Normal,false);
-		DynBlockLookupReset();
 
 		cache.free_pages=nullptr;
 		cache.last_page=nullptr;

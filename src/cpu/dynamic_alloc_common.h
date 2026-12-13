@@ -29,10 +29,7 @@ static INLINE void *cache_rwtox(void *x) {
     return (void*)((uintptr_t)((char*)x) + (uintptr_t)((char*)cache_exec_ptr) - (uintptr_t)((char*)cache_code_init));
 }
 
-static bool cache_rw_mapped = false;
-
 static void cache_remap_rx() {
-    cache_rw_mapped = false;
     if (cache_code_start_ptr != NULL && cache_map_size != 0) {
 #if defined(C_HAVE_MMAP) && defined(C_HAVE_MPROTECT) /* try again, this time detect if read/write and read/execute are allowed (W^X), and if so, call mprotect() each time it is necessary to modify */
         if (dyncore_method == DYNCOREM_MPROTECT_RW_RX) {
@@ -44,7 +41,6 @@ static void cache_remap_rx() {
 }
 
 static void cache_remap_rw() {
-    cache_rw_mapped = true;
     if (cache_code_start_ptr != NULL && cache_map_size != 0) {
 #if defined(C_HAVE_MMAP) && defined(C_HAVE_MPROTECT) /* try again, this time detect if read/write and read/execute are allowed (W^X), and if so, call mprotect() each time it is necessary to modify */
         if (dyncore_method == DYNCOREM_MPROTECT_RW_RX) {

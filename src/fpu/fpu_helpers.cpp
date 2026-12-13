@@ -158,24 +158,6 @@ void SetStatusFromHostExceptions()
     if (exceptions & FE_INEXACT)   fpu.sw.PE = 1;
 }
 
-// With every exception masked no instruction can fault, so host flags may
-// accumulate across instructions and be folded in when the status word is read.
-bool HostExceptionsDeferred()
-{
-    const auto masked = fpu.cw.reg & FPUStatusWord::exceptionMask;
-    return masked == FPUStatusWord::exceptionMask;
-}
-
-void BeginHostOperation()
-{
-    if (!HostExceptionsDeferred()) std::feclearexcept(FE_ALL_EXCEPT);
-}
-
-void EndHostOperation()
-{
-    if (!HostExceptionsDeferred()) SetStatusFromHostExceptions();
-}
-
 uint16_t GetTag()
 {
     uint16_t tags = 0;
@@ -245,17 +227,6 @@ bool StackValid(int pos)
     fpu.regvalid[pos] = true;
     SetQNaN(pos);
     return false;
-}
-
-// Valid, normal or zero: none of the checks for special operands applies.
-bool InputsAreOrdinary(int op1, int op2)
-{
-    const auto ordinary = [](int op) {
-        if (!fpu.regvalid[op] || (op == 8 && fpu.ea_denormal)) return false;
-        const auto input_class = ClassifyInput(op);
-        return input_class == InputClass::Normal || input_class == InputClass::Zero;
-    };
-    return ordinary(op1) && ordinary(op2);
 }
 
 bool InputIsInfinity(int op)

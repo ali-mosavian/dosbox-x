@@ -35,7 +35,6 @@
 #endif
 #endif /* C_HAVE_MPROTECT */
 
-#include <exception>
 #include "callback.h"
 #include "regs.h"
 #include "mem.h"
@@ -45,7 +44,6 @@
 #include "inout.h"
 #include "lazyflags.h"
 #include "pic.h"
-#include "fpu.h"
 
 extern bool do_lds_wraparound;
 extern bool enable_fpu;
@@ -113,17 +111,12 @@ enum BlockReturnDynRec {
 	BR_Iret,
 	BR_CallBack,
 	BR_SMCBlock,
-	BR_Trap,
-	BR_IOException,
-	BR_Retranslate		// the block was translated for state that no longer holds at its start
+	BR_Trap
 };
 
 // identificator to signal self-modification of the currently executed block
 #define SMC_CURRENT_BLOCK	0xffff
 
-
-static Bitu retranslations;
-static std::exception_ptr dynrec_io_exception;
 
 static void IllegalOptionDynrec(const char* msg) {
 	E_Exit("DynrecCore: illegal option in %s",msg);
@@ -133,7 +126,7 @@ static struct {
 	BlockReturnDynRec (*runcode)(uint8_t*);		// points to code that can start a block
 	Bitu callback;				// the occurred callback
 	Bitu readdata;				// spare space used when reading from memory
-	uint32_t protected_regs[32];	// space to save/restore register values, by host register
+	uint32_t protected_regs[8];	// space to save/restore register values
 } core_dynrec;
 
 
@@ -232,7 +225,6 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 */
 
 extern bool use_dynamic_core_with_paging;
-
 extern int dynamic_core_cache_block_size;
 
 static bool paging_warning = true;
@@ -309,26 +301,13 @@ Bits CPU_Core_Dynrec_Run(void) {
 				if (!nc_retcode) {
 					CPU_Cycles=old_cycles-1;
 					CPU_CycleLeft-=old_cycles;
-					if (CPU_Cycles<=0) return CBRET_NONE;
 					continue;
 				}
 				return nc_retcode;
 			}
 		}
 
-		{
-			const Bitu slot=DynBlockLookupSlot(ip_point);
-			// A physical block reached through a second linear alias must
-			// still have just one lookup slot to invalidate on a code write.
-			if (block->lookup_slot!=slot+1) block->ForgetLookup();
-			dyn_block_lookup[slot].key=DynBlockLookupKey(ip_point);
-			dyn_block_lookup[slot].xstart=block->cache.xstart;
-			dyn_block_lookup_block[slot]=block;
-			block->lookup_slot=slot+1;
-		}
-
 run_block:
-		if (CPU_Cycles<=0) return CBRET_NONE;	// links check them, blocks may not
 		cache.block.running=nullptr;
 		// now we're ready to run the dynamic code block
 //		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
@@ -402,20 +381,6 @@ run_block:
 			dosbox_allow_nonrecursive_page_fault = true;
 			return CPU_Core_Normal_Run();
 
-		case BR_IOException: {
-			const auto exception=dynrec_io_exception;
-			dynrec_io_exception=nullptr;
-			std::rethrow_exception(exception);
-		}
-
-		case BR_Retranslate:
-			retranslations++;
-			if (cache.block.running) {
-				dyn_block_mark_varies(*cache.block.running);
-				cache.block.running->Clear();
-			}
-			break;
-
 		case BR_Link1:
 		case BR_Link2:
 			block=LinkBlocks(ret);
@@ -466,51 +431,6 @@ void CPU_Core_Dynrec_Init(void) {
 #endif
 }
 
-Bitu CPU_Core_Dynrec_LargestTailEntry(void) {
-	return dyn_save_info_largest;
-}
-
-Bitu CPU_Core_Dynrec_LargestBlock(void) {
-	return cache_largest_block;
-}
-
-Bitu CPU_Core_Dynrec_Retranslations(void) {
-	return retranslations;
-}
-
-Bitu CPU_Core_Dynrec_IrMismatches(void) {
-	return ir.mismatches;
-}
-
-Bitu CPU_Core_Dynrec_TranslateAt(PhysPt lin) {
-	CodePageHandlerDynRec * chandler=nullptr;
-	if (MakeCodePage(lin,chandler) || !chandler) return 0;
-	CreateCacheBlock(chandler,lin,32);
-	return decode.code-lin;
-}
-
-#if C_DEBUG && defined(DRC_REGION_IR)
-// Copy the block through the taken link, excluding out-of-line stubs.
-Bitu CPU_Core_Dynrec_BranchWordsAt(PhysPt lin,uint32_t *words,Bitu capacity) {
-	if (!CPU_Core_Dynrec_TranslateAt(lin) || !decode.block->link[1].site) return 0;
-	const auto start=decode.block->cache.start;
-	const Bitu count=(decode.block->link[1].site-start)/4+1;
-	if (count>capacity) return 0;
-	memcpy(words,start,count*4);
-	return count;
-}
-
-Bitu CPU_Core_Dynrec_RegionBytesAt(PhysPt lin) {
-	region_bytes=0;
-	CPU_Core_Dynrec_TranslateAt(lin);
-	return region_bytes;
-}
-#endif
-
-void CPU_Core_Dynrec_PagingChanged(void) {
-	DynBlockLookupNewGeneration();
-}
-
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
 	// Initialize code cache and dynamic blocks
 	cache_init(enable_cache);
@@ -522,6 +442,5 @@ void CPU_Core_Dynrec_Cache_Close(void) {
 
 void CPU_Core_Dynrec_Cache_Reset(void) {
 	cache_reset();
-	dyn_block_forget_varies();
 }
 #endif
